@@ -96,6 +96,7 @@ void app_main(void)
 {
     board_power_init();
     nvs_init();
+    net_services_tz_init();  // local time zone before anything formats time
 
     esp_chip_info_t chip;
     esp_chip_info(&chip);

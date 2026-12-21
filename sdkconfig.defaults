@@ -30,3 +30,6 @@ CONFIG_HTTPD_WS_SUPPORT=y
 # SD card: long file names, buffer on the heap
 CONFIG_FATFS_LFN_HEAP=y
 CONFIG_FATFS_MAX_LFN=255
+
+# SNTP: resync hourly (also forced on every station reconnect by net_services)
+CONFIG_LWIP_SNTP_UPDATE_DELAY=3600000

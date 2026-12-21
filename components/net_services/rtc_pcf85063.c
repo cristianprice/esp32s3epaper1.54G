@@ -17,6 +17,18 @@ static i2c_master_dev_handle_t s_dev;
 static uint8_t bcd2dec(uint8_t v) { return (uint8_t)((v >> 4) * 10 + (v & 0x0F)); }
 static uint8_t dec2bcd(int v) { return (uint8_t)(((v / 10) << 4) | (v % 10)); }
 
+// Days since 1970-01-01 of a proleptic Gregorian date (H. Hinnant's days_from_civil). The RTC
+// keeps UTC, so this replaces mktime(), which would apply the local time zone.
+static int64_t days_from_civil(int y, int m, int d)
+{
+    y -= m <= 2;
+    const int64_t era = (y >= 0 ? y : y - 399) / 400;
+    const int64_t yoe = y - era * 400;
+    const int64_t doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    const int64_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + doe - 719468;
+}
+
 esp_err_t rtc_pcf85063_init(void)
 {
     if (s_dev != NULL) {
@@ -72,8 +84,8 @@ esp_err_t rtc_pcf85063_get(time_t *out)
         tm.tm_mon > 11 || tm.tm_year < 124) {  // before 2024: never set
         return ESP_ERR_INVALID_STATE;
     }
-    // The system runs in UTC (no TZ set), so mktime() is timegm().
-    *out = mktime(&tm);
+    *out = (time_t)(days_from_civil(tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday) * 86400 +
+                    tm.tm_hour * 3600 + tm.tm_min * 60 + tm.tm_sec);
     return ESP_OK;
 }
 
@@ -83,7 +95,7 @@ esp_err_t rtc_pcf85063_set(time_t t)
         return ESP_ERR_INVALID_STATE;
     }
     struct tm tm;
-    gmtime_r(&t, &tm);
+    gmtime_r(&t, &tm);  // UTC whatever TZ says
     const uint8_t w[8] = {
         REG_SECONDS,
         dec2bcd(tm.tm_sec),            // writing the seconds clears OS

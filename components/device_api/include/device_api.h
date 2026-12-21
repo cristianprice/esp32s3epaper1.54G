@@ -4,6 +4,8 @@
 //
 // device_api_register_rest() installs the REST routes of this phase on http_server:
 //   GET  /api/status                 everything on the Status tab
+//   GET  /api/time                   UTC and local time, zone, source, last sync, RTC drift
+//   POST /api/time                   {"tz": "<POSIX TZ string>"}
 //   GET  /api/wifi                   Wi-Fi state and hostname
 //   GET  /api/wifi/scan              nearby networks (blocks up to 15 s)
 //   POST /api/wifi                   {"ssid","password","persist"} and/or {"hostname"}
@@ -31,6 +33,8 @@ extern "C" {
 esp_err_t device_api_register_rest(void);
 
 cJSON *api_status_json(void);
+cJSON *api_time_json(void);
+esp_err_t api_set_tz(const char *posix_tz, char *msg, size_t len);
 cJSON *api_wifi_json(void);
 cJSON *api_sensors_json(void);
 // Oldest first, averaged into at most max_points buckets.

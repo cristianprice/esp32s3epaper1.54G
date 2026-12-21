@@ -46,6 +46,18 @@ static esp_err_t t_reboot(const cJSON *args, mcp_result_t *res)
     return ESP_OK;
 }
 
+// ---- time ----
+
+static esp_err_t t_time_configure(const cJSON *args, mcp_result_t *res)
+{
+    const char *tz = mcp_arg_str(args, "tz", NULL);
+    char msg[MSG_LEN];
+    if (tz && api_set_tz(tz, msg, sizeof msg) != ESP_OK) {
+        return mcp_result_error(res, "%s", msg);
+    }
+    return json_or_oom(res, api_time_json());
+}
+
 // ---- Wi-Fi ----
 
 static esp_err_t t_wifi_status(const cJSON *args, mcp_result_t *res)
@@ -166,6 +178,12 @@ static const mcp_tool_t TOOLS[] = {
       "(mV, %, USB), temperature and humidity, Wi-Fi and display.",
       "{\"type\":\"object\",\"properties\":{}}", t_device_info },
     { "reboot", "Reboots the device after 1 s.", "{\"type\":\"object\",\"properties\":{}}", t_reboot },
+    { "time_configure",
+      "Clock state: UTC and local time (with offset), POSIX time zone, source (sntp or rtc), last NTP "
+      "sync and RTC drift. Pass `tz` (POSIX TZ string, saved) to change the zone; default Europe/Bucharest "
+      "EET-2EEST,M3.5.0/3,M10.5.0/4. Without arguments it only reports.",
+      "{\"type\":\"object\",\"properties\":{\"tz\":{\"type\":\"string\",\"maxLength\":63}}}",
+      t_time_configure },
     { "wifi_status", "Wi-Fi mode (sta, ap, ap-fallback), station SSID/IP/RSSI, open soft-AP, hostname and URLs.",
       "{\"type\":\"object\",\"properties\":{}}", t_wifi_status },
     { "wifi_scan", "Scans for nearby networks (about 3 s): SSID, RSSI dBm, channel, security.",

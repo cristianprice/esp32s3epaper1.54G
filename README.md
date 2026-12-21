@@ -16,7 +16,7 @@ PlatformIO + ESP-IDF 5.5 firmware for the
 | SHTC3 temperature/humidity: 10 s sampling, 24 h history, calibration offsets | works (log only; web/MCP/SNMP later) |
 | Wi-Fi: station or open soft-AP, 20 s fallback, periodic retry, BOOT reset | works |
 | mDNS `simstation-154g.local` (`_http._tcp`, `_mcp._tcp` on 8080) | works |
-| Time: PCF85063 RTC at boot, SNTP (`pool.ntp.org`), RTC set from SNTP | works |
+| Time: Europe/Bucharest local time, PCF85063 RTC (UTC) at boot, SNTP on every reconnect and hourly, RTC set from SNTP | works |
 | HTTP server on 8080, embedded web app (Status, Wi-Fi tabs; others placeholders) | works |
 | REST API: status, Wi-Fi, sensors (values, history, calibration), display, reboot | works |
 | MCP server `POST /mcp` (Streamable HTTP, stateless, tools only): system, Wi-Fi, sensor, display tools | works |
@@ -100,7 +100,9 @@ JSON in and out; no authentication. Errors are `{"error": "..."}` with a 4xx/5xx
 
 | Method and path | Purpose |
 |---|---|
-| `GET /api/status` | Device, chip, firmware, uptime, UTC time and source, memory, battery, sensors, Wi-Fi, display |
+| `GET /api/status` | Device, chip, firmware, uptime, time, memory, battery, sensors, Wi-Fi, display |
+| `GET /api/time` | UTC and local time, POSIX time zone, source, last NTP sync, RTC drift |
+| `POST /api/time` | `{"tz": "EET-2EEST,M3.5.0/3,M10.5.0/4"}` sets and saves the time zone |
 | `GET /api/wifi` | Mode, station (SSID, IP, RSSI, MAC), soft-AP, hostname, URLs |
 | `GET /api/wifi/scan` | Nearby networks (takes ~3 s) |
 | `POST /api/wifi` | `{"ssid","password","persist":true}` joins a network 1 s after the reply; `{"hostname"}` renames |
@@ -142,6 +144,7 @@ client host cannot resolve `.local` names, use the IP shown on the e-paper.
 |---|---|
 | `device_info` | Same as `GET /api/status` |
 | `reboot` | Reboot after 1 s |
+| `time_configure` | Clock state; `tz` (POSIX string) changes the time zone |
 | `wifi_status` | Same as `GET /api/wifi` |
 | `wifi_scan` | Nearby networks |
 | `wifi_configure` | `ssid`, `password`, `persist` (join a network) and/or `hostname` |
@@ -163,10 +166,21 @@ Tools live with their service: a component builds a `mcp_tool_t` array and regis
 
 ## Time
 
-The system clock runs in UTC. At boot it is set from the PCF85063 RTC (I2C 0x51) when the
-RTC's oscillator-stop flag is clear. Once the station has an IP, SNTP (`pool.ntp.org`, hourly)
-takes over, and every sync is written back to the RTC, so the time survives power cycles
-without network.
+- **Time zone:** local time is **Europe/Bucharest** by default (POSIX TZ
+  `EET-2EEST,M3.5.0/3,M10.5.0/4`: UTC+2, UTC+3 from the last Sunday of March to the last
+  Sunday of October). The TZ string is stored in NVS and applied first thing at boot; change
+  it with `POST /api/time {"tz": "..."}` or the MCP tool `time_configure`. The web app and
+  logs show local time; the APIs return both UTC (`...Z`) and local time with its offset
+  (`2026-12-21T15:40:00+02:00`).
+- **RTC:** the PCF85063 (I2C 0x51) always keeps **UTC** (converted without the time zone).
+  At boot the system clock is set from it when its oscillator-stop flag is clear, so the
+  clock is right without network.
+- **NTP:** SNTP (`pool.ntp.org`) syncs every time the station gets an IP (also after a
+  reconnect) and then every hour (`CONFIG_LWIP_SNTP_UPDATE_DELAY=3600000`). Each sync logs
+  the RTC drift against NTP, writes the RTC and reads it back.
+- **Reported:** `GET /api/time`, `time` in `/api/status`, MCP `time_configure` (no
+  arguments): `utc`, `local`, `tz`, `tz_abbrev`, `source` (`sntp`, `rtc` or `none`),
+  `last_sync_utc` / `last_sync_local`, `rtc_drift_s`.
 
 ## The display
 
@@ -289,3 +303,6 @@ when the table has no `ota_0` partition.
   with the status, Wi-Fi, sensor, display and reboot REST endpoints.
 - **Phase 5**: `mcp_server` ported from `esp32_mcp` (own httpd and `cmd_queue` replaced by
   `/mcp` routes on the shared server and a mutex, 1 MB body cap); `mcp_tools` with 11 tools.
+- **Time zone and NTP**: Europe/Bucharest local time (POSIX TZ in NVS, `/api/time`, MCP
+  `time_configure`), RTC conversion made time-zone independent (UTC), SNTP resync on every
+  station reconnect and hourly, RTC drift logged at each sync.

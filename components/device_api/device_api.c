@@ -38,13 +38,6 @@ static double c100(int32_t v)
     return v / 100.0;
 }
 
-static void iso_time(time_t t, char *buf, size_t len)
-{
-    struct tm tm;
-    gmtime_r(&t, &tm);
-    strftime(buf, len, "%Y-%m-%dT%H:%M:%SZ", &tm);
-}
-
 static const char *chip_model(esp_chip_model_t m)
 {
     return m == CHIP_ESP32S3 ? "ESP32-S3" : "ESP32";
@@ -64,25 +57,56 @@ static cJSON *memory_json(void)
     return o;
 }
 
-static cJSON *time_json(void)
+cJSON *api_time_json(void)
 {
     cJSON *o = cJSON_CreateObject();
     const net_time_source_t src = net_services_time_source();
+    const time_t now = time(NULL);
+    char buf[40];
     cJSON_AddStringToObject(o, "source", net_services_time_source_name(src));
     if (src != NET_TIME_NONE) {
-        char buf[32];
-        iso_time(time(NULL), buf, sizeof buf);
+        net_services_format_utc(now, buf, sizeof buf);
         cJSON_AddStringToObject(o, "utc", buf);
-        cJSON_AddNumberToObject(o, "epoch", (double)time(NULL));
+        net_services_format_local(now, buf, sizeof buf);
+        cJSON_AddStringToObject(o, "local", buf);
+        cJSON_AddNumberToObject(o, "epoch", (double)now);
     } else {
         cJSON_AddNullToObject(o, "utc");
+        cJSON_AddNullToObject(o, "local");
     }
-    const int64_t sync = net_services_last_sync_us();
+    cJSON_AddStringToObject(o, "tz", net_services_tz());
+    struct tm tm;
+    localtime_r(&now, &tm);
+    strftime(buf, sizeof buf, "%Z", &tm);
+    cJSON_AddStringToObject(o, "tz_abbrev", buf);
+    const time_t sync = net_services_last_sync_epoch();
     if (sync) {
-        cJSON_AddNumberToObject(o, "last_sync_s_ago", (double)((esp_timer_get_time() - sync) / 1000000));
+        net_services_format_utc(sync, buf, sizeof buf);
+        cJSON_AddStringToObject(o, "last_sync_utc", buf);
+        net_services_format_local(sync, buf, sizeof buf);
+        cJSON_AddStringToObject(o, "last_sync_local", buf);
+        cJSON_AddNumberToObject(o, "last_sync_s_ago",
+                                (double)((esp_timer_get_time() - net_services_last_sync_us()) / 1000000));
+        cJSON_AddNumberToObject(o, "rtc_drift_s", net_services_last_drift_s());
+    } else {
+        cJSON_AddNullToObject(o, "last_sync_utc");
     }
+    cJSON_AddStringToObject(o, "ntp_server", "pool.ntp.org");
+    cJSON_AddNumberToObject(o, "ntp_interval_s", CONFIG_LWIP_SNTP_UPDATE_DELAY / 1000);
     cJSON_AddBoolToObject(o, "rtc_present", net_services_rtc_present());
     return o;
+}
+
+esp_err_t api_set_tz(const char *posix_tz, char *msg, size_t len)
+{
+    esp_err_t err = net_services_set_tz(posix_tz);
+    if (err == ESP_ERR_INVALID_ARG) {
+        snprintf(msg, len, "tz must be a POSIX TZ string of 1..%d printable characters, for example "
+                 "\"%s\" (Europe/Bucharest) or \"UTC0\"", NET_TZ_MAX, NET_DEFAULT_TZ);
+    } else if (err != ESP_OK) {
+        snprintf(msg, len, "time zone not saved: %s", esp_err_to_name(err));
+    }
+    return err;
 }
 
 static cJSON *battery_json(void)
@@ -131,7 +155,7 @@ cJSON *api_status_json(void)
     cJSON_AddStringToObject(c, "mac", macs);
 
     cJSON_AddNumberToObject(o, "uptime_s", (double)(esp_timer_get_time() / 1000000));
-    cJSON_AddItemToObject(o, "time", time_json());
+    cJSON_AddItemToObject(o, "time", api_time_json());
     cJSON_AddItemToObject(o, "memory", memory_json());
     cJSON_AddItemToObject(o, "battery", battery_json());
     cJSON_AddItemToObject(o, "sensors", api_sensors_json());

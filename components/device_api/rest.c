@@ -1,4 +1,5 @@
 // REST routes of the status, Wi-Fi, sensor, display and system services (see device_api.h).
+#include <stdio.h>
 #include <string.h>
 #include "device_api.h"
 #include "http_server.h"
@@ -27,6 +28,30 @@ static const char *status_for(esp_err_t err)
 static esp_err_t get_status(httpd_req_t *req)
 {
     return send_or_500(req, api_status_json());
+}
+
+static esp_err_t get_time(httpd_req_t *req)
+{
+    return send_or_500(req, api_time_json());
+}
+
+static esp_err_t post_time(httpd_req_t *req)
+{
+    cJSON *body = http_recv_json(req);
+    if (body == NULL) {
+        return ESP_OK;
+    }
+    const cJSON *tz = cJSON_GetObjectItem(body, "tz");
+    char msg[MSG_LEN];
+    esp_err_t err = cJSON_IsString(tz) ? api_set_tz(tz->valuestring, msg, sizeof msg) : ESP_ERR_INVALID_ARG;
+    if (!cJSON_IsString(tz)) {
+        snprintf(msg, sizeof msg, "expected {\"tz\": \"<POSIX TZ string>\"}");
+    }
+    cJSON_Delete(body);
+    if (err != ESP_OK) {
+        return http_send_error(req, status_for(err), "%s", msg);
+    }
+    return send_or_500(req, api_time_json());
 }
 
 static esp_err_t get_wifi(httpd_req_t *req)
@@ -168,6 +193,8 @@ esp_err_t device_api_register_rest(void)
         esp_err_t (*fn)(httpd_req_t *);
     } routes[] = {
         { "/api/status", HTTP_GET, get_status },
+        { "/api/time", HTTP_GET, get_time },
+        { "/api/time", HTTP_POST, post_time },
         { "/api/wifi", HTTP_GET, get_wifi },
         { "/api/wifi/scan", HTTP_GET, get_wifi_scan },
         { "/api/wifi", HTTP_POST, post_wifi },

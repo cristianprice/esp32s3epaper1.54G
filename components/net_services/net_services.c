@@ -6,7 +6,9 @@
 #include <time.h>
 #include "display_svc.h"
 #include "esp_log.h"
+#include "esp_netif.h"
 #include "esp_netif_sntp.h"
+#include "esp_sntp.h"
 #include "esp_timer.h"
 #include "mdns.h"
 #include "nvs.h"
@@ -17,6 +19,7 @@ static const char *TAG = "net";
 
 #define NVS_NS        "net"
 #define NVS_KEY_HOST  "host"
+#define NVS_KEY_TZ    "tz"
 #define SNTP_SERVER   "pool.ntp.org"
 
 static char s_host[WIFI_MGR_HOST_MAX + 1] = NET_DEFAULT_HOSTNAME;
@@ -25,25 +28,59 @@ static volatile int64_t s_last_sync_us;
 static bool s_rtc_ok;
 static bool s_mdns_up;
 static esp_timer_handle_t s_rtc_write_timer;
+static char s_tz[NET_TZ_MAX + 1] = NET_DEFAULT_TZ;
+static volatile time_t s_last_sync_epoch;
+static volatile int s_last_drift_s;
+static bool s_sntp_up;
 
 // ---- time ----
 
+void net_services_format_utc(time_t t, char *buf, size_t len)
+{
+    struct tm tm;
+    gmtime_r(&t, &tm);
+    strftime(buf, len, "%Y-%m-%dT%H:%M:%SZ", &tm);
+}
+
+void net_services_format_local(time_t t, char *buf, size_t len)
+{
+    struct tm tm;
+    localtime_r(&t, &tm);
+    char off[8];
+    strftime(off, sizeof off, "%z", &tm);  // "+0200"
+    char base[24];
+    strftime(base, sizeof base, "%Y-%m-%dT%H:%M:%S", &tm);
+    snprintf(buf, len, "%s%.3s:%.2s", base, off, off + 3);
+}
+
 static void log_time(const char *what)
 {
-    time_t now = time(NULL);
-    struct tm tm;
-    gmtime_r(&now, &tm);
-    char buf[32];
-    strftime(buf, sizeof buf, "%Y-%m-%dT%H:%M:%SZ", &tm);
-    ESP_LOGI(TAG, "%s: %s", what, buf);
+    char u[32], l[32];
+    const time_t now = time(NULL);
+    net_services_format_utc(now, u, sizeof u);
+    net_services_format_local(now, l, sizeof l);
+    ESP_LOGI(TAG, "%s: %s (local %s)", what, u, l);
 }
 
 // esp_timer task: the SNTP callback runs in the lwIP thread, which must not wait on I2C.
 static void rtc_write_cb(void *arg)
 {
     (void)arg;
-    if (s_rtc_ok && rtc_pcf85063_set(time(NULL)) == ESP_OK) {
-        ESP_LOGI(TAG, "RTC set from SNTP");
+    if (!s_rtc_ok) {
+        return;
+    }
+    time_t rtc;
+    const time_t now = time(NULL);
+    if (rtc_pcf85063_get(&rtc) == ESP_OK) {
+        s_last_drift_s = (int)(rtc - now);
+        ESP_LOGI(TAG, "RTC drift vs NTP: %+d s", s_last_drift_s);
+    } else {
+        ESP_LOGI(TAG, "RTC had no valid time before this sync");
+    }
+    if (rtc_pcf85063_set(time(NULL)) == ESP_OK && rtc_pcf85063_get(&rtc) == ESP_OK) {
+        char u[32];
+        net_services_format_utc(rtc, u, sizeof u);
+        ESP_LOGI(TAG, "RTC set from SNTP; read back %s (%+d s vs system clock)", u, (int)(rtc - time(NULL)));
     }
 }
 
@@ -52,8 +89,91 @@ static void on_sntp_sync(struct timeval *tv)
     (void)tv;
     s_time_src = NET_TIME_SNTP;
     s_last_sync_us = esp_timer_get_time();
+    s_last_sync_epoch = time(NULL);
     log_time("SNTP sync");
     esp_timer_start_once(s_rtc_write_timer, 1000);
+}
+
+static esp_err_t sntp_restart_in_tcpip(void *ctx)
+{
+    (void)ctx;
+    esp_sntp_restart();
+    return ESP_OK;
+}
+
+time_t net_services_last_sync_epoch(void)
+{
+    return s_last_sync_epoch;
+}
+
+int net_services_last_drift_s(void)
+{
+    return s_last_drift_s;
+}
+
+// ---- time zone ----
+
+static bool tz_valid(const char *tz)
+{
+    const size_t n = tz ? strlen(tz) : 0;
+    if (n == 0 || n > NET_TZ_MAX || !((tz[0] >= 'A' && tz[0] <= 'Z') || (tz[0] >= 'a' && tz[0] <= 'z') || tz[0] == '<')) {
+        return false;
+    }
+    for (size_t i = 0; i < n; i++) {
+        if (tz[i] < 0x21 || tz[i] > 0x7E) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void tz_apply(void)
+{
+    setenv("TZ", s_tz, 1);
+    tzset();
+}
+
+void net_services_tz_init(void)
+{
+    nvs_handle_t h;
+    if (nvs_open(NVS_NS, NVS_READONLY, &h) == ESP_OK) {
+        char buf[sizeof s_tz];
+        size_t len = sizeof buf;
+        if (nvs_get_str(h, NVS_KEY_TZ, buf, &len) == ESP_OK && tz_valid(buf)) {
+            snprintf(s_tz, sizeof s_tz, "%s", buf);
+        }
+        nvs_close(h);
+    }
+    tz_apply();
+    ESP_LOGI(TAG, "time zone %s", s_tz);
+}
+
+const char *net_services_tz(void)
+{
+    return s_tz;
+}
+
+esp_err_t net_services_set_tz(const char *posix_tz)
+{
+    if (!tz_valid(posix_tz)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(NVS_NS, NVS_READWRITE, &h);
+    if (err == ESP_OK) {
+        err = nvs_set_str(h, NVS_KEY_TZ, posix_tz);
+        if (err == ESP_OK) {
+            err = nvs_commit(h);
+        }
+        nvs_close(h);
+    }
+    if (err != ESP_OK) {
+        return err;
+    }
+    snprintf(s_tz, sizeof s_tz, "%s", posix_tz);
+    tz_apply();
+    log_time("time zone changed");
+    return ESP_OK;
 }
 
 net_time_source_t net_services_time_source(void)
@@ -121,6 +241,14 @@ esp_err_t net_services_set_hostname(const char *hostname)
 void net_services_on_wifi(const wifi_mgr_status_t *st, void *ctx)
 {
     (void)ctx;
+    // A new station IP: resync the clock now (lwIP's SNTP then repeats hourly).
+    static bool s_had_ip;
+    const bool has_ip = st->mode == WIFI_MGR_MODE_STA && st->sta_connected;
+    if (has_ip && !s_had_ip && s_sntp_up) {
+        ESP_LOGI(TAG, "station up: SNTP resync");
+        esp_netif_tcpip_exec(sntp_restart_in_tcpip, NULL);
+    }
+    s_had_ip = has_ip;
     if (st->sta_probe) {
         return;  // brief station retry from the fallback soft-AP: keep showing the AP
     }
@@ -214,6 +342,7 @@ esp_err_t net_services_start(void)
     esp_sntp_config_t cfg = ESP_NETIF_SNTP_DEFAULT_CONFIG(SNTP_SERVER);
     cfg.sync_cb = on_sntp_sync;
     esp_err_t serr = esp_netif_sntp_init(&cfg);
+    s_sntp_up = serr == ESP_OK;
     if (serr != ESP_OK) {
         ESP_LOGE(TAG, "SNTP init failed: %s", esp_err_to_name(serr));
     }

@@ -135,7 +135,11 @@ App.tab({
         ["Flash / PSRAM", `${c.flash_mb} MB / ${c.psram_mb} MB`], ["MAC", c.mac],
         ["Firmware", d.firmware], ["ESP-IDF", d.idf], ["Built", d.built],
         ["Uptime", fmtDuration(s.uptime_s)],
-        ["Time (UTC)", t.utc ? `${t.utc.replace("T", " ").replace("Z", "")} (${t.source})` : "not set"],
+        ["Local time", t.local ? `${t.local.slice(0, 19).replace("T", " ")} ${t.tz_abbrev} (UTC${t.local.slice(19)})` : "not set"],
+        ["UTC", t.utc ? t.utc.replace("T", " ").replace("Z", "") : null],
+        ["Time source", t.source + (t.last_sync_local ? `, last NTP sync ${t.last_sync_local.slice(11, 19)}` +
+          (t.rtc_drift_s !== undefined ? `, RTC drift ${t.rtc_drift_s} s` : "") : "")],
+        ["Time zone", t.tz],
       ]));
       const w = s.wifi;
       netBody.replaceChildren(kv([

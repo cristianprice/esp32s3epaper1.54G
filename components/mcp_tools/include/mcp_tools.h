@@ -8,7 +8,7 @@
 //
 // This component registers the system, Wi-Fi, sensor and display tools and sets the
 // server instructions:
-//   device_info, reboot, wifi_status, wifi_scan, wifi_configure, wifi_forget,
+//   device_info, reboot, time_configure, wifi_status, wifi_scan, wifi_configure, wifi_forget,
 //   sensor_read, sensor_history, sensor_set_calibration, display_status, display_show_status
 #pragma once
 
