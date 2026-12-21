@@ -353,7 +353,17 @@ sim_index_t *sim_index_build(const sim_build_opts_t *o, sim_msgs_t *msgs)
         sim_msgs_add(msgs, true, 0, "walk uses symbolic OIDs: re-record it with snmpwalk -On");
     if (sparse && ix->bytes > o->budget)
         sim_msgs_add(msgs, false, 0, "sparse index still exceeds the budget");
-    ix->f = f;
+    fclose(f); /* reopened on demand by the cache */
+    ix->path = ssp_malloc(strlen(o->path) + 1);
+    if (!ix->path) {
+        sim_msgs_add(msgs, true, 0, "out of memory");
+        ix->f = NULL;
+        sim_index_free(ix);
+        ssp_free(rbuf);
+        ssp_free(sc);
+        return NULL;
+    }
+    memcpy(ix->path, o->path, strlen(o->path) + 1);
     ix->id = ++g_index_id ? g_index_id : ++g_index_id;
     ix->refs = 1;
     ix->build_ms = ssp_now_ms() - t0;
@@ -375,6 +385,7 @@ void sim_index_free(sim_index_t *ix)
 {
     if (!ix) return;
     if (ix->f) fclose(ix->f);
+    ssp_free(ix->path);
     ssp_free(ix->ent);
     ssp_free(ix->arena);
     ssp_free(ix);
@@ -390,7 +401,7 @@ typedef struct {
 static size_t cache_fill(void *ctx, uint32_t off, uint8_t *dst, size_t n)
 {
     cache_src_t *s = ctx;
-    return sim_cache_read(s->cache, s->ix->id, s->ix->f, off, dst, n);
+    return sim_cache_read(s->cache, s->ix, off, dst, n);
 }
 
 /* Parses a record into hit; false if it is not a valid value record. */
@@ -414,7 +425,7 @@ sim_lk_t sim_index_lookup(sim_index_t *ix, sim_io_t *io, const uint8_t *key, siz
         if (exact && ent_cmp_key(ix, i, key, klen) != 0) return SIM_LK_NONE;
         ent_get(ix, i, &ko, &kl, &ro, &rl);
         if (rl > io->cap) return SIM_LK_STALE;
-        if (sim_cache_read(io->cache, ix->id, ix->f, ro, io->buf, rl) != rl) return SIM_LK_STALE;
+        if (sim_cache_read(io->cache, ix, ro, io->buf, rl) != rl) return SIM_LK_STALE;
         if (!parse_hit(ix, (const char *)io->buf, rl, hit)) return SIM_LK_STALE;
         if (sim_key_cmp(hit->key, hit->klen, ix->arena + ko, kl) != 0) return SIM_LK_STALE;
         hit->rec_off = ro;
@@ -470,7 +481,7 @@ sim_lk_t sim_index_lookup(sim_index_t *ix, sim_io_t *io, const uint8_t *key, siz
     }
     if (!found) return SIM_LK_NONE;
     /* Re-read the winning record (the scan window has moved on). */
-    if (blen > io->cap || sim_cache_read(io->cache, ix->id, ix->f, boff, io->buf, blen) != blen)
+    if (blen > io->cap || sim_cache_read(io->cache, ix, boff, io->buf, blen) != blen)
         return SIM_LK_STALE;
     if (!parse_hit(ix, (const char *)io->buf, blen, hit)) return SIM_LK_STALE;
     hit->rec_off = boff;
@@ -491,7 +502,7 @@ bool sim_index_foreach(sim_index_t *ix, sim_cache_t *cache, sim_iter_cb cb, void
         for (uint32_t i = 0; i < ix->count && ok; i++) {
             uint32_t ko, kl, ro, rl;
             ent_get(ix, i, &ko, &kl, &ro, &rl);
-            if (rl > RD_CAP || sim_cache_read(cache, ix->id, ix->f, ro, buf, rl) != rl ||
+            if (rl > RD_CAP || sim_cache_read(cache, ix, ro, buf, rl) != rl ||
                 !parse_hit(ix, (const char *)buf, rl, h) ||
                 sim_key_cmp(h->key, h->klen, ix->arena + ko, kl) != 0) {
                 ok = false;

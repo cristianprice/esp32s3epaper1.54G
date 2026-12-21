@@ -118,7 +118,7 @@ static bool idx_unref(sim_index_t *ix) { return ix && --ix->refs == 0; }
 static void idx_destroy(sim_index_t *ix)
 {
     if (!ix) return;
-    sim_cache_drop(G->cache, ix->id);
+    sim_cache_drop(G->cache, ix);
     sim_index_free(ix);
 }
 
@@ -570,6 +570,7 @@ void snmp_sim_default_config(snmp_sim_config_t *c)
     c->watch_interval_ms = 5000;
     c->evict_idle_ms = 60000;
     c->overlay_max = 10000;
+    c->max_open_files = 4;
     c->background = true;
     c->worker_stack = 6144;
     c->worker_prio = 3;
@@ -592,7 +593,7 @@ snmp_sim_err_t snmp_sim_init(const snmp_sim_config_t *cfg)
     G->g = ssp_mutex_create();
     G->op = ssp_mutex_create();
     G->ev = ssp_event_create();
-    G->cache = sim_cache_create(G->cfg.cache_size, G->cfg.cache_block);
+    G->cache = sim_cache_create(G->cfg.cache_size, G->cfg.cache_block, G->cfg.max_open_files);
     G->io.cache = G->cache;
     G->io.cap = RD_CAP;
     G->io.buf = ssp_malloc(RD_CAP);

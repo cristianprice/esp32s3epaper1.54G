@@ -84,14 +84,19 @@ bool sim_rd_next(sim_rd_t *r, sim_rec_t *rec); /* false at end */
 /* ---------------- formatting helpers ---------------- */
 bool sim_is_printable(const uint8_t *p, size_t n);  /* net-snmp rule: isprint || isspace */
 
-/* ---------------- block cache ---------------- */
+/* ---------------- block cache ----------------
+ * Also owns the open FILE handles of the indexes: at most `max_files` are open (LRU), opened on
+ * demand and checked against the index's size/mtime when reopened (sd_service has a global
+ * open-file limit). */
+struct sim_index;
 typedef struct sim_cache sim_cache_t;
-sim_cache_t *sim_cache_create(size_t size, size_t block);
+sim_cache_t *sim_cache_create(size_t size, size_t block, uint32_t max_files);
 void sim_cache_destroy(sim_cache_t *c);
-/* Reads n bytes at off of file `f` (cache key `file_id`). Returns bytes read. Thread safe. */
-size_t sim_cache_read(sim_cache_t *c, uint32_t file_id, FILE *f, uint32_t off, uint8_t *dst,
-                      size_t n);
-void sim_cache_drop(sim_cache_t *c, uint32_t file_id);
+/* Reads n bytes at off of the index's file. Returns bytes read (short = end of file, I/O error,
+ * or the file no longer matches the index). Thread safe. */
+size_t sim_cache_read(sim_cache_t *c, struct sim_index *ix, uint32_t off, uint8_t *dst, size_t n);
+/* Forgets the index: drops its blocks and closes its file. */
+void sim_cache_drop(sim_cache_t *c, struct sim_index *ix);
 void sim_cache_stats(sim_cache_t *c, uint32_t *hits, uint32_t *misses);
 
 /* ---------------- index ---------------- */
@@ -109,7 +114,9 @@ void sim_msgs_free(sim_msgs_t *ms);
 
 typedef struct sim_index {
     uint32_t id;            /* cache key, unique per build */
-    FILE    *f;
+    FILE    *f;             /* open on demand by the cache (NULL = closed) */
+    char    *path;
+    bool     stale;         /* reopened file no longer matches */
     snmp_sim_format_t fmt;
     uint32_t file_size;
     int64_t  mtime;

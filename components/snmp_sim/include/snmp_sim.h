@@ -95,6 +95,8 @@ typedef struct {
     uint32_t watch_interval_ms;   /* background directory/stat poll, default 5000; 0 = none */
     uint32_t evict_idle_ms;       /* only datasets idle this long are dropped for budget, 60000 */
     uint32_t overlay_max;         /* overlay entries per dataset, default 10000 */
+    uint32_t max_open_files;      /* dataset files kept open (LRU), default 4, max 16; the
+                                     builder and save use one more each while running */
     bool     background;          /* start the worker task (default true); false = builds run
                                      synchronously in the calling task (tests) */
     uint32_t worker_stack;        /* default 6144 */

@@ -807,6 +807,38 @@ static void test_lru(void)
     /* a comes back on use */
     CHECK_EQ(snmp_sim_get("a", o, n, &v), SNMP_SIM_OK);
     snmp_sim_deinit();
+
+    /* more datasets than open file handles: files are reopened on demand */
+    setup_dir("fh");
+    for (int i = 0; i < 6; i++) {
+        char p[128];
+        snprintf(p, sizeof p, TMP "/fh/d%d.snmprec", i);
+        gen_file(p, SNMP_SIM_FMT_SNMPREC, 2, 50);
+    }
+    c = cfg_for("fh", false);
+    c.max_open_files = 2;
+    c.cache_size = 4 * 4096; /* tiny cache: force file reads */
+    snmp_sim_init(&c);
+    bool ok = true;
+    for (int round = 0; round < 3; round++) {
+        for (int i = 0; i < 6; i++) {
+            char nm[16];
+            snprintf(nm, sizeof nm, "d%d", i);
+            for (uint32_t r = 1; r <= 50; r += 7) {
+                snmp_sim_value_t ev;
+                gen_oid(2, r, o, &n);
+                gen_value(2, r, &ev);
+                if (snmp_sim_get(nm, o, n, &v) != SNMP_SIM_OK || !value_eq(&v, &ev)) ok = false;
+            }
+        }
+    }
+    CHECK(ok);
+    /* a file replaced while its handle was closed: detected as stale, re-indexed */
+    write_text(TMP "/fh/d0.snmprec", "1.3.6.1.2.1.1.1.0|4|replaced while closed\n");
+    CHECK_EQ(get_s("d0", "1.3.6.1.4.1.99999.2.1.2.1.1", &v), SNMP_SIM_ERR_NOT_READY);
+    snmp_sim_poll();
+    CHECK(get_s("d0", "1.3.6.1.2.1.1.1.0", &v) == SNMP_SIM_OK && val_str(&v, "replaced while closed"));
+    snmp_sim_deinit();
 }
 
 /* Change detection with the background worker: rate limit and atomic swap. */

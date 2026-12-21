@@ -1,6 +1,7 @@
 /* Block cache over dataset files: fixed-size blocks in PSRAM, LRU replacement, keyed by
  * (index generation id, block number) so a rebuilt index never sees blocks of an older one. */
 #include <string.h>
+#include <sys/stat.h>
 #include "sim_internal.h"
 
 typedef struct {
@@ -10,8 +11,12 @@ typedef struct {
     uint32_t len;      /* valid bytes (short at end of file) */
 } blk_t;
 
+#define MAX_HANDLES 16
+
 struct sim_cache {
     ssp_mutex_t *lock;
+    sim_index_t *open[MAX_HANDLES]; /* most recently used last */
+    uint32_t nopen, max_files;
     size_t   bsize;
     uint32_t n;
     uint8_t *data;
@@ -20,7 +25,7 @@ struct sim_cache {
     uint32_t hits, misses;
 };
 
-sim_cache_t *sim_cache_create(size_t size, size_t block)
+sim_cache_t *sim_cache_create(size_t size, size_t block, uint32_t max_files)
 {
     if (block < 512) block = 512;
     uint32_t n = (uint32_t)(size / block);
@@ -28,6 +33,7 @@ sim_cache_t *sim_cache_create(size_t size, size_t block)
     sim_cache_t *c = ssp_calloc(1, sizeof(*c));
     if (!c) return NULL;
     c->lock = ssp_mutex_create();
+    c->max_files = max_files < 1 ? 1 : (max_files > MAX_HANDLES ? MAX_HANDLES : max_files);
     c->bsize = block;
     c->n = n;
     c->data = ssp_malloc((size_t)n * block);
@@ -48,8 +54,42 @@ void sim_cache_destroy(sim_cache_t *c)
     ssp_free(c);
 }
 
-static blk_t *get_block(sim_cache_t *c, uint32_t file_id, FILE *f, uint32_t blkno, uint8_t **data)
+static void close_slot(sim_cache_t *c, uint32_t i)
 {
+    sim_index_t *ix = c->open[i];
+    if (ix->f) fclose(ix->f);
+    ix->f = NULL;
+    memmove(&c->open[i], &c->open[i + 1], (c->nopen - i - 1) * sizeof(c->open[0]));
+    c->nopen--;
+}
+
+/* The index's file, opened if needed (closing the least recently used one). Lock held. */
+static FILE *file_of(sim_cache_t *c, sim_index_t *ix)
+{
+    for (uint32_t i = 0; i < c->nopen; i++) {
+        if (c->open[i] != ix) continue;
+        memmove(&c->open[i], &c->open[i + 1], (c->nopen - i - 1) * sizeof(c->open[0]));
+        c->open[c->nopen - 1] = ix;
+        return ix->f;
+    }
+    if (ix->stale || !ix->path) return NULL;
+    if (c->nopen >= c->max_files) close_slot(c, 0);
+    FILE *f = fopen(ix->path, "rb");
+    if (!f) return NULL;
+    struct stat st;
+    if (fstat(fileno(f), &st) != 0 || (uint32_t)st.st_size != ix->file_size || (int64_t)st.st_mtime != ix->mtime) {
+        fclose(f);
+        ix->stale = true; /* replaced since the index was built */
+        return NULL;
+    }
+    ix->f = f;
+    c->open[c->nopen++] = ix;
+    return f;
+}
+
+static blk_t *get_block(sim_cache_t *c, sim_index_t *ix, uint32_t blkno, uint8_t **data)
+{
+    uint32_t file_id = ix->id;
     uint32_t victim = 0, oldest = UINT32_MAX;
     for (uint32_t i = 0; i < c->n; i++) {
         blk_t *b = &c->b[i];
@@ -63,6 +103,8 @@ static blk_t *get_block(sim_cache_t *c, uint32_t file_id, FILE *f, uint32_t blkn
         if (age < oldest) { oldest = age; victim = i; }
     }
     c->misses++;
+    FILE *f = file_of(c, ix);
+    if (!f) return NULL;
     blk_t *b = &c->b[victim];
     uint8_t *d = c->data + (size_t)victim * c->bsize;
     b->file_id = 0;
@@ -78,15 +120,14 @@ static blk_t *get_block(sim_cache_t *c, uint32_t file_id, FILE *f, uint32_t blkn
     return b;
 }
 
-size_t sim_cache_read(sim_cache_t *c, uint32_t file_id, FILE *f, uint32_t off, uint8_t *dst,
-                      size_t n)
+size_t sim_cache_read(sim_cache_t *c, sim_index_t *ix, uint32_t off, uint8_t *dst, size_t n)
 {
     size_t total = 0;
     ssp_mutex_lock(c->lock, UINT32_MAX);
     while (n) {
         uint32_t blkno = (uint32_t)(off / c->bsize), boff = (uint32_t)(off % c->bsize);
         uint8_t *d;
-        blk_t *b = get_block(c, file_id, f, blkno, &d);
+        blk_t *b = get_block(c, ix, blkno, &d);
         if (!b || boff >= b->len) break;
         size_t take = b->len - boff;
         if (take > n) take = n;
@@ -101,11 +142,13 @@ size_t sim_cache_read(sim_cache_t *c, uint32_t file_id, FILE *f, uint32_t off, u
     return total;
 }
 
-void sim_cache_drop(sim_cache_t *c, uint32_t file_id)
+void sim_cache_drop(sim_cache_t *c, sim_index_t *ix)
 {
     ssp_mutex_lock(c->lock, UINT32_MAX);
     for (uint32_t i = 0; i < c->n; i++)
-        if (c->b[i].file_id == file_id) c->b[i].file_id = 0;
+        if (c->b[i].file_id == ix->id) c->b[i].file_id = 0;
+    for (uint32_t i = 0; i < c->nopen; i++)
+        if (c->open[i] == ix) { close_slot(c, i); break; }
     ssp_mutex_unlock(c->lock);
 }
 
