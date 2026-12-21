@@ -83,7 +83,7 @@ typedef enum {
 typedef void (*sd_event_cb_t)(sd_event_t event, void *arg);
 
 esp_err_t sd_service_start(void);
-esp_err_t sd_service_on_event(sd_event_cb_t cb, void *arg);   // up to 4 listeners
+esp_err_t sd_service_on_event(sd_event_cb_t cb, void *arg);   // up to 8 listeners
 
 esp_err_t sd_mount(void);     // ESP_OK if mounted (already or now)
 // ESP_ERR_INVALID_STATE while files are open. After an unmount on request the card stays

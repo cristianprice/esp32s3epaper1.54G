@@ -921,3 +921,5 @@ when the table has no `ota_0` partition.
   service; REST `/api/audio/*` and the live-listen WebSocket; MCP audio tools; Audio tab;
   alert hooks (MCP call hook in `mcp_server`, low-battery callback in `sys_info`, SD and Wi-Fi
   listeners in `main.c`). Not yet run on the board.
+- **Phase 9: SD event listeners 4 -> 8**: `http_sim`, `audio_svc` and `main.c` (SD beeps) use 3
+  slots; room for `snmp_sim` and later listeners.

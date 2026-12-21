@@ -23,7 +23,7 @@ static const char *TAG = "sd";
 
 #define PROBE_MOUNTED_MS   2000
 #define PROBE_UNMOUNTED_MS 3000
-#define LISTENERS_MAX      4
+#define LISTENERS_MAX      8
 // Transfer buffers and FIL objects: PSRAM (default, PSRAM-first rule) or internal DMA RAM.
 // The SDMMC driver bounces non-DMA-capable buffers through its own small internal buffer.
 #ifndef SD_XFER_BUF_INTERNAL
