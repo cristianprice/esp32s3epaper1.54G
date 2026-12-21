@@ -89,3 +89,6 @@ table.ftable { width: 100%; border-collapse: collapse; font-size: 14px; margin-t
   .big div { font-size: 24px; }
 }
 ul.plain { list-style: none; margin: 0; padding: 0; }
+img.epd { display: block; width: 200px; height: 200px; image-rendering: pixelated; background: #fff;
+          border: 1px solid var(--line); border-radius: 4px; margin-bottom: 8px; }
+img.epd.big { width: 100%; max-width: 400px; height: auto; aspect-ratio: 1; }

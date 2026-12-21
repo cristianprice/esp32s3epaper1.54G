@@ -98,6 +98,9 @@ App.tab({
           : el("a", { href: sdFileUrl(full), target: "_blank" }, f.name);
         const acts = el("span", { class: "acts" });
         if (!f.dir) acts.append(el("a", { href: sdFileUrl(full, "&download=1"), title: "Download" }, "⤓"));
+        if (!f.dir && /\.(jpe?g|png|bmp)$/i.test(f.name)) {
+          acts.append(el("button", { type: "button", title: "Show on the e-paper", onclick: () => showOnScreen(full) }, "▣"));
+        }
         acts.append(
           el("button", { type: "button", title: "Rename or move", onclick: () => rename(full, f.name) }, "✎"),
           el("button", { type: "button", class: "danger", title: "Delete", onclick: () => del(full, f.dir) }, "✕"));
@@ -110,6 +113,13 @@ App.tab({
         ? el("table", { class: "ftable" }, el("thead", {}, el("tr", {}, el("th", {}, "Name"), el("th", { class: "num" }, "Size"),
             el("th", { class: "date" }, "Modified"), el("th", {}, ""))), el("tbody", {}, rows))
         : el("p", { class: "muted" }, "Empty folder."));
+    }
+
+    async function showOnScreen(full) {
+      try {
+        await App.api("/api/display/image", { method: "POST", body: { path: full } });
+        App.toast(`Showing ${full}; the panel refresh takes ~20 s (options: Screen tab)`, 5000);
+      } catch (e) { App.toast(e.message, 6000); }
     }
 
     async function rename(full, name) {

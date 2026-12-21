@@ -96,6 +96,8 @@ App.tab({
       calForm);
 
     const devBody = el("div"), memBody = el("div"), pwrBody = el("div"), netBody = el("div"), dispBody = el("div");
+    const thumb = el("img", { class: "epd", alt: "what the e-paper shows", title: "Screen tab" });
+    let thumbKey = "";
     const dispBtn = el("button", { type: "button" }, "Toggle status screen");
     dispBtn.addEventListener("click", async () => {
       try { await App.api("/api/display/status", { method: "POST", body: {} }); App.toast("Display: refresh queued (~20 s)"); refresh(); }
@@ -120,7 +122,8 @@ App.tab({
       card("Network", netBody),
       el("section", { class: "card" }, el("h2", {}, "Power"), pwrBody, el("div", { class: "row" }, offBtn)),
       card("Memory", memBody),
-      el("section", { class: "card" }, el("h2", {}, "Display"), dispBody, el("div", { class: "row" }, dispBtn, rebootBtn)));
+      el("section", { class: "card" }, el("h2", {}, "Display"), el("a", { href: "#screen" }, thumb), dispBody,
+        el("div", { class: "row" }, dispBtn, rebootBtn)));
 
     let calFilled = false;
     async function refresh() {
@@ -173,8 +176,12 @@ App.tab({
       dispBody.replaceChildren(kv([
         ["Screen", ds.screen + (ds.refreshing ? " (refreshing…)" : "")],
         ["Toolbar", ds.toolbar.network === "none" ? "no wifi" : (ds.toolbar.network === "ap" ? "AP " : "") + ds.toolbar.ip],
+        ["Image", screenImageText(ds.image)],
         ["Refreshes", ds.refresh_count + (ds.last_refresh_s_ago !== undefined ? `, last ${fmtDuration(ds.last_refresh_s_ago)} ago` : "")],
       ]));
+      const im = ds.image || {};
+      const key = [ds.screen, ds.refresh_count, ds.refreshing, im.kind, im.path, im.set_at, im.color, im.loading].join("|");
+      if (key !== thumbKey) { thumbKey = key; thumb.src = "/api/display/preview?t=" + Date.now(); }
     }
     async function loadHistory() {
       try {

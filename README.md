@@ -104,8 +104,21 @@ Open `http://simstation-154g.local:8080/` (or `http://<ip>:8080/`; in soft-AP mo
 - **SD card:** card info (type, file system, free space, serial, bus) with mount/unmount;
   a Services card with the FTP switch, read-only switch, URL, sessions and counters;
   file browser with breadcrumbs, upload (button or drag and drop, one file at a time with a
-  progress bar and rate), download, open in the browser, rename/move, delete, new folder.
-- **Screen, Audio, Simulation, SNMP:** placeholders; later phases add them.
+  progress bar and rate), download, open in the browser, rename/move, delete, new folder,
+  "show on the e-paper" (▣) on JPEG/PNG/BMP files.
+- **Screen:** what the panel shows (a PNG rendered by the device, refreshed when the screen
+  changes) with the current image, its options, the source size and the last refresh; status
+  screen on/off; clear the image area to a colour. **New image:** upload a file (button or drag
+  and drop) or pick one from `/images` on the card; rotate (0/90/180/270), fit (fit = whole
+  image with white bars, fill = crop, stretch) and dithering (Floyd-Steinberg or nearest
+  colour); every change shows a live preview rendered by the device (dry run, the panel is not
+  touched); **Apply** saves an upload to `/images/` and shows it. Uploads are re-encoded in the
+  browser first: drawn on a white canvas (transparency over white, as on the device), scaled to
+  at most 800 px and saved as a baseline JPEG (`canvas.toBlob`), so progressive JPEGs and big
+  photos work and travel fast.
+- **Status:** the Display card has a thumbnail of the screen (click: Screen tab) and the current
+  image.
+- **Audio, Simulation, SNMP:** placeholders; later phases add them.
 
 The server (`http_server`) listens on 8080 with control port 32780 (other httpd instances
 will use other control ports), wildcard URI matching and room for 112 routes. Each service
@@ -677,3 +690,7 @@ when the table has no `ota_0` partition.
   to `/images/`), `GET /api/display/preview`, `POST /api/display/clear`, `POST /api/display/draw`,
   richer `GET /api/display`; MCP `display_set_image`, `display_get_image`, `display_draw`,
   `display_clear`.
+- **Phase 8: Screen tab**: upload (re-encoded to a baseline JPEG of at most 800 px in the
+  browser) or pick from the card, rotate/fit/dither with a live device-rendered preview, apply,
+  clear, status screen; screen thumbnail on the Status tab; "show on the e-paper" in the SD
+  browser.
