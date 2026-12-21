@@ -288,6 +288,17 @@ static void save_shown(display_screen_t screen)
     nvs_close(h);
 }
 
+static void forget_shown(void)
+{
+    nvs_handle_t h;
+    if (nvs_open(NVS_NS, NVS_READWRITE, &h) != ESP_OK) {
+        return;
+    }
+    nvs_erase_key(h, "hash");
+    nvs_commit(h);
+    nvs_close(h);
+}
+
 // ---- task ----
 
 static int batt_step(int shown, int pct)
@@ -370,6 +381,10 @@ static void display_task(void *arg)
         s_state.refreshing = true;
         portEXIT_CRITICAL(&s_mux);
 
+        // Until this refresh completes the panel content is unknown (a reset or an error
+        // mid-refresh must not leave a stale "already shown" hash behind).
+        s_shown_known = false;
+        forget_shown();
         const int64_t t0 = esp_timer_get_time();
         const esp_err_t err = epd_show(s_frame);
         last_refresh = esp_timer_get_time();

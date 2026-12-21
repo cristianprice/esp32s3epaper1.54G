@@ -122,4 +122,5 @@ when the table has no `ota_0` partition.
   toggles the status screen.
 - **Phase 2**: `sensors` with the SHTC3 on the shared I2C bus: 10 s sampling cache,
   unavailable after 3 misses, 1-minute averages for 24 h in PSRAM, calibration offsets in
-  NVS, ID register.
+  NVS, ID register. Display: the stored frame hash is cleared before each refresh, so an
+  error or reset mid-refresh leads to a redraw instead of a stale "already shown".
