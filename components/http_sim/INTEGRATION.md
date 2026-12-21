@@ -19,10 +19,12 @@ integration, which this file's sections below predate:
   reaper closes idle keep-alive sessions (2 s idle when all sessions are used, 30 s otherwise).
 - Small reads (`routes.json`, PEM) go through a short internal buffer (`port_idf.c`), and
   `sd_service` allocates its 16 KB bounce buffer on the first PSRAM I/O instead of every open.
-- On the board: PSRAM listener/worker stacks work with mbedTLS (no fallback needed); stack
-  marks: `hs_init` 2.1 KB free of 6 KB, `hs_tls` 2.0 KB free of 8 KB, HTTPS listener 6.9 KB
-  free of 10 KB after RSA-2048 handshakes, 8080 httpd 2.1 KB free of 7 KB after profile
-  switches.
+- On the board: PSRAM listener/worker stacks work with mbedTLS (no fallback needed). Stack
+  marks (free of total): `hs_init` 2.1 of 6 KB; `hs_tls` 2.0-2.1 of 8 KB (device certificate,
+  RSA-2048 profile pair and broken-pair fallback, read from the serial log); HTTPS listener
+  7.6 of 10 KB read right after RSA-2048 handshakes (6.9 KB with the ECDSA device
+  certificate); HTTP listener 2.4 of 4 KB; workers about 7.4 of 8 KB; 8080 httpd 2.1-2.4 of
+  7 KB after profile switches.
 
 This file lists everything the integrating (board-owning) agent must add.
 
