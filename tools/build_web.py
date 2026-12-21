@@ -1,7 +1,7 @@
 """Bundles and gzips the web app into components/web_ui/web_assets.c.
 
 components/web_ui/web/index.html is the page; its <!--CSS--> and <!--JS--> markers are
-replaced by web/app.css and by every web/js/*.js file in name order (00_core.js first; each
+replaced by web/app.css plus every web/css/*.css file, and by every web/js/*.js file in name order (00_core.js first; each
 later file adds one tab). The result is gzipped (mtime 0, reproducible) and written as a C
 byte array. The file is rewritten only when its content changes, so builds stay incremental.
 
@@ -21,6 +21,9 @@ def build(project_dir):
         html = f.read()
     with open(os.path.join(web, "app.css"), encoding="utf-8") as f:
         css = f.read()
+    for path in sorted(glob.glob(os.path.join(web, "css", "*.css"))):  # per-tab styles, in name order
+        with open(path, encoding="utf-8") as f:
+            css += "/* ---- " + os.path.basename(path) + " ---- */\n" + f.read()
     js_parts = []
     for path in sorted(glob.glob(os.path.join(web, "js", "*.js"))):
         with open(path, encoding="utf-8") as f:
