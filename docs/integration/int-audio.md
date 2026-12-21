@@ -2,7 +2,8 @@
 
 Branch `int/audio`, from `main` at d1609ea. It merges `feat/audio-core` (ea645b1) with
 `--no-ff` and wires it in. It builds with zero warnings. **Nothing here has run on the
-board:** the test script below has only been dry-run against a local mock.
+board.** The test script was dry-run against a local mock only for `status` and `live`.
+Its WAV checker was also run on synthetic data.
 
 ## What was wired
 
@@ -65,15 +66,17 @@ Main's working tree (phase 12) touches some of the same lines. Keep both sides i
 - **Layout primitives:** this branch's `app.css` (d1609ea) has no `--ctl-h`, `.stack`,
   `.actions` or card-masonry class. They are defined at the top of `web/css/50_audio.css`:
   - `--ctl-h`, `.stack` and `.actions`, as in main's af7bc8b;
-  - `.masonry`: `columns: 3` (2 below 900 px, 1 below 560 px), cards with
-    `break-inside: avoid`. The wrapper spans the grid (`grid-column: 1 / -1`).
+  - card masonry, done the way main's 20ffb3a does it: `main` is the column container. The
+    tab sets `view.dataset.tab = "audio"` and clears it in `leave()`. The rules are
+    `main[data-tab=audio] { columns: 3 }` (2 below 900 px, 1 below 560 px), children with
+    `break-inside: avoid`, and `.wide` with `column-span: all`.
 
-  When merging, delete that block (the first 11 lines). If main named the masonry class
-  differently, rename `masonry` in `50_audio.js` (one place, `const cols`). Everything else
-  in the file is scoped to `.au` or uses `au-*` classes.
+  When merging, delete that block (the first 14 lines), except
+  `main[data-tab=audio] { columns: 3; }`: main's default is 2 columns. Everything else in the
+  file is scoped to `.au` or uses `au-*` classes.
 - **Card layout:**
-  - The Recorder, Now playing, Live listen and Alert beeps cards sit in the masonry wrapper.
-    Recordings is a full-width card below it.
+  - The Recorder, Now playing, Live listen and Alert beeps cards flow in the columns.
+    Recordings is a `.wide` card that spans all columns below them.
   - Labels sit above their controls (rate, stop-after, mic gain in one `.row`).
   - The pattern select and the Test button share one `.row`.
   - The number input is 96 px wide.
@@ -152,12 +155,21 @@ fixtures in `/sdcard/test-audio`.
 | `live` | WebSocket for 30 s (`--live-seconds`): measures samples/s (expects 15,200 to 16,300), the largest gap between messages (under 400 ms), the device's `live_dropped` delta (at most 1 per second), frames not all zero, monitoring ends when the socket closes. Then live during a 44.1 kHz recording: about 16 k samples/s and a correct 6 s file |
 | `busy` | during playback: record → 409; beep is mixed in; live → `{"error":"busy"}` + close. Record with `force` stops the playback. During recording: play → 409, beep → 409. Play with `force` finalises the recording (header checked) |
 | `pause` | pause holds the position, resume continues; volume 100/30/0/back |
-| `reboot` (`--power`) | record, then `POST /api/reboot`. `esp_restart()` skips the shutdown hooks, so the header keeps its placeholder sizes. After the reboot the file must have a valid header and 3 to 6 s of audio (the boot-time repair). The serial log should show `header repaired` |
+| `reboot` (`--power`) | record, then `POST /api/reboot`. `api_reboot()` calls `esp_restart()` directly. The shutdown hooks run only from `power.c` (`board_shutdown_run()`), and nothing uses `esp_register_shutdown_handler`, so the header keeps its placeholder sizes. After the reboot the file must have a valid header and 3 to 6 s of audio (the boot-time repair). The serial log should show `header repaired` |
 | `poweroff` (`--power`) | record, then `POST /api/power/off {"wake_after_s":10}`, on USB only. The shutdown hook finalises the file before the card is unmounted; header checked after the wake |
 
 The mock used for the dry run (bundled web page, canned JSON, WebSocket sine) is not in the
-repo. With it, the live path measured 16,0xx samples/s, 0 gaps and a buffer of about 170 ms,
-on both AudioWorklet and ScriptProcessor.
+repo.
+
+- `status` and `live` passed against it. `record` failed only on mock limits (no
+  `max_seconds` auto-stop).
+- `fixtures`, `mcp`, `beep`, `busy`, `pause`, `reboot` and `poweroff` have **never run**, so
+  expect script bugs on the first board run.
+- In the browser, the live path measured about 16,000 samples/s, 0 gaps and a buffer of about
+  170 ms, on both AudioWorklet and ScriptProcessor.
+- Not exercised at all:
+  - the JS resampler (used when the browser refuses a 16 kHz AudioContext);
+  - real device timing.
 
 ### What the user must listen to or look at
 
@@ -182,8 +194,8 @@ on both AudioWorklet and ScriptProcessor.
      station gets its address. That is expected.
    - Turn an event off in the Alerts card and it is silent.
    - `mcp_command` is off by default. Switch it on and any non-audio MCP tool call beeps.
-7. **Web tab layout** at about 1280 px and about 400 px. It was checked on the mock: aligned,
-   no horizontal scroll, no console errors.
+7. **Web tab layout** at about 1280, 720 and 400 px. It was checked on the mock (3, 2 and 1
+   columns): aligned, no horizontal scroll, no console errors.
 
 ### Tuning knobs (in `components/audio_svc/audio_svc.c`)
 
@@ -202,8 +214,15 @@ on both AudioWorklet and ScriptProcessor.
 - **A stalled live listener blocks port 8080.**
   - Every WebSocket send runs in the server task.
   - If a client stops reading while its TCP window is full, `httpd` blocks for up to its send
-    timeout (5 s). The sender then gives up and closes the socket. Meanwhile the web app and
-    MCP on 8080 are stalled.
+    timeout (`send_wait_timeout = 10` s in `http_server.c`). The sender then gives up and
+    closes the socket. Meanwhile the web app and MCP on 8080 are stalled.
+- **The reverse: slow handlers cause live gaps.**
+  - The sends queue behind whatever inline handler the server task is running, and the
+    device's live ring holds only 240 ms. Any slow handler therefore gives dropped frames
+    (`live_dropped`).
+  - Examples: a Wi-Fi scan, an MCP call of the inline kind, a recording stop, and
+    `GET /api/audio/recordings`, which reads up to 200 WAV headers.
+  - The page polls `/api/audio` at most one request at a time.
   - The fallback is `httpd_ws_send_data_async()` with a dedicated socket write, if that
     shows up in tests.
 - **Free-context close.** The session's `free_ctx` calls `audio_svc_live_close()` in the
