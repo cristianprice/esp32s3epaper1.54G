@@ -33,6 +33,8 @@ snmp_sim_err_t snmp_sim_init(const snmp_sim_config_t *cfg);   /* scans cfg->dir,
 void snmp_sim_set_real_community(const char *community);      /* a dataset named like it is flagged, never served */
 void snmp_sim_set_storage_available(bool available);          /* SD removed/back */
 void snmp_sim_poll(void);                                     /* directory rescan + stat; worker does it every 5 s */
+void snmp_sim_file_begin_write(const char *path);             /* uploader: before writing/deleting/renaming a file in the dir */
+void snmp_sim_file_end_write(const char *path);               /* uploader: after; re-scans and re-indexes */
 
 /* agent path (SNMP receive task) */
 bool snmp_sim_exists(const char *name);                       /* dataset present, enabled, not flagged */
@@ -188,10 +190,57 @@ sd_service_on_event(sim_sd_event, NULL);
   checking size and mtime. The builder and `save` each hold one more while they run. So budget 6
   for `snmp_sim`, or lower `max_open_files`.
 - Create `/sdcard/snmp` at mount time if it is missing (`sd_mkdir("/snmp", false)`).
-- **Uploads:** when FTP `STOR`, a web upload or MCP `sd_write` finishes a file in `/sdcard/snmp`,
-  call `snmp_sim_poll()`. It finds new datasets and re-indexes changed ones at once. Calling
-  `snmp_sim_reindex(name, false)` also works for a known name. Without either, the 5 s watcher
-  picks the change up.
+- **Uploads (required).** `CONFIG_FATFS_FS_LOCK=0` in this project, so FatFs does not stop a
+  write, unlink or rename of a file that `snmp_sim` holds open; it just corrupts the reads.
+  Every writer of a file in `/sdcard/snmp` must bracket the write:
+  - the writers are FTP `STOR`/`DELE`/`RNFR`+`RNTO`, the web upload, and MCP `sd_write` (every
+    chunk sequence) and delete/rename;
+  - before opening the file: `snmp_sim_file_begin_write("/sdcard/snmp/<file>")`. It closes
+    `snmp_sim`'s handles on the file, waits for a running index build of it, and holds the
+    dataset; requests get no response meanwhile.
+  - after closing it, also on error: `snmp_sim_file_end_write(path)`. It re-scans the directory,
+    so new datasets appear at once, and re-indexes the dataset; with unsaved edits the dataset
+    goes to `conflict`.
+  - Paths outside datasets are ignored by `begin`, and `end` then only re-scans, so the hooks can
+    be called for every path under `/sdcard/snmp` without checking.
+  - The 5 s watcher still catches writers that don't use the hooks, but with the risk above.
+  - `snmp_sim_save()` closes its own handles before the replace.
+
+## 4a. Build system and sdkconfig
+
+- **`src/CMakeLists.txt`:** add `snmp_sim` to `REQUIRES`. Do the same in the `CMakeLists.txt` of
+  every component that calls the API (`snmp_agent`, `device_api`, `mcp_tools`).
+- **`sdkconfig.defaults`:** nothing new is needed. These existing settings are required, and
+  already set on `main` (checked in `sdkconfig.esp32s3epaper154g`):
+  - `CONFIG_SPIRAM_ALLOW_STACK_EXTERNAL_MEMORY=y`, for the worker's PSRAM stack;
+  - `CONFIG_FATFS_LFN_HEAP=y` and `CONFIG_FATFS_MAX_LFN=255`, because `*.snmprec` and dataset
+    names longer than 8.3 need long file names;
+  - `CONFIG_FATFS_FS_LOCK=0`. It is not required, but it is the reason for the upload protocol in
+    section 4. With FS_LOCK > 0, writing a file `snmp_sim` holds open would fail with `FR_LOCKED`
+    instead; the same hooks fix that too.
+- **lwIP SNMP options:** see section 3, point 3.
+
+## 4b. README section (to add when integrated)
+
+> **SNMP simulation.** Each file in `/sdcard/snmp/` is a simulated agent, named after the file:
+> - `<name>.snmprec`: snmpsim format `OID|type|value`, with types 2, 4, 4x, 5, 6, 64, 65, 66, 67,
+>   68 and 70; variation modules are served as static values;
+> - `<name>.walk`: the output of `snmpwalk -v2c -c public -On <host> .1 > <name>.walk`;
+> - optional `<name>.json`: `{"enabled": true, "writable": false, "live_uptime": true,
+>   "description": "..."}`.
+>
+> Names are `[A-Za-z0-9._-]{1,32}`. A file named like the board's community is ignored. Query
+> a dataset with its name as the community: `snmpwalk -v2c -c core-switch -On <board> .1`,
+> `snmptable -v2c -c core-switch <board> IF-MIB::ifTable`. For v3, set a user's view to the
+> dataset name. `sysUpTime.0` is the board's real uptime unless `live_uptime` is false.
+> Uploaded files are picked up without a reboot.
+>
+> **Limits:**
+> - 3 MB of PSRAM for all indexes, about 27 B per OID: roughly 110k OIDs fully indexed.
+>   Above that the index is sparse, which is slower and needs a file sorted by OID.
+> - Values up to 1024 bytes; records up to 16 KB.
+> - Up to 32 datasets.
+> - Edits (web, MCP, SNMP SET on `writable` datasets) are kept in RAM until Save.
 
 ## 5. REST (`device_api`) and MCP (`mcp_tools`)
 
@@ -213,7 +262,7 @@ sd_service_on_event(sim_sd_event, NULL);
   blocked.
 - **Web, Simulation tab:**
   - dataset list (the list fields above, and the messages);
-  - upload into `/sdcard/snmp` (existing SD upload), followed by `snmp_sim_poll()`;
+  - upload into `/sdcard/snmp` (existing SD upload, bracketed by `snmp_sim_file_begin_write`/`end_write`);
   - enable/writable toggles (`configure`);
   - OID browser: paged `walk` with an `oid` prefix, plus edit, add and delete through
     `set`/`delete`, with Save and Discard buttons;
@@ -225,10 +274,10 @@ sd_service_on_event(sim_sd_event, NULL);
 |---|---|---|
 | Worker task `snmp_sim` | stack in **PSRAM** (`xTaskCreatePinnedToCoreWithCaps`; it does SD I/O only, never flash or NVS), priority 3 | 6 KB |
 | Index | PSRAM | about 24 to 27 B per OID in full mode (12 B entry plus the OID key, 1 to 3 B per sub-id); about 1 B per OID in sparse mode. All datasets share a 3 MB budget |
-| Index build peak | PSRAM | 16 B per OID plus keys while scanning; the old index keeps serving until the swap |
+| Index build peak | PSRAM | Storage is chunked (48 KB entry chunks, 64 KB key chunks; no realloc copies) and trimmed at the end, so a build needs its final size plus at most about 112 KB. **The old index of the same dataset keeps serving until the swap**, so re-indexing a dataset that holds the whole budget peaks at about 2 × budget (6 MB with defaults). Lower `index_budget` if PSRAM is tight |
 | Block cache | PSRAM | 256 KB |
 | Lookup scratch, registry | PSRAM | about 20 KB record buffer and about 20 KB state for 32 datasets |
-| Builder and save buffers | PSRAM, while running | about 20 KB and 36 KB |
+| Builder and save buffers | PSRAM, while running | about 25 KB and 60 KB |
 | Overlay | PSRAM | about 40 B plus the value size per edited OID (at most 10,000 per dataset) |
 | Mutexes | internal (FreeRTOS) | 3 global, plus 1 per dataset (created on first sight) |
 | Caller stack (SNMP task) | internal | `snmp_sim_value_t` is 1.03 KB, so keep it static as in the sketch; the lookup path itself uses an estimated 1 KB of stack (not measured on the board). Add about 2 KB to the SNMP task stack |
@@ -251,7 +300,8 @@ Host numbers for 100k OIDs, 12 sub-ids each (`bench_snmp_sim`, `-O2`, x86):
 
 - **Change detection:**
   - size and mtime, checked at most once per second on use, and by the worker every 5 s;
-  - also `snmp_sim_reindex()` and `snmp_sim_poll()`.
+  - also `snmp_sim_file_end_write()`, `snmp_sim_reindex()` and `snmp_sim_poll()`;
+  - directory scans are serialized (worker, poll and storage events).
   - FAT mtime has a 2 s granularity. A rewrite with the same size within 2 s is only seen through
     an explicit reindex or poll, or through the stale check below.
 - **FATFS overwrite in place:** an upload that rewrites the file in place makes the old index's
@@ -282,14 +332,21 @@ Host numbers for 100k OIDs, 12 sub-ids each (`bench_snmp_sim`, `-O2`, x86):
   - Symbolic walks (`SNMPv2-MIB::â€¦`, `iso.3â€¦`) are rejected per line, with the line number and
     the hint "record the walk with snmpwalk -On".
 
-## 8. Verified on the host (`make test`, ASan/UBSan, 29,083 checks)
+## 8. Verified on the host (`make test`, ASan/UBSan, 29,111 checks)
 
 - **Key order:** includes 16383/16384 and 2^28 boundaries, and 20k random pairs.
 - **Fixtures:** both formats with tricky lines, CRLF files, symbolic walks.
 - **100k round trip:** GETNEXT and pinned walks in full and sparse mode, both formats, plus random
   GETs.
-- **Unsorted input and duplicates:** unsorted files, duplicates (later wins, line numbers
-  reported), unsorted files over budget, sparse mode with duplicates.
+- **Unsorted input and duplicates:**
+  - unsorted files;
+  - duplicates, where the later one wins. Adjacent duplicates are reported with both line
+    numbers; non-adjacent ones in unsorted files get a summary count.
+  - unsorted files over budget;
+  - sparse mode with duplicates.
+- **Long records:** records over 16 KB are rejected (build, sparse scan, walk, save), and values
+  over 1024 bytes are truncated with a warning.
+- **Upload protocol:** `begin_write` and `end_write`.
 - **Edits:** overlay set/add/delete, save in both formats and both modes, re-open, discard.
 - **Conflict:** an external change with unsaved edits, resolved by save (merge) or discard. A save
   is not mistaken for an external change.
@@ -313,6 +370,13 @@ Host numbers for 100k OIDs, 12 sub-ids each (`bench_snmp_sim`, `-O2`, x86):
   `snmpwalk` outputs, 161 to 3,882 OIDs each. Walk-back through the index is byte-identical to
   the source files, minus the "No more variables" marker lines. No snmpd or SNMP device was
   reachable from the host, so no live walk was taken.
+  - To reproduce, create a venv and install `snmpsim-lextudio` (`python3 -m venv /tmp/snmpvenv`,
+    then `/tmp/snmpvenv/bin/pip install snmpsim-lextudio`).
+  - Copy `site-packages/snmpsim/data/recorded/{linux-full-walk,winxp-full-walk,eaton-9PX-partial-walk}.snmprec`
+    and `data/foreignformats/{linux,winxp1}.snmpwalk` (renamed to `*.walk`) into
+    `/tmp/snmp_sim_realdata`.
+  - Without that directory the real-data test is skipped.
+- Nothing about FATFS was verified on the device; the build was only compiled and linked.
 
 ## 9. Open questions for phase 11
 
@@ -322,6 +386,8 @@ Host numbers for 100k OIDs, 12 sub-ids each (`bench_snmp_sim`, `-O2`, x86):
    should values be truncated in the glue?
 3. Should the overlay be saved automatically (for example, on SNMP SET after N seconds)? PLAN
    says edits are lost on reboot, as in the emulator, which is how it works now.
-4. A REST/MCP `walk` of a large dataset holds a pinned index. If the file is replaced
+4. Re-indexing keeps the old index until the swap, so the peak is about 2 × budget for the
+   largest dataset. Accept it, or lower `index_budget`?
+5. A REST/MCP `walk` of a large dataset holds a pinned index. If the file is replaced
    meanwhile, the old index stays in PSRAM until the walk ends; it is not counted against the
    budget after the swap.
