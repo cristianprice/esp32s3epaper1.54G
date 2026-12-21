@@ -1,0 +1,432 @@
+// SNMP agent: boot glue with the SNMP simulator, shared service functions and the /api/snmp
+// REST routes (see snmp_api.h). Every handler is a thin wrapper around snmp_agent_json.h, the
+// same functions the MCP tools call.
+#include <stddef.h>
+#include <stdio.h>
+#include <string.h>
+#include "display_svc.h"
+#include "esp_heap_caps.h"
+#include "esp_log.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+#include "http_server.h"
+#include "sd_service.h"
+#include "snmp_agent.h"
+#include "snmp_agent_json.h"
+#include "snmp_api.h"
+#include "snmp_sim.h"
+
+static const char *TAG = "snmp_api";
+
+#define MSG_LEN 192
+
+// ---- dataset resolver: snmp_sim behind the agent's lwIP dataset leaf ----
+
+// Both are lwIP's raw value layout (snmp_agent.h, snmp_sim.h): the agent's buffer is passed to
+// snmp_sim as is, so the trap path (another task) and the SNMP task need no shared scratch.
+_Static_assert(sizeof(snmp_sim_value_t) == sizeof(snmp_agent_value_t), "value layouts differ");
+_Static_assert(offsetof(snmp_sim_value_t, type) == offsetof(snmp_agent_value_t, type), "value layouts differ");
+_Static_assert(offsetof(snmp_sim_value_t, len) == offsetof(snmp_agent_value_t, len), "value layouts differ");
+_Static_assert(offsetof(snmp_sim_value_t, v) == offsetof(snmp_agent_value_t, v), "value layouts differ");
+_Static_assert(sizeof(((snmp_sim_value_t *)0)->v) == sizeof(((snmp_agent_value_t *)0)->v), "value layouts differ");
+
+#define SIM_VAL(p) ((snmp_sim_value_t *)(void *)(p))
+#define SIM_CVAL(p) ((const snmp_sim_value_t *)(const void *)(p))
+
+static snmp_agent_ds_result_t ds_map(snmp_sim_err_t e)
+{
+    switch (e) {
+    case SNMP_SIM_OK: return SNMP_AGENT_DS_OK;
+    case SNMP_SIM_ERR_NO_SUCH_OBJECT:
+    case SNMP_SIM_ERR_END_OF_MIB: return SNMP_AGENT_DS_NO_SUCH;
+    case SNMP_SIM_ERR_NOT_WRITABLE: return SNMP_AGENT_DS_NOT_WRITABLE;
+    case SNMP_SIM_ERR_NO_CREATION: return SNMP_AGENT_DS_NO_CREATION;
+    case SNMP_SIM_ERR_WRONG_TYPE: return SNMP_AGENT_DS_WRONG_TYPE;
+    case SNMP_SIM_ERR_BAD_VALUE: return SNMP_AGENT_DS_WRONG_VALUE;
+    default: return SNMP_AGENT_DS_ERROR;
+    }
+}
+
+static bool ds_exists(const char *name, void *ctx)
+{
+    (void)ctx;
+    return snmp_sim_exists(name);
+}
+
+static bool ds_prepare(const char *name, void *ctx)
+{
+    (void)ctx;
+    return snmp_sim_prepare(name) == SNMP_SIM_OK;
+}
+
+static snmp_agent_ds_result_t ds_get(const char *name, const uint32_t *oid, size_t oid_len,
+                                     snmp_agent_value_t *out, void *ctx)
+{
+    (void)ctx;
+    return ds_map(snmp_sim_get(name, oid, oid_len, SIM_VAL(out)));
+}
+
+// snmp_sim returns OIDs of up to SNMP_SIM_OID_MAX sub-ids; lwIP takes SNMP_MAX_OBJ_ID_LEN (64).
+// OIDs that do not fit are skipped, so a walk continues past them instead of ending.
+#define DS_SKIP_MAX 256
+static snmp_agent_ds_result_t ds_next(const char *name, const uint32_t *oid, size_t oid_len, uint32_t *next,
+                                      size_t *next_len, snmp_agent_value_t *out, void *ctx)
+{
+    (void)ctx;
+    uint32_t buf[SNMP_SIM_OID_MAX];
+    const uint32_t *cur = oid;
+    size_t cur_len = oid_len;
+    for (int i = 0; i < DS_SKIP_MAX; i++) {
+        size_t nl = 0;
+        // snmp_sim encodes `cur` before it writes `buf`, so cur may point into buf.
+        snmp_sim_err_t e = snmp_sim_getnext(name, cur, cur_len, buf, &nl, SIM_VAL(out));
+        if (e != SNMP_SIM_OK) {
+            return ds_map(e);
+        }
+        if (nl <= *next_len) {
+            memcpy(next, buf, nl * sizeof(uint32_t));
+            *next_len = nl;
+            return SNMP_AGENT_DS_OK;
+        }
+        cur = buf;
+        cur_len = nl;
+    }
+    return SNMP_AGENT_DS_ERROR;
+}
+
+static snmp_agent_ds_result_t ds_set_test(const char *name, const uint32_t *oid, size_t oid_len,
+                                          const snmp_agent_value_t *val, void *ctx)
+{
+    (void)ctx;
+    return ds_map(snmp_sim_set_test(name, oid, oid_len, SIM_CVAL(val)));
+}
+
+static snmp_agent_ds_result_t ds_set(const char *name, const uint32_t *oid, size_t oid_len,
+                                     const snmp_agent_value_t *val, void *ctx)
+{
+    (void)ctx;
+    return ds_map(snmp_sim_set(name, oid, oid_len, SIM_CVAL(val)));
+}
+
+static const snmp_agent_dataset_ops_t DS_OPS = {
+    .exists = ds_exists,
+    .prepare = ds_prepare,
+    .get = ds_get,
+    .next = ds_next,
+    .set_test = ds_set_test,
+    .set = ds_set,
+    .ctx = NULL,
+};
+
+// ---- application hooks of the private MIB ----
+
+// Runs in the SNMP task (1 s poll): the screen's current image file, "" for none or a colour.
+static bool hook_image_path(char *out, size_t len, void *ctx)
+{
+    (void)ctx;
+    display_image_t *im = heap_caps_malloc(sizeof *im, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (im == NULL) {
+        return false;
+    }
+    display_svc_get_image(im);
+    snprintf(out, len, "%s", im->kind == DISPLAY_IMG_FILE ? im->path : "");
+    heap_caps_free(im);
+    return true;
+}
+
+// No audio service in this firmware yet: 0 = unknown (ssAudioState unknown(1)). The audio
+// integration replaces this with the audio service state (1 idle, 2 recording, 3 playing,
+// 4 paused).
+static int hook_audio_state(void *ctx)
+{
+    (void)ctx;
+    return 0;
+}
+
+static const snmp_agent_app_hooks_t APP_HOOKS = {
+    .image_path = hook_image_path,
+    .audio_state = hook_audio_state,
+    .ctx = NULL,
+};
+
+// ---- simulator plumbing: uptime, SD card, uploads ----
+
+static uint32_t uptime_cs(void)
+{
+    return (uint32_t)(esp_timer_get_time() / 10000);
+}
+
+static void on_sd_event(sd_event_t ev, void *arg)
+{
+    (void)arg;
+    snmp_sim_set_storage_available(ev == SD_EVENT_INSERTED);
+}
+
+// sd_service write hook for /snmp: FTP STOR/APPE/DELE/RNFR+RNTO, REST PUT/DELETE/move and MCP
+// sd_write/sd_delete/sd_move all pass through it (snmp_sim upload protocol).
+static void on_sd_write(const char *abs_path, bool begin, void *arg)
+{
+    (void)arg;
+    if (begin) {
+        snmp_sim_file_begin_write(abs_path);
+    } else {
+        snmp_sim_file_end_write(abs_path);
+    }
+}
+
+static void sync_community(void)
+{
+    snmp_agent_config_t *cfg = heap_caps_malloc(sizeof *cfg, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (cfg) {
+        snmp_agent_get_config(cfg);
+        snmp_sim_set_real_community(cfg->community);
+        heap_caps_free(cfg);
+    }
+}
+
+static esp_err_t sim_start(void)
+{
+    snmp_sim_config_t c;
+    snmp_sim_default_config(&c);   // /sdcard/snmp, 3 MB index budget, 256 KB cache, 4 open files
+    c.uptime_cs = uptime_cs;
+    snmp_sim_err_t serr = snmp_sim_init(&c);
+    if (serr != SNMP_SIM_OK) {
+        ESP_LOGE(TAG, "SNMP simulator: %s", snmp_sim_err_str(serr));
+        return ESP_FAIL;
+    }
+    sync_community();
+    snmp_sim_set_storage_available(sd_is_mounted());
+    esp_err_t err = sd_service_on_event(on_sd_event, NULL);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "no SD event slot left: the simulator only sees card changes through its 5 s watcher");
+    }
+    err = sd_service_set_write_hook("/snmp", on_sd_write, NULL);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "no SD write hook slot left: uploads to /snmp are only seen by the 5 s watcher");
+    }
+    snmp_agent_set_dataset_resolver(&DS_OPS);
+    ESP_LOGI(TAG, "SNMP simulator on /sdcard/snmp, dataset resolver installed");
+    return ESP_OK;
+}
+
+// snmp_sim_init() scans /sdcard/snmp and reads the sidecars (about 3 KB of stack), too much
+// for the 4 KB app_main stack: it runs in a short-lived task with a PSRAM stack (SD reads
+// only, no flash or NVS writes), and app_main waits for it.
+static SemaphoreHandle_t s_init_done;
+static esp_err_t s_init_err;
+
+static void sim_init_task(void *arg)
+{
+    (void)arg;
+    s_init_err = sim_start();
+    xSemaphoreGive(s_init_done);
+    vTaskSuspend(NULL);   // deleted by api_snmp_start()
+}
+
+esp_err_t api_snmp_start(void)
+{
+    snmp_agent_set_app_hooks(&APP_HOOKS);
+    s_init_done = xSemaphoreCreateBinary();
+    TaskHandle_t t = NULL;
+    if (s_init_done == NULL ||
+        xTaskCreatePinnedToCoreWithCaps(sim_init_task, "snmp_sim_init", 6144, NULL, 5, &t, tskNO_AFFINITY,
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+        ESP_LOGE(TAG, "SNMP simulator: no memory for the init task");
+        return ESP_ERR_NO_MEM;
+    }
+    if (xSemaphoreTake(s_init_done, pdMS_TO_TICKS(15000)) != pdTRUE) {
+        ESP_LOGE(TAG, "SNMP simulator: init did not finish in 15 s");
+        return ESP_ERR_TIMEOUT;   // the task is left alone; it gives the semaphore when done
+    }
+    for (int i = 0; i < 100 && eTaskGetState(t) != eSuspended; i++) {
+        vTaskDelay(1);
+    }
+    vTaskDeleteWithCaps(t);
+    vSemaphoreDelete(s_init_done);
+    s_init_done = NULL;
+    return s_init_err;
+}
+
+// ---- shared service functions (REST and MCP) ----
+
+cJSON *api_snmp_json(void)
+{
+    cJSON *o = cJSON_CreateObject();
+    if (o == NULL) {
+        return NULL;
+    }
+    cJSON *cfg = snmp_agent_json_config(), *cnt = snmp_agent_json_counters(), *eng = snmp_agent_json_engine();
+    if (cfg == NULL || cnt == NULL || eng == NULL) {
+        cJSON_Delete(cfg);
+        cJSON_Delete(cnt);
+        cJSON_Delete(eng);
+        cJSON_Delete(o);
+        return NULL;
+    }
+    cJSON_AddItemToObject(o, "config", cfg);
+    cJSON_AddItemToObject(o, "counters", cnt);
+    cJSON_AddItemToObject(o, "engine", eng);
+    return o;
+}
+
+esp_err_t api_snmp_set_config(const cJSON *in, char *msg, size_t msg_len)
+{
+    esp_err_t err = snmp_agent_json_set_config(in, msg, msg_len);
+    if (err == ESP_OK) {
+        sync_community();   // a dataset named like the read community is flagged, never served
+    }
+    return err;
+}
+
+// ---- REST ----
+
+static const char *status_for(esp_err_t err)
+{
+    switch (err) {
+    case ESP_ERR_INVALID_ARG:
+    case ESP_ERR_INVALID_SIZE: return "400 Bad Request";
+    case ESP_ERR_NOT_FOUND: return "404 Not Found";
+    case ESP_ERR_INVALID_STATE: return "409 Conflict";
+    case ESP_ERR_NO_MEM: return "507 Insufficient Storage";
+    default: return "500 Internal Server Error";
+    }
+}
+
+static esp_err_t send_or_500(httpd_req_t *req, cJSON *o)
+{
+    if (o == NULL) {
+        return http_send_error(req, "500 Internal Server Error", "out of memory");
+    }
+    return http_send_json(req, NULL, o);
+}
+
+static esp_err_t get_snmp(httpd_req_t *req)
+{
+    return send_or_500(req, api_snmp_json());
+}
+
+static esp_err_t post_snmp(httpd_req_t *req)
+{
+    cJSON *body = http_recv_json(req);
+    if (body == NULL) {
+        return ESP_OK;
+    }
+    char msg[MSG_LEN] = "";
+    esp_err_t err = api_snmp_set_config(body, msg, sizeof msg);
+    cJSON_Delete(body);
+    if (err != ESP_OK) {
+        return http_send_error(req, status_for(err), "%s", msg[0] ? msg : esp_err_to_name(err));
+    }
+    return send_or_500(req, api_snmp_json());
+}
+
+static esp_err_t get_users(httpd_req_t *req)
+{
+    return send_or_500(req, snmp_agent_json_users());
+}
+
+static void wipe(cJSON *body, const char *key)
+{
+    cJSON *p = cJSON_GetObjectItemCaseSensitive(body, key);
+    if (cJSON_IsString(p) && p->valuestring) {
+        memset(p->valuestring, 0, strlen(p->valuestring));
+    }
+}
+
+// Add, or update with "update": true. Key localization (about 2 x 1 MB of hashing) runs here,
+// in the server task, which has an internal stack: the user is saved to NVS.
+static esp_err_t post_users(httpd_req_t *req)
+{
+    cJSON *body = http_recv_json(req);
+    if (body == NULL) {
+        return ESP_OK;
+    }
+    char msg[MSG_LEN] = "";
+    const bool update = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(body, "update"));
+    esp_err_t err = update ? snmp_agent_json_update_user(body, msg, sizeof msg)
+                           : snmp_agent_json_add_user(body, msg, sizeof msg);
+    wipe(body, "auth_pass");
+    wipe(body, "priv_pass");
+    cJSON_Delete(body);
+    if (err != ESP_OK) {
+        return http_send_error(req, status_for(err), "%s", msg[0] ? msg : esp_err_to_name(err));
+    }
+    return send_or_500(req, snmp_agent_json_users());
+}
+
+static esp_err_t delete_users(httpd_req_t *req)
+{
+    char name[SNMP_AGENT_NAME_MAX + 1];
+    if (!http_query_str(req, "name", name, sizeof name) || name[0] == '\0') {
+        return http_send_error(req, "400 Bad Request", "query parameter 'name' required");
+    }
+    esp_err_t err = snmp_agent_remove_user(name);
+    if (err != ESP_OK) {
+        return http_send_error(req, status_for(err), "user '%s': %s", name,
+                               err == ESP_ERR_NOT_FOUND ? "no such user" : esp_err_to_name(err));
+    }
+    return send_or_500(req, snmp_agent_json_users());
+}
+
+static esp_err_t get_engine(httpd_req_t *req)
+{
+    return send_or_500(req, snmp_agent_json_engine());
+}
+
+// Informs wait for their acknowledgements (receivers x (retries + 1) x timeout), so the send
+// runs in an http_server async worker and the web app stays responsive. The send never writes
+// NVS (the worker's stack is in PSRAM).
+static esp_err_t post_trap_run(httpd_req_t *req)
+{
+    cJSON *body = http_recv_json(req);
+    if (body == NULL) {
+        return ESP_OK;
+    }
+    char err[MSG_LEN] = "";
+    cJSON *out = snmp_agent_json_send_trap(body, err, sizeof err);
+    cJSON_Delete(body);
+    if (out == NULL) {
+        return http_send_error(req, "400 Bad Request", "%s", err[0] ? err : "out of memory");
+    }
+    return http_send_json(req, NULL, out);
+}
+
+static esp_err_t post_trap(httpd_req_t *req)
+{
+    esp_err_t err = http_try_async(req, post_trap_run);
+    if (err == ESP_ERR_NOT_FINISHED || err == ESP_ERR_NO_MEM) {
+        return post_trap_run(req);   // every worker busy (file transfers): send from here
+    }
+    return err;
+}
+
+esp_err_t device_api_register_sim_snmp_rest(void);
+
+esp_err_t device_api_register_snmp_rest(void)
+{
+    static const struct {
+        const char *uri;
+        httpd_method_t method;
+        esp_err_t (*fn)(httpd_req_t *);
+    } routes[] = {
+        { "/api/snmp", HTTP_GET, get_snmp },
+        { "/api/snmp", HTTP_POST, post_snmp },
+        { "/api/snmp/users", HTTP_GET, get_users },
+        { "/api/snmp/users", HTTP_POST, post_users },
+        { "/api/snmp/users", HTTP_DELETE, delete_users },
+        { "/api/snmp/engine", HTTP_GET, get_engine },
+        { "/api/snmp/trap", HTTP_POST, post_trap },
+    };
+    esp_err_t first = ESP_OK;
+    for (size_t i = 0; i < sizeof routes / sizeof routes[0]; i++) {
+        esp_err_t err = http_server_route(routes[i].uri, routes[i].method, routes[i].fn);
+        if (first == ESP_OK) {
+            first = err;
+        }
+    }
+    esp_err_t err = device_api_register_sim_snmp_rest();
+    return first != ESP_OK ? first : err;
+}

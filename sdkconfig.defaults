@@ -65,3 +65,7 @@ CONFIG_LWIP_SNTP_UPDATE_DELAY=3600000
 
 # Image pipeline: libpng allocates from PSRAM
 CONFIG_LIBPNG_PREFER_PSRAM=y
+
+# SNMP agent: per-netif MIB-II counters (MIB2_STATS needs LWIP_STATS), DES privacy
+CONFIG_LWIP_STATS=y
+CONFIG_MBEDTLS_DES_C=y

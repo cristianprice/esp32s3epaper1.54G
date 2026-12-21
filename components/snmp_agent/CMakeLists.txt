@@ -44,7 +44,9 @@ target_compile_definitions(${COMPONENT_LIB} PRIVATE
     SNMP_MAX_OCTET_STRING_LEN=1024
     SNMP_MAX_OBJ_ID_LEN=64
     SNMP_MAX_COMMUNITY_STR_LEN=32
-    SNMP_TRAP_DESTINATIONS=1)
+    SNMP_TRAP_DESTINATIONS=1
+    # PSRAM stack; +2 KB over the default 8 KB for the snmp_sim lookup path (snmp_sim INTEGRATION.md 6)
+    SNMP_AGENT_TASK_STACK=10240)
 # lwIP sources trip a few warnings under ESP-IDF's -Werror set
 set_source_files_properties(${lwip_snmp_sources} PROPERTIES COMPILE_OPTIONS
     "-Wno-error;-Wno-unused-function;-Wno-format;-Wno-unused-variable;-Wno-unused-but-set-variable")
