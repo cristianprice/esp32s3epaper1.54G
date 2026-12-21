@@ -1049,7 +1049,9 @@ static void run_session(session_t *s)
         } else {
             ESP_LOGD(TAG, "%s: %s", s->peer, s->line);
         }
-        if (!command(s)) {
+        const bool more = command(s);
+        s->last_us = esp_timer_get_time();  // the idle timeout starts after a transfer, not at its start
+        if (!more) {
             break;
         }
     }

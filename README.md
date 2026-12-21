@@ -255,8 +255,8 @@ point, so every byte crosses the air twice; the sha256 of the 50 MB file matched
 
 | Transfer | Rate |
 |---|---|
-| `curl -T` 50 MB upload (PUT) | 1.2-1.8 MB/s (the card write itself runs at about 1.9 MB/s) |
-| `curl` 50 MB download (GET) | 1.3 MB/s (the card reads about 4 MB/s; the network is the limit) |
+| `curl -T` upload (PUT), 20-50 MB | 1.0-1.8 MB/s (the card itself writes at 1.5-3 MB/s) |
+| `curl` download (GET), 20-50 MB | 1.0-1.4 MB/s (the card reads about 3.7 MB/s; the network is the limit) |
 | MCP `sd_write` 1.5 MB in 384 KB base64 chunks, read back with `sd_read` | identical |
 
 ## FTP
@@ -441,8 +441,9 @@ sizeable lives in the 8 MB PSRAM:
   tasks (created once at boot), the SD probe and `sys_info`. Tasks that write NVS (display,
   Wi-Fi manager, the httpd task that saves settings) keep internal stacks.
 - **Internal only when needed:** a 16 KB DMA bounce buffer for the SD card, allocated while a
-  file is open and freed when the last one closes; 8 Wi-Fi static RX buffers (default 16)
-  and an RX block-ack window of 16; Wi-Fi code runs from flash (`CONFIG_ESP_WIFI_IRAM_OPT` and
+  file is open and freed when the last one closes; 16 Wi-Fi static RX buffers with an RX
+  block-ack window of 16 (ESP-IDF's minimum with PSRAM; it asks for static buffers >= the
+  window); Wi-Fi code runs from flash (`CONFIG_ESP_WIFI_IRAM_OPT` and
   `CONFIG_ESP_WIFI_RX_IRAM_OPT` off: IRAM comes out of the same SRAM as the heap); the httpd
   stack is 7 KB (was 10 KB; about 3 KB stay free after MCP calls).
 - `GET /api/sys/memory` lists the heaps (internal, DMA, PSRAM: free, minimum, largest block)
@@ -456,16 +457,25 @@ spread between runs of one firmware is larger than the difference between the fi
 
 | | Before (Phase 7) | After |
 |---|---|---|
-| Idle: internal free | 132,759 | 197,739 |
-| Idle: internal minimum since boot | 96,736 | 162,020 |
-| Idle: largest internal block | 55,296 | 120,832 |
-| During an FTP upload and an HTTP download at once: minimum | 92,056 | 145,756 |
-| During that transfer: largest block | 55,296 | 104,448 |
-| HTTP upload / download (MB/s) | 0.92-1.63 / 0.94-1.32 | 0.81-1.02 / 0.97-1.12 |
+| Idle: internal free | 132,759 | 183,603 |
+| Idle: internal minimum since boot | 96,736 | 147,120 |
+| Idle: largest internal block | 55,296 | 106,496 |
+| During an FTP upload and an HTTP download at once: minimum | 92,056 | 131,396 |
+| During that transfer: largest block | 55,296 | 90,112 |
+| HTTP upload / download (MB/s) | 0.92-1.63 / 0.94-1.32 | 0.81-1.32 / 0.97-1.34 |
 | FTP upload / download (MB/s) | 1.23-1.33 / 1.10-1.13 | 1.38-1.43 / 1.15-1.17 |
-| FTP up + HTTP down at once (MB/s) | 0.56 + 0.58 | 0.59 + 0.67 |
+| FTP up + HTTP down at once (MB/s) | 0.56 + 0.58 | 0.67 + 0.77 |
 
 The minimum includes about 32 KB that is in use only during start-up, before `app_main`.
+The biggest internal users at boot: Wi-Fi start (about 70 KB: driver, static RX buffers,
+task), httpd (about 13 KB incl. its 7 KB stack), the e-paper and sensor tasks with their
+buses (about 11 KB). The 8 static RX buffers tried first gave 15 KB more, but ESP-IDF asks
+for at least as many as the RX block-ack window (16 with PSRAM), so 16 were kept.
+
+PSRAM against internal transfer buffers, card time only (from the device log, 20 MB): writes
+9.0-14.1 s with PSRAM and the bounce buffer (three runs) against 6.5-11.0 s with internal
+buffers (two runs); reads 5.5 s against 5.0 s. End to end the Wi-Fi link is the limit and
+the rates stayed within its spread, so the PSRAM layout was kept.
 
 ## Flash layout
 
@@ -543,8 +553,12 @@ when the table has no `ota_0` partition.
   `ftp_configure`; Services card on the SD card tab; socket budget raised to 32.
 - **Memory: PSRAM-first buffers + internal RAM tuning**: PSRAM stacks for the HTTP transfer
   workers, FTP listener, SD probe and `sys_info`; the SD bounce buffer only while files are
-  open; 8 Wi-Fi static RX buffers, Wi-Fi code in flash, `malloc` of 4 KB and more from
+  open; Wi-Fi RX block-ack window 16, Wi-Fi code in flash, `malloc` of 4 KB and more from
   PSRAM, httpd stack 7 KB; `GET /api/sys/memory` (heaps and task stacks).
+- **Fixes**: power-off keeps the SD card unmounted (the probe used to remount it during the
+  power-off page) and waits up to 5 s for open files, whose I/O then fails, to be closed and
+  flushed; FTP idle timeout counted from the end of a transfer; sensors task 4 KB and system
+  event task 3 KB (both had under 1 KB free); 16 Wi-Fi static RX buffers again.
 - **Version label**: the firmware version is `git describe` of the tree it was built from,
   recomputed on every build (`tools/fw_version.py`); it used to stay at the last CMake
   configure.

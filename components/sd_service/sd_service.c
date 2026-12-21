@@ -51,6 +51,7 @@ static struct { char path[SD_VPATH_MAX]; const char *owner; } s_locks[SD_LOCKS_M
 static portMUX_TYPE s_lock_mux = portMUX_INITIALIZER_UNLOCKED;
 static TaskHandle_t s_probe_task;
 static bool s_held_unmounted;            // unmounted on request: no auto-mount until the card is swapped
+static volatile bool s_shutdown;          // power-off: no new opens, I/O fails, no remount
 #define BOUNCE_LEN (16 * 1024)
 // Internal DMA bounce for PSRAM transfer buffers: allocated while any file is open, freed
 // when the last one closes, so it costs no internal RAM at idle.
@@ -211,7 +212,7 @@ static esp_err_t ff_path(const char *vpath, char *out, size_t len, char *norm)
     if (err != ESP_OK) {
         return err;
     }
-    if (s_card == NULL || s_gone) {
+    if (s_card == NULL || s_gone || s_shutdown) {
         return ESP_ERR_INVALID_RESPONSE;
     }
     if (norm) {
@@ -586,7 +587,11 @@ static void probe_task(void *arg)
                     failures = 0;
                 }
             }
-        } else if (s_held_unmounted) {
+        } else if (s_held_unmounted || s_shutdown) {
+            if (s_shutdown) {
+                UNLOCK();
+                continue;
+            }
             // Stay unmounted while the same card sits in the slot; once it is gone, the
             // next card inserted is mounted again automatically.
             if (!card_present()) {
@@ -605,13 +610,19 @@ static void probe_task(void *arg)
     }
 }
 
+// Power-off: refuse new opens and make running transfers fail, give their owners up to 5 s
+// to close (f_close flushes each file), then unmount. The probe no longer remounts.
 static void shutdown_hook(void *arg)
 {
     (void)arg;
+    s_shutdown = true;
+    for (int i = 0; i < 50 && s_open > 0; i++) {
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
     LOCK();
     if (s_card != NULL) {
         if (s_open > 0) {
-            ESP_LOGW(TAG, "shutdown with %d file(s) open: not unmounting", s_open);
+            ESP_LOGW(TAG, "shutdown with %d file(s) still open: not unmounting", s_open);
         } else {
             do_unmount();
         }
@@ -879,9 +890,9 @@ static bool io_failed(FRESULT fr, esp_err_t *err)
     return fr != FR_OK;
 }
 
-// PSRAM buffers go through the shared internal DMA bounce buffer in BOUNCE_LEN pieces: one
-// card command per piece, as fast as an internal buffer (the SDMMC driver's own bounce path
-// splits into 8 KB commands and halves the write speed). Internal buffers go straight through.
+// PSRAM buffers go through the shared internal DMA bounce buffer in BOUNCE_LEN pieces, one
+// card command per piece (the SDMMC driver's own bounce path uses 8 KB commands). Internal
+// buffers go straight through.
 static bool needs_bounce(const void *buf)
 {
     return s_bounce != NULL && !esp_ptr_internal(buf);
@@ -889,7 +900,7 @@ static bool needs_bounce(const void *buf)
 
 ssize_t sd_read(sd_file_t *f, void *buf, size_t len, esp_err_t *err)
 {
-    if (s_gone) {
+    if (s_gone || s_shutdown) {
         io_failed(FR_NOT_READY, err);
         return -1;
     }
@@ -919,7 +930,7 @@ ssize_t sd_read(sd_file_t *f, void *buf, size_t len, esp_err_t *err)
 
 ssize_t sd_write(sd_file_t *f, const void *buf, size_t len, esp_err_t *err)
 {
-    if (s_gone) {
+    if (s_gone || s_shutdown) {
         io_failed(FR_NOT_READY, err);
         return -1;
     }

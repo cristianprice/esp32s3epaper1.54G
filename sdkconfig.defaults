@@ -21,6 +21,8 @@ CONFIG_FREERTOS_HZ=1000
 # Task list with stack high-water marks for GET /api/sys/memory
 CONFIG_FREERTOS_USE_TRACE_FACILITY=y
 CONFIG_ESP_MAIN_TASK_STACK_SIZE=4096
+# Default event-loop task: 2304 left only ~340 B free with Wi-Fi, IP and mDNS handlers
+CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE=3072
 
 # Board is connected through the S3's built-in USB Serial/JTAG
 CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
@@ -39,11 +41,11 @@ CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=64
 CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM=64
 CONFIG_ESP_WIFI_TX_BA_WIN=32
 CONFIG_ESP_WIFI_RX_BA_WIN=16
-# Internal RAM: 8 static RX buffers (default 16, ~1.6 KB each, always internal);
-# allocations of 4 KB and more go to PSRAM when the caller does not ask for specific caps;
+# Internal RAM: 16 static RX buffers (~1.6 KB each, internal; ESP-IDF asks for at least the
+# RX BA window, whose minimum with PSRAM is 16); allocations of 4 KB and more go to PSRAM when the caller does not ask for specific caps;
 # Wi-Fi code in flash instead of IRAM (on the S3, IRAM is carved from the same SRAM as the
 # heap). Throughput with and without these stayed within the Wi-Fi run-to-run spread.
-CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=8
+CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=16
 CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=4096
 # CONFIG_ESP_WIFI_IRAM_OPT is not set
 # CONFIG_ESP_WIFI_RX_IRAM_OPT is not set

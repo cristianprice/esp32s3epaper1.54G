@@ -336,5 +336,5 @@ esp_err_t sensors_start(void)
     }
     load_calibration();
     ESP_LOGI(TAG, "calibration: temp %+ld, rh %+ld (0.01 units)", (long)s_t_off, (long)s_rh_off);
-    return xTaskCreate(sensors_task, "sensors", 3072, NULL, 3, NULL) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM;
+    return xTaskCreate(sensors_task, "sensors", 4096, NULL, 3, NULL) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM;
 }
