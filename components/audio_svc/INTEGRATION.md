@@ -109,7 +109,11 @@ nothing if the event is disabled or a recording is running.
   the codec is recreated on each power-up:
   - Output ends: `esp_codec_dev_close()` after 300 ms (amplifier off).
   - Idle for 5 s: codec objects and I2S channels deleted, GPIO42 high (rail off).
-  - The next sound or recording powers it up again, in about 30 ms.
+  - The next sound or recording powers it up again. That takes about 30 ms (an estimate:
+    20 ms of rail settling plus I2C setup; measure it on the board).
+- **Amplifier during capture.** `es8311_enable()` switches the amplifier on in BOTH mode
+  whatever the direction. After opening the microphone, `audio_svc` drives PA_CTRL low
+  again, so the speaker is off while recording or monitoring.
 - **MP3.** MPEG-1 and MPEG-2 Layer III are supported (32/44.1/48 and 16/22.05/24 kHz).
   libhelix 1.0.3 is built with the 12-bit sync word, so **MPEG 2.5 (8/11.025/12 kHz MP3) is
   not supported**. Those files get `ESP_ERR_NOT_SUPPORTED`. They are rejected before
@@ -134,8 +138,11 @@ nothing if the event is disabled or a recording is running.
 
 ## REST (device_api) — suggested shapes
 
-Every handler only calls the API. Waits are bounded by `AUDIO_CMD_TIMEOUT_MS` (5 s). A stop
-that finalises a recording takes up to about 1 s. Map `esp_err_t` to HTTP as follows:
+Every handler only calls the API. Waits are bounded by `AUDIO_CMD_TIMEOUT_MS` (10 s):
+
+- a stop that finalises a recording takes up to about 1 s;
+- a play with `save_as` first writes up to 1.5 MB to the card;
+- a normal play prefills 250 ms. Map `esp_err_t` to HTTP as follows:
 
 | Error | HTTP status |
 |---|---|
@@ -185,9 +192,15 @@ nothing.
 Register an `httpd_uri_t` with `.is_websocket = true` through `http_server_register()`. The
 struct is copied.
 
+Set `.handle_ws_control_frames = true` to see CLOSE frames.
+
 1. **Handshake** (`req->method == HTTP_GET`):
-   - `audio_svc_live_open(force_from_query, &id)`.
-   - On `ESP_ERR_INVALID_STATE`, answer 409 (busy: playing, or another listener).
+   - esp_http_server has already sent the `101 Switching Protocols` reply before the handler
+     runs (`httpd_uri.c`), so the handler cannot answer 409.
+   - Call `audio_svc_live_open(force_from_query, &id)`.
+   - On `ESP_ERR_INVALID_STATE` (busy: playing, or another listener), send a text frame
+     `{"error":"busy"}`, then a CLOSE frame, and return.
+   - The page can check `GET /api/audio` first (`mode`, `live`) and show "busy" itself.
    - Otherwise remember `fd = httpd_req_to_sockfd(req)` and start a **sender task**. It
      may use a PSRAM stack: sockets only, no NVS.
 2. **Sender loop:**
@@ -243,7 +256,8 @@ decoded. The decoded buffer is freed when playback ends.
 - **Now-playing bar.** Path, `elapsed_ms`/`duration_ms`, pause/resume/stop, and a volume
   slider (`POST /api/audio/volume`, debounced about 200 ms).
 - **Listen button.** WebSocket `/api/audio/live`, 16 kHz PCM through WebAudio at about
-  200 ms buffering, with a level meter computed in JS from the frames. Show "busy" on 409.
+  200 ms buffering, with a level meter computed in JS from the frames. Show "busy" when the
+  first message is `{"error":"busy"}`.
 - **Alerts card.** A checkbox per event, a beep-level slider (-40..+6 dB) and a Test button
   (`POST /api/audio/beep`).
 - **Errors.** Show `last_error` and the HTTP error text (busy, no SD card, unsupported
@@ -266,7 +280,7 @@ decoded. The decoded buffer is freed when playback ends.
 | au_src buffers (8 KB MP3 input, PCM, resample) while playing | PSRAM | ~32 KB |
 | MCP `data` buffer while it plays | PSRAM | ≤ 1.5 MB |
 
-Image size: +114.7 KB, from 1,179,309 B to 1,294,029 B with the component linked and every
+Image size: +114.9 KB, from 1,179,309 B to 1,294,213 B with the component linked and every
 API function referenced. The growth by archive:
 
 | Archive | Size |
@@ -323,7 +337,8 @@ WAV, a 22.05 kHz mono WAV and an 8-bit 11.025 kHz WAV.
 6. **Pause, resume, stop.** Pause is silent with no buzz, resume continues at the same
    place, and stop ends it at once.
 7. **Recording.**
-   - Record 10 s at 16 kHz while speaking. `level` moves while you talk.
+   - Record 10 s at 16 kHz while speaking. `level` moves while you talk, and the speaker
+     stays silent (amplifier off during capture).
    - Stop it, play it on the device and download it. The voice is clear, not too quiet and
      not clipped. If it is too quiet, raise `mic_gain` (0..42, 6 dB steps).
    - If it is silent, the microphone is on the right slot: set `MIC_SLOT 1`.
@@ -352,8 +367,12 @@ WAV, a 22.05 kHz mono WAV and an 8-bit 11.025 kHz WAV.
 ## Open questions / risks
 
 - **I2S framing** has not been heard on the board. Duplex on one port and the mic on the
-  left slot both mirror the vendor's 07_Audio_Test. esp_codec_dev is 1.5.11 here; the vendor
-  used 1.3.6. Tests 5 and 7 cover both.
+  left slot both mirror the vendor's 07_Audio_Test. esp_codec_dev resolved to 1.5.11 here;
+  the vendor used 1.3.6. Tests 5 and 7 cover both.
+- **Worker timeouts.** If the `audio_io` worker misses a deadline (open phase over 8 s, or
+  a stop not finished within 3 to 5 s), it is told to stop. New play or record commands then
+  return busy until it has finished. Its job data and buffer are never reused while it
+  runs.
 - **PA polarity.** GPIO46 high enables the amplifier (`pa_reverted = false`, as in the
   vendor's codec_board). If there is no sound but the log is clean, try `pa_reverted = true`.
 - **MPEG 2.5 MP3** (8/11/12 kHz) is unsupported. The error is clean.

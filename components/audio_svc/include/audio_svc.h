@@ -24,7 +24,8 @@
 // queue and writes NVS; an "audio_io" worker (PSRAM stack) reads/decodes files and writes
 // recordings. The API functions below may be called from any task (not from an ISR); the
 // control calls wait for the audio task's answer for at most AUDIO_CMD_TIMEOUT_MS (a stop
-// that finalises a recording takes up to ~1 s on a slow card). audio_svc_alert() and
+// that finalises a recording takes up to ~1 s on a slow card; a play with save_as writes the
+// buffer to the card first). audio_svc_alert() and
 // audio_svc_get_state() never block.
 #pragma once
 
@@ -43,7 +44,7 @@ extern "C" {
 #define AUDIO_LIVE_RATE          16000
 #define AUDIO_LIVE_FRAME_SAMPLES 320          // 20 ms at 16 kHz, s16 mono = 640 bytes
 #define AUDIO_MAX_BUFFER         (1536 * 1024)   // largest playable PSRAM buffer (MCP data)
-#define AUDIO_CMD_TIMEOUT_MS     5000
+#define AUDIO_CMD_TIMEOUT_MS     10000
 #define AUDIO_MIC_GAIN_MAX_DB    42.0f        // ES8311 PGA: 0..42 dB in 6 dB steps
 #define AUDIO_DEFAULT_VOLUME     70
 #define AUDIO_DEFAULT_MIC_GAIN   30.0f

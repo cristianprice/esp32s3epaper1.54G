@@ -43,6 +43,7 @@ static const char *TAG = "audio";
 #define IN_BLOCK_MAX        480            // 10 ms at 48 kHz
 #define IO_CHUNK            (16 * 1024)    // SD write chunk / decode chunk (bytes)
 #define CHECKPOINT_MS       2000
+#define JOB_OPEN_TIMEOUT_MS 8000           // open phase incl. save_as of a 1.5 MB buffer
 #define PREFILL_MS          250
 #define PA_OFF_MS           300            // output idle this long: close (amplifier off)
 #define POWER_OFF_MS        5000           // codec idle this long: delete, rail off
@@ -470,6 +471,9 @@ static esp_err_t codec_open(bool out, uint32_t rate)
         s_out_open = true;
     } else {
         esp_codec_dev_set_in_gain(s_rec_dev, s_mic_gain);
+        // es8311_enable() switches the amplifier on in BOTH mode whatever the direction:
+        // keep it off while only the microphone is used (no hiss, no feedback, less current)
+        s_gpio_if->set(BOARD_PA_CTRL, false);
         s_in_open = true;
     }
     s_rate = rate;
@@ -674,15 +678,31 @@ static int job_start(void)
     xSemaphoreTake(s_job_done, 0);
     s_job_active = true;
     xTaskNotifyGive(s_io_task);
-    if (xSemaphoreTake(s_job_opened, pdMS_TO_TICKS(4000)) != pdTRUE) {
-        ESP_LOGE(TAG, "worker did not answer");
-        return AU_ERR_IO;     // s_job_active stays: job_wait() collects it later
+    if (xSemaphoreTake(s_job_opened, pdMS_TO_TICKS(JOB_OPEN_TIMEOUT_MS)) != pdTRUE) {
+        ESP_LOGE(TAG, "worker open phase took more than %d ms: stopping it", JOB_OPEN_TIMEOUT_MS);
+        atomic_store(&s_job_stop, true);
+        if (xSemaphoreTake(s_job_done, pdMS_TO_TICKS(5000)) == pdTRUE) {
+            s_job_active = false;     // else job_idle() keeps refusing new jobs until it ends
+        }
+        return AU_ERR_IO;
     }
     if (s_job_res.err != AU_OK) {
         xSemaphoreTake(s_job_done, pdMS_TO_TICKS(2000));
         s_job_active = false;
     }
     return s_job_res.err;
+}
+
+static void job_wait(bool stop, int timeout_ms);
+
+// True when no worker job runs (stopping a leftover one first). s_job must never be touched
+// while a job runs: the worker reads it and owns its buffer.
+static bool job_idle(void)
+{
+    if (s_job_active) {
+        job_wait(true, 3000);
+    }
+    return !s_job_active;
 }
 
 static void job_wait(bool stop, int timeout_ms)
@@ -806,6 +826,11 @@ static esp_err_t do_rec_start(const cmd_t *c)
             esp_codec_dev_set_in_gain(s_rec_dev, s_mic_gain);
         }
     }
+    if (!job_idle()) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    s_beep_on = false;               // queued beeps would play after the recording
+    s_beep_n = 0;
     au_ring_flush(&s_rec_ring);
     memset(&s_job, 0, sizeof(s_job));
     s_job.type = JOB_REC;
@@ -857,6 +882,10 @@ static esp_err_t do_play(cmd_t *c)
     }
     if (!buf && !sd_is_mounted()) {
         return ESP_ERR_INVALID_RESPONSE;
+    }
+    if (!job_idle()) {
+        au_free(buf);
+        return ESP_ERR_INVALID_STATE;
     }
     s_beep_on = false;
     au_ring_flush(&s_play_ring);
@@ -1271,16 +1300,27 @@ static void ctrl_task(void *arg)
 // ---------------------------------------------------------------------------------------
 // API (any task)
 // ---------------------------------------------------------------------------------------
+// A CMD_PLAY buffer belongs to the audio task once queued; on every other path it is freed
+// here (audio_svc_play_buffer() always takes ownership).
+static esp_err_t not_sent(cmd_t *c, esp_err_t err)
+{
+    if (c->type == CMD_PLAY) {
+        au_free(c->u.play.buf);
+        c->u.play.buf = NULL;
+    }
+    return err;
+}
+
 static esp_err_t call(cmd_t *c, uint32_t *value, audio_rec_result_t *rec)
 {
     if (!s_started) {
-        return ESP_ERR_INVALID_STATE;
+        return not_sent(c, ESP_ERR_INVALID_STATE);
     }
     if (xTaskGetCurrentTaskHandle() == s_ctrl_task) {
-        return ESP_ERR_INVALID_STATE;   // would wait for itself
+        return not_sent(c, ESP_ERR_INVALID_STATE);   // would wait for itself
     }
     if (xSemaphoreTake(s_api_lock, pdMS_TO_TICKS(AUDIO_CMD_TIMEOUT_MS)) != pdTRUE) {
-        return ESP_ERR_TIMEOUT;
+        return not_sent(c, ESP_ERR_TIMEOUT);
     }
     if (++s_seq == 0) {
         s_seq = 1;
@@ -1305,8 +1345,8 @@ static esp_err_t call(cmd_t *c, uint32_t *value, audio_rec_result_t *rec)
                 break;
             }
         }
-    } else if (c->type == CMD_PLAY) {
-        au_free(c->u.play.buf);
+    } else {
+        not_sent(c, err);
     }
     xSemaphoreGive(s_api_lock);
     return err;
