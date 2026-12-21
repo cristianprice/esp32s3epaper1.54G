@@ -13,8 +13,10 @@
 //   GET  /api/sensors                SHTC3 values
 //   GET  /api/sensors/history        ?minutes=1..1440&points=2..1440
 //   POST /api/sensors/calibration    {"temp_offset_c","rh_offset_pct"}
-//   GET  /api/display                display state
+//   GET  /api/display                display state, current image, last refresh, last image job
 //   POST /api/display/status         {"on": true|false} (omitted = toggle)
+//   POST /api/display/image, GET /api/display/preview, POST /api/display/clear,
+//   POST /api/display/draw           (display_api.c; image work runs in the display's image task)
 //   POST /api/reboot
 //   GET /api/sd, GET /api/sd/list?path=&offset=&limit=, GET|PUT|DELETE /api/sd/file?path=,
 //   POST /api/sd/mkdir {path,parents}, POST /api/sd/move {from,to}, POST /api/sd/mount {mount}
@@ -26,6 +28,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "cJSON.h"
+#include "display_svc.h"
 #include "esp_err.h"
 
 #ifdef __cplusplus
@@ -62,6 +65,27 @@ esp_err_t api_sensor_calibrate(double temp_offset_c, double rh_offset_pct, char 
 
 // on: 1 = status screen, 0 = image screen, -1 = toggle.
 void api_display_status(int on);
+
+// ---- display images (display_api.c) ----
+esp_err_t device_api_register_display_rest(void);
+// rotate, fit, dither from `in` (top level and/or an "options" object); defaults 0/fit/fs.
+esp_err_t api_display_opts(const cJSON *in, img_opts_t *out, char *msg, size_t len);
+bool api_display_parse_color(const char *s, epd_color_t *out);   // black, white, yellow, red
+const char *api_display_color_name(epd_color_t c);
+const char *api_display_http_status(esp_err_t err);
+// A free name in /images for an upload: the base name of `name` (sanitised) or
+// upload-YYYYMMDD-HHMMSS, with the extension of the format; "-1", "-2", ... if taken.
+esp_err_t api_display_upload_path(const char *name, img_format_t fmt, char *out, size_t len);
+// Image in memory: dry_run previews it; otherwise saves it under /images (api_display_upload_path)
+// and shows it.
+esp_err_t api_display_set_data(const uint8_t *data, size_t len, const char *name, const img_opts_t *o,
+                               bool dry_run, display_result_t *res);
+esp_err_t api_display_set_path(const char *path, const img_opts_t *o, bool dry_run, display_result_t *res);
+// Draw operations from a JSON array ([{op:"text", x, y, text, size, color, bg}, ...]); text
+// pointers point into `arr`. *ops is PSRAM (heap_caps_free).
+esp_err_t api_display_parse_ops(const cJSON *arr, display_op_t **ops, size_t *n, char *msg, size_t len);
+// api_display_json() plus "shown" (the file) and a refresh note.
+cJSON *api_display_result_json(const display_result_t *res);
 
 void api_reboot(uint32_t delay_ms);
 

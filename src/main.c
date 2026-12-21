@@ -147,6 +147,7 @@ void app_main(void)
     ESP_ERROR_CHECK(web_ui_register());
     ESP_ERROR_CHECK(mcp_tools_register_core());
     ESP_ERROR_CHECK(mcp_tools_register_sd());
+    ESP_ERROR_CHECK(mcp_tools_register_display());
     ESP_ERROR_CHECK(mcp_server_register_http());
     ESP_ERROR_CHECK(http_server_start());
     err = ftp_server_start();

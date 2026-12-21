@@ -11,19 +11,20 @@ PlatformIO + ESP-IDF 5.5 firmware for the
 | Board pins, power rails, battery voltage and % | works |
 | E-paper driver (power on, refresh, deep sleep, power off per refresh) | works (~21 s per refresh) |
 | `gfx`: text (Waveshare fonts), lines, rectangles, 7x7 glyphs | works |
-| Display service: toolbar, placeholder image area, status screen, redraw policy | works |
+| Display service: toolbar, image area, status screen, redraw policy | works |
+| Screen images: JPEG (baseline) / PNG / BMP from the SD card, web upload or MCP base64; rotate, fit/fill/stretch, Floyd-Steinberg or nearest colour to the 4 colours; PNG preview and dry run; drawing; clear | works (preview checked against the panel frame; the look of the panel itself needs a human eye) |
 | PWR button: short press toggles the status screen | works |
 | PWR long press (3 s), REST and MCP: power off (page, battery latch; deep sleep on USB) | works on USB (deep sleep and timer wake tested); battery cut-off and PWR wake need a hand on the button |
 | SHTC3 temperature/humidity: 10 s sampling, 24 h history, calibration offsets | works (log only; web/MCP/SNMP later) |
 | Wi-Fi: station or open soft-AP, 20 s fallback, periodic retry, BOOT reset | works |
 | mDNS `simstation-154g.local` (`_http._tcp`, `_mcp._tcp` on 8080) | works |
 | Time: Europe/Bucharest local time, PCF85063 RTC (UTC) at boot, SNTP on every reconnect and hourly, RTC set from SNTP | works |
-| HTTP server on 8080, embedded web app (Status, Wi-Fi, SD card tabs; others placeholders) | works |
+| HTTP server on 8080, embedded web app (Status, Wi-Fi, SD card, Screen tabs; others placeholders) | works |
 | SD card: mount at boot and on demand, insert/remove detection, REST (streamed, any size, Range), web file browser, MCP tools | works (physical insert/remove not tried yet) |
-| REST API: status, Wi-Fi, sensors (values, history, calibration), display, reboot | works |
+| REST API: status, Wi-Fi, sensors (values, history, calibration), display and images, reboot | works |
 | MCP server `POST /mcp` (Streamable HTTP, stateless, tools only): system, Wi-Fi, sensor, display tools | works |
 | FTP server on 21 (passive, 2 sessions, resume, read-only mode), Services card, REST and MCP | works (python ftplib and curl; FileZilla/WinSCP/Explorer not tried yet) |
-| Image pipeline, audio, SNMP, simulation | not yet |
+| Audio, SNMP, simulation | not yet |
 
 ## Build, flash, monitor
 
@@ -126,8 +127,12 @@ JSON in and out; no authentication. Errors are `{"error": "..."}` with a 4xx/5xx
 | `GET /api/sensors` | Temperature, humidity, age, read counters, calibration |
 | `GET /api/sensors/history?minutes=60&points=240` | `[age_min, temperature_c, humidity_pct]`, oldest first, averaged to `points` |
 | `POST /api/sensors/calibration` | `{"temp_offset_c": -3.5, "rh_offset_pct": 4}` (either may be omitted) |
-| `GET /api/display` | Screen, toolbar contents, refresh state |
+| `GET /api/display` | Screen, current image (`kind` file/color/none, `path`, `rotate`, `fit`, `dither`, `source` format and size, `missing`), toolbar, refresh state and count, `last_refresh` (local time), `last_job` (kind, ms, PSRAM peak, internal minimum) |
 | `POST /api/display/status` | `{"on": true}` / `{"on": false}`; empty body toggles |
+| `POST /api/display/image` | JSON `{"path": "/images/a.jpg", "rotate": 90, "fit": "fill", "dither": "none", "dry_run": false}` shows a file from the card; any other body is the image itself (`?name=&rotate=&fit=&dither=&dry_run=1`, at most 4 MB), saved as `/images/<name>.<ext>` (or `upload-<time>`; `-1`, `-2` ... if taken) and shown. `dry_run` answers `image/png` (the whole screen as it would be, header `X-Image-Info`) and changes nothing. Errors: 404 no such file, 409 busy, 413 too large, 415 progressive JPEG / unsupported format |
+| `GET /api/display/preview` | `image/png` 200x200 of the screen as it is now (or as it will be after the refresh in progress) |
+| `POST /api/display/clear` | `{"color": "white"}` (white, black, yellow, red): the image area in one colour |
+| `POST /api/display/draw` | `{"ops": [...], "dry_run": false}`: text and shapes on the image area (see `display_draw`), saved as `/images/draw-<time>.png`; `dry_run` answers `image/png` |
 | `POST /api/reboot` | Reboot after 1 s |
 | `GET /api/sys/memory` | Heaps (internal, DMA, PSRAM: free, minimum, largest block) and every task's stack high-water mark; `?print=1` also prints the internal heap map to the serial log |
 | `GET /api/sd` | Card: mounted, type, file system, capacity, total/free/used bytes, CID (name, serial, date), bus |
@@ -151,6 +156,11 @@ Examples:
     curl -T photo.jpg "http://simstation-154g.local:8080/api/sd/file?path=/images/photo.jpg"
     curl -o rec.wav "http://simstation-154g.local:8080/api/sd/file?path=/recordings/rec.wav"
     curl "http://simstation-154g.local:8080/api/sd/list?path=/images"
+    curl -H 'Content-Type: application/json' -d '{"path":"/images/photo.jpg","fit":"fill"}' \
+      http://simstation-154g.local:8080/api/display/image
+    curl --data-binary @photo.jpg -o preview.png \
+      "http://simstation-154g.local:8080/api/display/image?dry_run=1&rotate=90"
+    curl -o screen.png http://simstation-154g.local:8080/api/display/preview
 
 The station password is never returned by any endpoint.
 
@@ -210,7 +220,11 @@ client host cannot resolve `.local` names, use the IP shown on the e-paper.
 | `sd_delete`, `sd_mkdir` (`parents`), `sd_move` (`from`, `to`) | As the REST calls |
 | `ftp_status` | Same as `GET /api/ftp` |
 | `ftp_configure` | `enabled`, `read_only`, `pasv_min`, `pasv_max`, `idle_timeout_s` |
-| `display_status` | Screen, toolbar contents, refresh state |
+| `display_status` | Same as `GET /api/display` |
+| `display_set_image` | `path` (a file on the card) or `data` (base64 JPEG/PNG/BMP, up to about 1.5 MB; saved as `/images/<name or upload-time>.<ext>`), `rotate` 0/90/180/270, `fit` fit/fill/stretch, `dither` floyd-steinberg/none, `dry_run`: returns the PNG of the screen as it would be (image content) and changes nothing. Progressive JPEG: error "progressive JPEG not supported; re-encode as baseline". A call with `path` is a small request, so it runs in the web server task and the web app waits for the decode (2 s for a 12 MP JPEG, up to about 14 s for a 16 MP PNG) |
+| `display_get_image` | PNG (image content, `image/png`) of the whole screen as it is now |
+| `display_draw` | `ops` (1..64, in image-area coordinates 0..199 x 0..189): `{op:"clear",color}`, `{op:"text",x,y,text,size:8/12/16/20/24,color,bg}`, `{op:"rect",x,y,w,h,color,fill}`, `{op:"line",x,y,x1,y1,color}`; drawn on the current image and saved as `/images/draw-<time>.png` (shown 1:1, survives a reboot); `dry_run` returns the PNG only |
+| `display_clear` | `color` (default white): the image area in one colour |
 | `display_show_status` | `on` (default true): status page or back to the image |
 
 Quick test with curl:
@@ -589,9 +603,9 @@ when the table has no `ota_0` partition.
 | `net_services` | Hostname (NVS), mDNS, SNTP, PCF85063 RTC driver, Wi-Fi state to the display |
 | `http_server` | esp_http_server on 8080, route registration API, async workers for long transfers, JSON/body/query helpers, PSRAM cJSON |
 | `web_ui` | The embedded web app (`web/`, bundled by `tools/build_web.py`) served at `/` |
-| `device_api` | Service functions shared by REST and MCP (status, Wi-Fi, sensors, display, power, SD) and the REST routes |
+| `device_api` | Service functions shared by REST and MCP (status, Wi-Fi, sensors, display and images, power, SD) and the REST routes |
 | `mcp_server` | Ported from `esp32_mcp`: JSON-RPC core, tool registry, result builders, PSRAM memory; `/mcp` on the 8080 server |
-| `mcp_tools` | Registration helper and the system, Wi-Fi, sensor, display and SD tools |
+| `mcp_tools` | Registration helper and the system, Wi-Fi, sensor, SD/FTP and display tools |
 | `src/main.c` | Start-up: NVS, board, services, buttons |
 
 ## Changes
@@ -659,3 +673,7 @@ when the table has no `ota_0` partition.
   placeholder, saved in NVS, decoded again at boot without a redraw if unchanged, "image
   missing" note), image task with PSRAM stack, dry-run and screen previews as PNG, drawing,
   clear, busy lock on the shown file; `sd_service` locks also match 8.3 aliases.
+- **Phase 8: display MCP/REST tools**: `POST /api/display/image` (card path, or raw upload saved
+  to `/images/`), `GET /api/display/preview`, `POST /api/display/clear`, `POST /api/display/draw`,
+  richer `GET /api/display`; MCP `display_set_image`, `display_get_image`, `display_draw`,
+  `display_clear`.

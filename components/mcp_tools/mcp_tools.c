@@ -1,4 +1,4 @@
-// Core MCP tools: system, Wi-Fi, sensors, display. Thin wrappers over device_api.
+// Core MCP tools: system, Wi-Fi, sensors. Thin wrappers over device_api.
 #include "mcp_tools.h"
 
 #include <string.h>
@@ -172,25 +172,6 @@ static esp_err_t t_sensor_set_calibration(const cJSON *args, mcp_result_t *res)
     return json_or_oom(res, api_sensors_json());
 }
 
-// ---- display ----
-
-static esp_err_t t_display_status(const cJSON *args, mcp_result_t *res)
-{
-    (void)args;
-    return json_or_oom(res, api_display_json());
-}
-
-static esp_err_t t_display_show_status(const cJSON *args, mcp_result_t *res)
-{
-    const cJSON *on = cJSON_GetObjectItem(args, "on");
-    api_display_status(cJSON_IsBool(on) ? cJSON_IsTrue(on) : 1);
-    cJSON *o = api_display_json();
-    if (o) {
-        cJSON_AddStringToObject(o, "note", "A refresh of the colour e-paper takes about 20 s.");
-    }
-    return json_or_oom(res, o);
-}
-
 static const mcp_tool_t TOOLS[] = {
     { "device_info",
       "Device state: board, chip, firmware, uptime, UTC time, memory (internal/PSRAM), battery "
@@ -248,15 +229,6 @@ static const mcp_tool_t TOOLS[] = {
       "\"temp_offset_c\":{\"type\":\"number\",\"minimum\":-20,\"maximum\":20},"
       "\"rh_offset_pct\":{\"type\":\"number\",\"minimum\":-30,\"maximum\":30}}}",
       t_sensor_set_calibration },
-    { "display_status",
-      "E-paper state: shown screen (image or status), toolbar contents (network, IP, battery), whether a "
-      "refresh (about 20 s) is running.",
-      "{\"type\":\"object\",\"properties\":{}}", t_display_status },
-    { "display_show_status",
-      "Shows (on=true, default) or leaves (on=false) the full-screen status page with SSID, IP, URLs and "
-      "hostname. Returns at once; the panel refresh takes about 20 s.",
-      "{\"type\":\"object\",\"properties\":{\"on\":{\"type\":\"boolean\",\"default\":true}}}",
-      t_display_show_status },
 };
 
 esp_err_t mcp_tools_register_core(void)
@@ -265,7 +237,10 @@ esp_err_t mcp_tools_register_core(void)
         "You control SimStation-154G, a Waveshare ESP32-S3-ePaper-1.54G board with a 200x200 "
         "4-colour e-paper (black, white, yellow, red; a refresh takes about 20 s), an SHTC3 "
         "temperature/humidity sensor, a battery and an SD card (sd_* tools; paths relative to the card "
-        "root). Call device_info first. Tool calls run one at "
+        "root). Call device_info first. The screen has a 10 px toolbar and a 200x190 image area: "
+        "display_set_image (JPEG/PNG/BMP from the card or base64; dry_run=true returns a PNG preview), "
+        "display_draw (text and shapes), display_get_image (PNG of the screen). Requests are limited "
+        "to 2 MB. Tool calls run one at "
         "a time. Wi-Fi changes apply 1 s after the reply and may move the device to a new "
         "address; it stays reachable as <hostname>.local (default simstation-154g.local) on port 8080.");
     esp_err_t err = mcp_tools_register_array(TOOLS, sizeof TOOLS / sizeof TOOLS[0]);

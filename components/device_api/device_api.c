@@ -469,43 +469,6 @@ esp_err_t api_sensor_calibrate(double temp_offset_c, double rh_offset_pct, char 
     return err;
 }
 
-// ---- display ----
-
-cJSON *api_display_json(void)
-{
-    display_state_t s;
-    display_svc_get_state(&s);
-    cJSON *o = cJSON_CreateObject();
-    cJSON_AddBoolToObject(o, "refreshing", s.refreshing);
-    cJSON_AddStringToObject(o, "screen", s.screen == DISPLAY_SCREEN_STATUS ? "status" : "image");
-    cJSON *tb = cJSON_AddObjectToObject(o, "toolbar");
-    const char *mode = s.net.mode == DISPLAY_NET_STA ? "sta" : s.net.mode == DISPLAY_NET_AP ? "ap" : "none";
-    cJSON_AddStringToObject(tb, "network", mode);
-    cJSON_AddStringToObject(tb, "ip", s.net.ip);
-    if (s.battery_pct >= 0) {
-        cJSON_AddNumberToObject(tb, "battery_pct", s.battery_pct);
-    } else {
-        cJSON_AddNullToObject(tb, "battery_pct");
-    }
-    cJSON_AddBoolToObject(tb, "usb", s.usb);
-    cJSON_AddNumberToObject(o, "refresh_count", s.refresh_count);
-    if (s.last_refresh_us) {
-        cJSON_AddNumberToObject(o, "last_refresh_s_ago",
-                                (double)((esp_timer_get_time() - s.last_refresh_us) / 1000000));
-    }
-    cJSON_AddStringToObject(o, "last_error", esp_err_to_name(s.last_err));
-    return o;
-}
-
-void api_display_status(int on)
-{
-    if (on < 0) {
-        display_svc_toggle_status();
-    } else {
-        display_svc_show_status(on != 0);
-    }
-}
-
 // ---- system ----
 
 static void reboot_cb(void *arg)

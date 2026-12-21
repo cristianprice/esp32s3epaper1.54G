@@ -6,10 +6,10 @@
 // Handlers call the same service functions as the REST API (device_api), so web and MCP
 // behave the same.
 //
-// This component registers the system, Wi-Fi, sensor and display tools and sets the
+// This component registers the system, Wi-Fi, sensor, SD and display tools and sets the
 // server instructions:
-//   device_info, reboot, time_configure, wifi_status, wifi_scan, wifi_configure, wifi_forget,
-//   sensor_read, sensor_history, sensor_set_calibration, display_status, display_show_status
+//   device_info, reboot, power_off, time_configure, wifi_status, wifi_scan, wifi_configure,
+//   wifi_forget, sensor_read, sensor_history, sensor_set_calibration (mcp_tools.c)
 #pragma once
 
 #include <stddef.h>
@@ -28,6 +28,9 @@ esp_err_t mcp_tools_register_core(void);
 // sd_info, sd_list, sd_read, sd_write, sd_delete, sd_mkdir, sd_move, ftp_status,
 // ftp_configure (mcp_sd.c).
 esp_err_t mcp_tools_register_sd(void);
+// display_status, display_set_image, display_get_image, display_draw, display_clear,
+// display_show_status (mcp_display.c).
+esp_err_t mcp_tools_register_display(void);
 
 #ifdef __cplusplus
 }
