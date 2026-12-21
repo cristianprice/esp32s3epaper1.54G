@@ -106,6 +106,13 @@ static cJSON *do_tools_list(const cJSON *id)
     return make_result(id, res);
 }
 
+static mcp_call_hook_t s_call_hook;
+
+void mcp_server_set_call_hook(mcp_call_hook_t hook)
+{
+    s_call_hook = hook;
+}
+
 static cJSON *do_tools_call(const cJSON *id, const cJSON *params)
 {
     const char *name = cJSON_GetStringValue(cJSON_GetObjectItem(params, "name"));
@@ -126,6 +133,9 @@ static cJSON *do_tools_call(const cJSON *id, const cJSON *params)
         return make_error(id, RPC_INVALID_PARAMS, "tools/call: 'arguments' must be an object");
     }
 
+    if (s_call_hook) {
+        s_call_hook(name);
+    }
     mcp_result_t r = {.content = cJSON_CreateArray()};
     int64_t t0 = esp_timer_get_time();
     esp_err_t err = tool->fn(args, &r);

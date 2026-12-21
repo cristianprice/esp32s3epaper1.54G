@@ -21,6 +21,12 @@ typedef struct {
 esp_err_t sys_info_start(void);
 void sys_info_battery(sys_battery_t *out);
 
+// Low-battery hook: cb(20 or 10, battery) when the charge falls to or below that level on
+// battery power (not at the first measurement); re-armed 3 % above the level or on USB. Runs
+// in the sys_info task, whose stack is in PSRAM: no NVS or flash writes, no blocking.
+typedef void (*sys_battery_low_cb_t)(int level_pct, const sys_battery_t *b);
+void sys_info_on_battery_low(sys_battery_low_cb_t cb);
+
 // LiPo discharge table: 3300 mV = 0 %, 4200 mV = 100 %.
 int sys_info_battery_percent(int mv);
 
