@@ -10,6 +10,7 @@
 #include "port_posix.h"
 #include "sa_ber.h"
 #include "sa_internal.h"
+#include "snmp_agent_json.h"
 
 static int s_fail, s_checks;
 
@@ -792,6 +793,70 @@ static void test_traps_local(void)
     sa_fake.fake_clock = true;
 }
 
+/* ------------------------------------------------------------------ JSON front end */
+
+static void test_json(void)
+{
+    boot();
+    char msg[160];
+    cJSON *in = cJSON_Parse("{\"versions\":{\"v2c\":false},\"sys_location\":\"Rack 4\","
+                            "\"interfaces\":[{\"if_index\":2,\"alias\":\"guest AP\"}],"
+                            "\"entities\":[{\"index\":7,\"asset_id\":\"SD-01\"}]}");
+    CHECK_EQ(snmp_agent_json_set_config(in, msg, sizeof(msg)), ESP_OK);
+    cJSON_Delete(in);
+    cJSON *c = snmp_agent_json_config();
+    CHECK(!cJSON_IsTrue(cJSON_GetObjectItem(cJSON_GetObjectItem(c, "versions"), "v2c")));
+    CHECK(cJSON_IsTrue(cJSON_GetObjectItem(cJSON_GetObjectItem(c, "versions"), "v3")));
+    CHECK(!strcmp(cJSON_GetObjectItem(c, "sys_location")->valuestring, "Rack 4"));
+    CHECK(!strcmp(cJSON_GetObjectItem(c, "sys_object_id")->valuestring, "1.3.6.1.4.1.99999.1.1"));
+    CHECK(!strcmp(cJSON_GetObjectItem(cJSON_GetArrayItem(cJSON_GetObjectItem(c, "interfaces"), 1), "alias")->valuestring,
+                  "guest AP"));
+    CHECK(!strcmp(cJSON_GetObjectItem(cJSON_GetArrayItem(cJSON_GetObjectItem(c, "entities"), 6), "asset_id")->valuestring,
+                  "SD-01"));
+    CHECK_EQ(cJSON_GetArraySize(cJSON_GetObjectItem(c, "entities")), 18);
+    cJSON_Delete(c);
+    /* nothing applied when one part is invalid */
+    in = cJSON_Parse("{\"sys_location\":\"X\",\"interfaces\":[{\"if_index\":3,\"alias\":\"x\"}]}");
+    CHECK_EQ(snmp_agent_json_set_config(in, msg, sizeof(msg)), ESP_ERR_INVALID_ARG);
+    cJSON_Delete(in);
+    in = cJSON_Parse("{\"versions\":{\"v1\":true}}");
+    CHECK_EQ(snmp_agent_json_set_config(in, msg, sizeof(msg)), ESP_ERR_INVALID_ARG);
+    cJSON_Delete(in);
+    snmp_agent_config_t cfg;
+    snmp_agent_get_config(&cfg);
+    CHECK(!strcmp(cfg.sys_location, "Rack 4"));
+
+    in = cJSON_Parse("{\"name\":\"ops\",\"auth\":\"sha\",\"priv\":\"aes128\",\"auth_pass\":\"authpass1\","
+                     "\"priv_pass\":\"privpass1\",\"access\":\"rw\",\"view\":\"core-switch\"}");
+    CHECK_EQ(snmp_agent_json_add_user(in, msg, sizeof(msg)), ESP_OK);
+    cJSON_Delete(in);
+    in = cJSON_Parse("{\"name\":\"ops\",\"access\":\"ro\"}");
+    CHECK_EQ(snmp_agent_json_update_user(in, msg, sizeof(msg)), ESP_OK);
+    cJSON_Delete(in);
+    in = cJSON_Parse("{\"name\":\"ops\",\"access\":\"admin\"}");
+    CHECK_EQ(snmp_agent_json_update_user(in, msg, sizeof(msg)), ESP_ERR_INVALID_ARG);
+    cJSON_Delete(in);
+    cJSON *u = snmp_agent_json_users();
+    cJSON *u0 = cJSON_GetArrayItem(u, 0);
+    CHECK(!strcmp(cJSON_GetObjectItem(u0, "level")->valuestring, "authPriv"));
+    CHECK(!strcmp(cJSON_GetObjectItem(u0, "access")->valuestring, "ro"));
+    CHECK(!strcmp(cJSON_GetObjectItem(u0, "priv")->valuestring, "aes"));
+    char *txt = cJSON_PrintUnformatted(u);
+    CHECK(!strstr(txt, "pass1") && !strstr(txt, "auth_pass"));   /* passwords never returned */
+    free(txt);
+    cJSON_Delete(u);
+    cJSON *e = snmp_agent_json_engine();
+    CHECK(!strcmp(cJSON_GetObjectItem(e, "engine_id")->valuestring, "8001869f03240ac4112233"));
+    cJSON_Delete(e);
+    cJSON *k = snmp_agent_json_counters();
+    CHECK(cJSON_GetObjectItem(k, "traps_sent") != NULL);
+    cJSON_Delete(k);
+    in = cJSON_Parse("{\"oid\":\"coldStart\",\"receivers\":[{\"host\":\"127.0.0.1\",\"version\":\"v1\"}]}");
+    char err[160];
+    CHECK(snmp_agent_json_send_trap(in, err, sizeof(err)) == NULL && strstr(err, "v1"));
+    cJSON_Delete(in);
+}
+
 int main(int argc, char **argv)
 {
     (void)argc;
@@ -806,6 +871,7 @@ int main(int argc, char **argv)
     test_entity();
     test_sensors();
     test_walk();
+    test_json();
     test_traps_local();
     printf("%d checks, %d failed\n", s_checks, s_fail);
     return s_fail ? 1 : 0;

@@ -27,14 +27,14 @@ static void localize(int auth, const char *pass, size_t plen, const uint8_t *eid
 {
     int alg = hash_alg(auth);
     size_t dlen = alg == SA_HASH_MD5 ? 16 : 20;
-    uint8_t buf[64], ku[20];
+    uint8_t buf[256], ku[20];
     void *h = sa_hash_begin(alg);
     size_t idx = 0;
-    for (size_t count = 0; count < 1048576; count += 64) {
-        for (int i = 0; i < 64; i++) {
+    for (size_t count = 0; count < 1048576; count += sizeof(buf)) {
+        for (size_t i = 0; i < sizeof(buf); i++) {
             buf[i] = (uint8_t)pass[idx++ % plen];
         }
-        sa_hash_update(h, buf, 64);
+        sa_hash_update(h, buf, sizeof(buf));
     }
     sa_hash_end(h, ku);
     h = sa_hash_begin(alg);
