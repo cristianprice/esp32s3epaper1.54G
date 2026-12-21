@@ -97,10 +97,30 @@ void sim_cache_destroy(sim_cache_t *c);
 size_t sim_cache_read(sim_cache_t *c, struct sim_index *ix, uint32_t off, uint8_t *dst, size_t n);
 /* Forgets the index: drops its blocks and closes its file. */
 void sim_cache_drop(sim_cache_t *c, struct sim_index *ix);
+/* Closes every cached handle on `path` (before the file is replaced or rewritten). Indexes keep
+ * working: the next read reopens the file and checks that it still matches. */
+void sim_cache_close_path(sim_cache_t *c, const char *path);
 void sim_cache_stats(sim_cache_t *c, uint32_t *hits, uint32_t *misses);
 
 /* ---------------- index ---------------- */
 #define SIM_ENT_SIZE 12 /* key_off u32, rec_off u32, rec_len u24 | key_len u8 */
+
+/* Index storage in fixed PSRAM chunks: no realloc copies while building, and only the last chunk
+ * of each kind is partly used (trimmed when the build ends). */
+#define SIM_EC_SHIFT 12                  /* 4096 entries (48 KB) per entry chunk */
+#define SIM_EC_N     (1u << SIM_EC_SHIFT)
+#define SIM_AC_SHIFT 16                  /* 64 KB key-arena chunks; key_off = chunk << 16 | off */
+#define SIM_AC_SIZE  (1u << SIM_AC_SHIFT)
+
+typedef struct {
+    uint8_t **ec;           /* entry chunks */
+    uint32_t nec, ecap;
+    uint8_t **ac;           /* key arena chunks */
+    uint32_t nac, acap;
+    uint32_t n;             /* entries */
+    uint32_t aused;         /* bytes used in the last arena chunk */
+    size_t   keys;          /* key bytes in total */
+} sim_store_t;
 
 typedef struct sim_msgs {
     snmp_sim_msg_t *m;   /* first SNMP_SIM_MSG_MAX */
@@ -124,9 +144,7 @@ typedef struct sim_index {
     uint32_t count;         /* entries (checkpoints in sparse mode) */
     uint32_t oids;          /* unique OIDs */
     uint32_t dups, skipped;
-    uint8_t *ent;           /* count * SIM_ENT_SIZE */
-    uint8_t *arena;
-    size_t   arena_len;
+    sim_store_t st;         /* count entries */
     size_t   bytes;         /* memory charged to the budget */
     uint32_t build_ms;
     int      refs;          /* protected by the owning dataset's lock */

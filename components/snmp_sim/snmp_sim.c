@@ -28,6 +28,7 @@ typedef struct {
     sim_index_t *idx;
     snmp_sim_state_t state;
     bool     conflict, req, busy;
+    bool     hold;      /* file being written by an uploader */
     sim_msgs_t msgs;
     uint32_t last_check, last_use, build_ms;
     bool     known;
@@ -41,6 +42,7 @@ typedef struct {
     char     community[64];
     ssp_mutex_t *g;     /* registry, budget accounting */
     ssp_mutex_t *op;    /* lookup scratch (io buffer, hits) */
+    ssp_mutex_t *scan;  /* one directory scan at a time */
     ssp_event_t *ev;
     sim_cache_t *cache;
     sim_io_t io;
@@ -333,7 +335,7 @@ static sim_index_t *build(ds_t *d, sim_msgs_t *msgs)
 static void run_pending(ds_t *d)
 {
     ssp_mutex_lock(d->lock, UINT32_MAX);
-    if (!d->req || d->busy || !d->present) {
+    if (!d->req || d->busy || !d->present || d->hold) {
         ssp_mutex_unlock(d->lock);
         return;
     }
@@ -434,7 +436,16 @@ static void uncharge(size_t bytes)
     ssp_mutex_unlock(G->g);
 }
 
+static void rescan_locked(void);
+
 static void rescan(void)
+{
+    ssp_mutex_lock(G->scan, UINT32_MAX);
+    rescan_locked();
+    ssp_mutex_unlock(G->scan);
+}
+
+static void rescan_locked(void)
 {
     DIR *dir = opendir(G->dir);
     if (!dir) return;
@@ -592,6 +603,7 @@ snmp_sim_err_t snmp_sim_init(const snmp_sim_config_t *cfg)
     G->cfg.real_community = G->community;
     G->g = ssp_mutex_create();
     G->op = ssp_mutex_create();
+    G->scan = ssp_mutex_create();
     G->ev = ssp_event_create();
     G->cache = sim_cache_create(G->cfg.cache_size, G->cfg.cache_block, G->cfg.max_open_files);
     G->io.cache = G->cache;
@@ -599,7 +611,7 @@ snmp_sim_err_t snmp_sim_init(const snmp_sim_config_t *cfg)
     G->io.buf = ssp_malloc(RD_CAP);
     G->io.kbuf = ssp_malloc(SIM_KEY_MAX);
     G->storage = true;
-    if (!G->g || !G->op || !G->ev || !G->cache || !G->io.buf || !G->io.kbuf) {
+    if (!G->g || !G->op || !G->scan || !G->ev || !G->cache || !G->io.buf || !G->io.kbuf) {
         snmp_sim_deinit();
         return SNMP_SIM_ERR_NO_MEM;
     }
@@ -634,6 +646,7 @@ void snmp_sim_deinit(void)
     ssp_free(G->io.kbuf);
     if (G->g) ssp_mutex_destroy(G->g);
     if (G->op) ssp_mutex_destroy(G->op);
+    if (G->scan) ssp_mutex_destroy(G->scan);
     if (G->ev) ssp_event_destroy(G->ev);
     ssp_free(G);
     G = NULL;
@@ -673,6 +686,49 @@ void snmp_sim_set_storage_available(bool available)
     }
 }
 
+void snmp_sim_file_begin_write(const char *path)
+{
+    if (!G || !path) return;
+    ssp_mutex_lock(G->g, UINT32_MAX);
+    ds_t *d = NULL;
+    for (int i = 0; i < SNMP_SIM_MAX_DATASETS && !d; i++)
+        if (G->ds[i].used && strcmp(G->ds[i].path, path) == 0) d = &G->ds[i];
+    ssp_mutex_unlock(G->g);
+    if (d) {
+        ssp_mutex_lock(d->lock, UINT32_MAX);
+        d->hold = true;
+        ssp_mutex_unlock(d->lock);
+        /* a running build keeps its own handle until it ends: wait for it */
+        for (int i = 0; i < 6000; i++) {
+            ssp_mutex_lock(d->lock, UINT32_MAX);
+            bool busy = d->busy;
+            ssp_mutex_unlock(d->lock);
+            if (!busy) break;
+            ssp_sleep_ms(10);
+        }
+    }
+    sim_cache_close_path(G->cache, path);
+}
+
+void snmp_sim_file_end_write(const char *path)
+{
+    if (!G || !path) return;
+    for (int i = 0; i < SNMP_SIM_MAX_DATASETS; i++) {
+        ds_t *d = &G->ds[i];
+        if (!d->used) continue;
+        ssp_mutex_lock(d->lock, UINT32_MAX);
+        if (d->hold && strcmp(d->path, path) == 0) {
+            d->hold = false;
+            if (d->idx || d->state == SNMP_SIM_ST_ERROR) {
+                if (d->ov.n) d->conflict = true;
+                d->req = true;
+            }
+        }
+        ssp_mutex_unlock(d->lock);
+    }
+    snmp_sim_poll();
+}
+
 void snmp_sim_poll(void)
 {
     if (!G || !G->storage) return;
@@ -708,6 +764,11 @@ static snmp_sim_err_t lookup_begin(const char *name, bool management, ds_t **pd,
             ssp_mutex_unlock(d->lock);
             ssp_mutex_unlock(G->op);
             return SNMP_SIM_ERR_NO_DATASET;
+        }
+        if (d->hold) {
+            ssp_mutex_unlock(d->lock);
+            ssp_mutex_unlock(G->op);
+            return SNMP_SIM_ERR_NOT_READY;
         }
         d->last_use = ssp_now_ms();
         check_change(d, false);
@@ -1111,7 +1172,11 @@ snmp_sim_err_t snmp_sim_save(const char *name)
         if (s.err) err = SNMP_SIM_ERR_IO;
         if (ssp_fsync(s.f) != 0) err = SNMP_SIM_ERR_IO;
         if (fclose(s.f) != 0) err = SNMP_SIM_ERR_IO;
-        if (!err && ssp_replace(tmp, path) != 0) err = SNMP_SIM_ERR_IO;
+        if (!err) {
+            /* FATFS: never unlink/rename a file that is still open */
+            sim_cache_close_path(G->cache, path);
+            if (ssp_replace(tmp, path) != 0) err = SNMP_SIM_ERR_IO;
+        }
         if (err) remove(tmp);
     }
     ssp_free(s.line);

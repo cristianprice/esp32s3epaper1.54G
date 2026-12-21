@@ -196,7 +196,7 @@ bool sim_rd_next(sim_rd_t *r, sim_rec_t *rec)
             if (p[0] == '#') continue;
             rec->len = ll;
             rec->p = p;
-            rec->kind = SIM_RK_RECORD;
+            rec->kind = ll > SNMP_SIM_RECORD_MAX ? SIM_RK_TOO_LONG : SIM_RK_RECORD;
             return true;
         }
         size_t vo = record_start(p, ll);
@@ -239,7 +239,7 @@ bool sim_rd_next(sim_rd_t *r, sim_rec_t *rec)
         }
         rec->len = end - lo;
         rec->p = ptr(r, lo);
-        rec->kind = SIM_RK_RECORD;
+        rec->kind = rec->len > SNMP_SIM_RECORD_MAX ? SIM_RK_TOO_LONG : SIM_RK_RECORD;
         return true;
     }
 }

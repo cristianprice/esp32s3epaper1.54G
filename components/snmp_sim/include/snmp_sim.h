@@ -145,8 +145,15 @@ void snmp_sim_set_real_community(const char *community);
 /* SD card removed (false) / back (true): datasets become unavailable / are rescanned. */
 void snmp_sim_set_storage_available(bool available);
 /* Directory rescan plus size/mtime check of every dataset; the worker calls it every
- * watch_interval_ms. Uploads (FTP/web/MCP) should call snmp_sim_reindex() directly. */
+ * watch_interval_ms. */
 void snmp_sim_poll(void);
+/* Upload protocol (FTP STOR, web upload, MCP sd_write, delete/rename) for a file in the dataset
+ * directory: call begin before opening the file for writing; it closes snmp_sim's handles on it
+ * (FATFS must not write, unlink or rename a file that is open elsewhere) and holds the dataset
+ * (requests get no response) until end, which re-scans and re-indexes. `path` is the full path,
+ * e.g. "/sdcard/snmp/core-switch.walk"; other paths are ignored by begin. */
+void snmp_sim_file_begin_write(const char *path);
+void snmp_sim_file_end_write(const char *path);
 
 /* ---- agent path (SNMP receive task) ---- */
 /* true when `name` is a dataset that answers requests (exists, enabled, not flagged). The glue

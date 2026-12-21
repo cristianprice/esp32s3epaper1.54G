@@ -152,6 +152,16 @@ void sim_cache_drop(sim_cache_t *c, sim_index_t *ix)
     ssp_mutex_unlock(c->lock);
 }
 
+void sim_cache_close_path(sim_cache_t *c, const char *path)
+{
+    ssp_mutex_lock(c->lock, UINT32_MAX);
+    for (uint32_t i = 0; i < c->nopen;) {
+        if (c->open[i]->path && strcmp(c->open[i]->path, path) == 0) close_slot(c, i);
+        else i++;
+    }
+    ssp_mutex_unlock(c->lock);
+}
+
 void sim_cache_stats(sim_cache_t *c, uint32_t *hits, uint32_t *misses)
 {
     ssp_mutex_lock(c->lock, UINT32_MAX);

@@ -211,7 +211,7 @@ static void test_snmprec_fixture(void)
     CHECK(has_msg("sw01", 22, "unsupported type"));
     CHECK(has_msg("sw01", 23, "bad INTEGER"));
     CHECK(has_msg("sw01", 9, "variation module 'numeric'"));
-    CHECK(has_msg("sw01", 20, "duplicate OID (line 8)"));
+    CHECK(has_msg("sw01", 0, "1 more duplicate OIDs (not adjacent"));
     CHECK(has_msg("sw01", 0, "not sorted"));
     printf("  snmprec fixture: %u OIDs, %u warnings, %u errors\n", in.oid_count, in.warnings, in.errors);
     dump_msgs("sw01");
@@ -353,6 +353,84 @@ static void test_walk_fixture(void)
     CHECK(has_msg("sym", 1, "-On"));
     CHECK(has_msg("sym", 3, "-On"));
     CHECK(has_msg("sym", 0, "re-record it with snmpwalk -On"));
+    snmp_sim_deinit();
+}
+
+static bool nop_cb(void *ctx, const uint32_t *a, size_t b, const snmp_sim_value_t *vv, const char *r, size_t rl)
+{
+    (void)a; (void)b; (void)vv; (void)r; (void)rl;
+    (*(int *)ctx)++;
+    return true;
+}
+
+/* Records longer than SNMP_SIM_RECORD_MAX are rejected everywhere (build, sparse scan, walk, save). */
+static void test_long_records(void)
+{
+    for (int sparse = 0; sparse < 2; sparse++) {
+        setup_dir("long");
+        FILE *f = fopen(TMP "/long/l.walk", "wb");
+        for (int i = 1; i <= 300; i++) {
+            if (i == 150) {
+                fprintf(f, ".1.3.6.1.4.1.7.%d = STRING: \"", i);
+                for (int k = 0; k < 18000; k++) fputc('a' + k % 26, f); /* 18 KB quoted string */
+                fprintf(f, "\"\n");
+            } else if (i == 151) {
+                fprintf(f, ".1.3.6.1.4.1.7.%d = STRING: \"", i);
+                for (int k = 0; k < 2000; k++) fputc('b', f); /* truncated to 1024 with a warning */
+                fprintf(f, "\"\n");
+            } else {
+                fprintf(f, ".1.3.6.1.4.1.7.%d = INTEGER: %d\n", i, i);
+            }
+        }
+        fclose(f);
+        snmp_sim_config_t c = cfg_for("long", false);
+        if (sparse) c.index_budget = 1024;
+        snmp_sim_init(&c);
+        snmp_sim_value_t v;
+        CHECK_EQ(get_s("l", "1.3.6.1.4.1.7.150", &v), SNMP_SIM_ERR_NO_SUCH_OBJECT);
+        CHECK(get_s("l", "1.3.6.1.4.1.7.151", &v) == SNMP_SIM_OK && v.len == SNMP_SIM_VALUE_MAX);
+        CHECK(get_s("l", "1.3.6.1.4.1.7.152", &v) == SNMP_SIM_OK && v.v.i32 == 152);
+        snmp_sim_info_t in;
+        snmp_sim_info("l", &in);
+        CHECK_EQ(in.index_mode, sparse ? SNMP_SIM_IDX_SPARSE : SNMP_SIM_IDX_FULL);
+        CHECK_EQ(in.oid_count, 299);
+        CHECK(has_msg("l", 150, "longer than"));
+        CHECK(has_msg("l", 151, "truncated"));
+        int k = 0;
+        uint32_t cnt;
+        CHECK_EQ(snmp_sim_walk("l", NULL, 0, UINT32_MAX, nop_cb, &k, &cnt), SNMP_SIM_OK);
+        CHECK_EQ(k, 299);
+        uint32_t o[16];
+        size_t n = oidp("1.3.6.1.4.1.7.1", o);
+        snmp_sim_value_from_text("i", "-1", &v);
+        snmp_sim_edit_set("l", o, n, &v);
+        CHECK_EQ(snmp_sim_save("l"), SNMP_SIM_OK);
+        CHECK(get_s("l", "1.3.6.1.4.1.7.1", &v) == SNMP_SIM_OK && v.v.i32 == -1);
+        snmp_sim_info("l", &in);
+        CHECK_EQ(in.oid_count, 299);
+        snmp_sim_deinit();
+    }
+}
+
+/* Upload protocol: begin_write holds the dataset and closes its file; end_write re-indexes. */
+static void test_upload_protocol(void)
+{
+    setup_dir("up");
+    write_text(TMP "/up/u.snmprec", "1.3.6.1.2.1.1.1.0|4|before\n");
+    snmp_sim_config_t c = cfg_for("up", false);
+    snmp_sim_init(&c);
+    snmp_sim_value_t v;
+    CHECK(get_s("u", "1.3.6.1.2.1.1.1.0", &v) == SNMP_SIM_OK && val_str(&v, "before"));
+    snmp_sim_file_begin_write(TMP "/up/u.snmprec");
+    CHECK_EQ(get_s("u", "1.3.6.1.2.1.1.1.0", &v), SNMP_SIM_ERR_NOT_READY);
+    write_text(TMP "/up/u.snmprec", "1.3.6.1.2.1.1.1.0|4|after!\n");
+    snmp_sim_file_end_write(TMP "/up/u.snmprec");
+    CHECK(get_s("u", "1.3.6.1.2.1.1.1.0", &v) == SNMP_SIM_OK && val_str(&v, "after!"));
+    /* a new file: end_write discovers it */
+    snmp_sim_file_begin_write(TMP "/up/new.walk");
+    write_text(TMP "/up/new.walk", ".1.3.6.1.2.1.1.1.0 = STRING: \"fresh\"\n");
+    snmp_sim_file_end_write(TMP "/up/new.walk");
+    CHECK(get_s("new", "1.3.6.1.2.1.1.1.0", &v) == SNMP_SIM_OK && val_str(&v, "fresh"));
     snmp_sim_deinit();
 }
 
@@ -1006,6 +1084,8 @@ int main(int argc, char **argv)
     printf("snmprec fixture\n"); test_snmprec_fixture();
     printf("walk fixture\n"); test_walk_fixture();
     printf("crlf\n"); test_crlf();
+    printf("long records\n"); test_long_records();
+    printf("upload protocol\n"); test_upload_protocol();
     printf("roundtrip 100k\n");
     test_roundtrip_100k(SNMP_SIM_FMT_SNMPREC, false);
     test_roundtrip_100k(SNMP_SIM_FMT_WALK, false);
