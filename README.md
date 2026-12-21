@@ -130,6 +130,14 @@ Open `http://simstation-154g.local:8080/` (or `http://<ip>:8080/`; in soft-AP mo
   line, headers and the first 2 KB of the body, computed on the device without the network.
 - **Audio, SNMP:** placeholders; later phases add them.
 
+**Layout:** `app.css` has a few shared primitives instead of per-element margins: `.row` (flex,
+centred, wrapping; fields with a label above the control line up on the controls), `.stack`
+(column), `.form-grid` (label | control, one column under 520 px), `.actions` (right-aligned
+buttons), one control height (`--ctl-h`) for inputs, selects and buttons, cards as flex
+columns with one gap, tables with fixed column widths (`<colgroup>`) so size, date and action
+columns line up, and long names cut with an ellipsis (full name in the tooltip). No page
+scrolls sideways at 400 px (the route table scrolls inside its card).
+
 The server (`http_server`) listens on 8080 with control port 32780 (other httpd instances
 will use other control ports), wildcard URI matching and room for 112 routes. Each service
 registers its own routes with `http_server_register()`. Unknown paths get a JSON 404.
@@ -858,3 +866,7 @@ when the table has no `ota_0` partition.
 - **Phase 12: Simulation tab (HTTP)**: profile, listeners and counters, TLS details, route
   table editor (add, edit, move, delete, save, discard, conflict handling), test a request;
   a separate SNMP-datasets placeholder section for Phase 11.
+- **Web UI: consistent flex/grid alignment**: layout primitives and control-height token in
+  `app.css`, applied to every tab (calibration form, Wi-Fi forms and scan rows, SD file table and
+  Services card, Screen options, Simulation tab); `[hidden]` now always hides (the Screen tab
+  showed an empty preview box).

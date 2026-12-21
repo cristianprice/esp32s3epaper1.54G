@@ -21,14 +21,15 @@ App.simSection({
     const profSel = el("select");
     const profBtn = el("button", { type: "button" }, "Activate");
     const httpOn = el("input", { type: "checkbox" }), httpsOn = el("input", { type: "checkbox" });
-    const httpPort = el("input", { type: "number", min: 1, max: 65535, style: "width:90px" });
-    const httpsPort = el("input", { type: "number", min: 1, max: 65535, style: "width:90px" });
+    const httpPort = el("input", { type: "number", min: 1, max: 65535 });
+    const httpsPort = el("input", { type: "number", min: 1, max: 65535 });
     const cfgBtn = el("button", { type: "button" }, "Apply");
     const statusCard = el("section", { class: "card" }, el("h2", {}, "Simulated site", el("small", {}, "/sdcard/http/<profile>")),
-      el("div", { class: "row" }, el("label", { style: "flex:1" }, "Active profile", profSel), profBtn),
+      el("div", { class: "row" }, el("label", {}, "Active profile", profSel), profBtn),
       statusBody,
-      el("div", { class: "row" }, el("label", { class: "check" }, httpOn, "HTTP"), httpPort,
-        el("label", { class: "check" }, httpsOn, "HTTPS"), httpsPort, cfgBtn));
+      el("div", { class: "form-grid keep" }, el("label", { class: "check" }, httpOn, "HTTP port"), httpPort,
+        el("label", { class: "check" }, httpsOn, "HTTPS port"), httpsPort),
+      el("div", { class: "actions" }, cfgBtn));
 
     const tlsBody = el("div");
     const regenBtn = el("button", { type: "button" }, "New device certificate");
@@ -39,7 +40,7 @@ App.simSection({
     const saveBtn = el("button", { type: "button" }, "Save to card");
     const discardBtn = el("button", { type: "button" }, "Discard edits");
     const overwriteBtn = el("button", { type: "button", class: "danger", hidden: true }, "Overwrite the card's file");
-    const routesTable = el("div", { style: "overflow-x:auto" });
+    const routesTable = el("div", { class: "table-scroll" });
     const editor = el("div");
     const routesCard = el("section", { class: "card wide" }, el("h2", {}, "Routes", routesState),
       el("p", { class: "muted" }, "First match wins. GET/HEAD that no route matches are served from www/. Edits apply at once and stay in RAM until saved."),
@@ -51,7 +52,7 @@ App.simSection({
     const tBtn = el("button", { type: "button", class: "primary" }, "Send");
     const tOut = el("div");
     const testCard = el("section", { class: "card wide" }, el("h2", {}, "Test a request", el("small", {}, "runs on the device, no network")),
-      el("div", { class: "row" }, el("label", {}, "Method", tMethod), el("label", { style: "flex:1" }, "URI", tUri),
+      el("div", { class: "row" }, el("label", {}, "Method", tMethod), el("label", { style: "flex:3 1 200px" }, "URI", tUri),
         el("label", { class: "check" }, tGzip, "Accept gzip"), tBtn), tOut);
 
     view.append(statusCard, tlsCard, routesCard, testCard);
@@ -128,7 +129,7 @@ App.simSection({
       try { t = await App.api("/api/sim/http/tls"); } catch (e) { tlsBody.replaceChildren(el("p", { class: "err" }, e.message)); return; }
       tlsBody.replaceChildren(kv([
         ["Source", { profile: "profile tls/cert.pem + key.pem", device: "device certificate (self-signed, in NVS)", none: "none yet" }[t.source] || t.source],
-        ["SHA-256", t.sha256_fingerprint ? el("code", { style: "font-size:12px" }, t.sha256_fingerprint) : undefined],
+        ["SHA-256", t.sha256_fingerprint ? el("code", {}, t.sha256_fingerprint) : undefined],
         ["Subject", t.subject],
         ["SANs", t.sans],
         ["Valid", t.not_before ? `${t.not_before} → ${t.not_after}` : undefined],
@@ -161,10 +162,10 @@ App.simSection({
       if (!routes.length) { routesTable.replaceChildren(el("p", { class: "muted" }, "No routes: everything is served from www/.")); return; }
       const rows = routes.map((r, i) => el("tr", {},
         el("td", { class: "num" }, i),
-        el("td", {}, r.method),
-        el("td", { class: "name" }, el("code", {}, r.path), r.name ? el("div", { class: "muted" }, r.name) : null),
+        el("td", { class: "name" }, el("span", {}, r.method)),
+        el("td", { class: "name", title: r.path + (r.name ? " (" + r.name + ")" : "") }, el("code", {}, r.path), r.name ? el("div", { class: "muted" }, r.name) : null),
         el("td", { class: "num" }, r.status || 200),
-        el("td", { class: "name" }, routeContent(r),
+        el("td", { class: "name", title: r.body_file || r.body || "" }, routeContent(r),
           r.content_type ? el("div", { class: "muted" }, r.content_type) : null,
           r.headers && Object.keys(r.headers).length ? el("div", { class: "muted" }, Object.keys(r.headers).length + " header(s)") : null),
         el("td", { class: "num" }, r.delay_ms ? r.delay_ms + " ms" : ""),
@@ -175,7 +176,8 @@ App.simSection({
           el("button", { type: "button", title: "Move down", disabled: i === routes.length - 1, onclick: () => move(i, i + 1) }, "↓"),
           el("button", { type: "button", title: "Test", onclick: () => { tUri.value = r.path.replace(/\/\*$/, "/"); if (r.method !== "*") tMethod.value = r.method; test(); } }, "▶"),
           el("button", { type: "button", title: "Delete", class: "danger", onclick: () => remove(i) }, "✕")))));
-      routesTable.replaceChildren(el("table", { class: "ftable" },
+      routesTable.replaceChildren(el("table", { class: "ftable routes" },
+        el("colgroup", {}, ["c-idx", "c-method", "", "c-status", "", "c-delay", "c-hits", "c-acts5"].map(c => el("col", { class: c || undefined }))),
         el("thead", {}, el("tr", {}, ["#", "Method", "Path", "Status", "Response", "Delay", "Hits", ""].map(h => el("th", {}, h)))),
         el("tbody", {}, rows)));
     }
@@ -212,10 +214,10 @@ App.simSection({
         path: el("input", { type: "text", value: r.path }),
         status: el("input", { type: "number", min: 200, max: 599, value: r.status || 200 }),
         kind: el("select", {}, ["none", "inline body", "file"].map(k => el("option", {}, k))),
-        body: el("textarea", { rows: 4, style: "width:100%;font:13px monospace" }),
+        body: el("textarea", { rows: 4 }),
         body_file: el("input", { type: "text", value: r.body_file || "", placeholder: "data/fw.bin (relative to the profile)" }),
         content_type: el("input", { type: "text", value: r.content_type || "", placeholder: "default: from the file extension / text/plain" }),
-        headers: el("textarea", { rows: 3, style: "width:100%;font:13px monospace", placeholder: "Cache-Control: no-store" }),
+        headers: el("textarea", { rows: 3, placeholder: "Cache-Control: no-store" }),
         delay_ms: el("input", { type: "number", min: 0, max: 60000, value: r.delay_ms || 0 }),
       };
       f.body.value = r.body || "";
@@ -226,11 +228,11 @@ App.simSection({
       f.kind.addEventListener("change", syncKind); syncKind();
       const ok = el("button", { type: "submit", class: "primary" }, i >= 0 ? "Apply" : "Add");
       const cancel = el("button", { type: "button", onclick: () => editor.replaceChildren() }, "Cancel");
-      const form = el("form", { class: "stack card", style: "margin-top:10px" },
+      const form = el("form", { class: "stack card" },
         el("h2", {}, i >= 0 ? `Edit route ${i}` : "New route"),
-        el("div", { class: "row" }, el("label", {}, "Method", f.method), el("label", { style: "flex:1" }, "Path (exact, or prefix ending in /*)", f.path),
+        el("div", { class: "row" }, el("label", {}, "Method", f.method), el("label", { style: "flex:3 1 200px" }, "Path (exact, or prefix ending in /*)", f.path),
           el("label", {}, "Status", f.status), el("label", {}, "Delay (ms)", f.delay_ms)),
-        el("div", { class: "row" }, el("label", {}, "Response", f.kind), el("label", { style: "flex:1" }, "Content type", f.content_type)),
+        el("div", { class: "row" }, el("label", {}, "Response", f.kind), el("label", { style: "flex:3 1 200px" }, "Content type", f.content_type)),
         bodyRow, fileRow, el("label", {}, "Headers (one Name: value per line)", f.headers),
         el("label", {}, "Label (optional)", f.name), el("div", { class: "row" }, ok, cancel));
       form.addEventListener("submit", async e => {

@@ -55,7 +55,7 @@ function sensorChart(hist) {
 App.tab({
   id: "status", title: "Status", order: 10,
   render(view) {
-    const sensBody = el("div");
+    const sensBody = el("div", { class: "stack" });
     const chartBox = el("div", { class: "chart" });
     let span = 1440;
     const seg = el("span", { class: "seg" });
