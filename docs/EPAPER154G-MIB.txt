@@ -1,0 +1,303 @@
+EPAPER154G-MIB DEFINITIONS ::= BEGIN
+
+-- Private MIB of the Waveshare ESP32-S3-ePaper-1.54G firmware (esp32s3epaper1.54G).
+-- Application state only; the hardware is described in ENTITY-MIB (entPhysicalTable) and
+-- ENTITY-SENSOR-MIB (entPhySensorTable), the Wi-Fi interfaces in IF-MIB.
+--
+-- The enterprise number 99999 is a lab placeholder. The device lets you configure the
+-- enterprise OID (snmp_set_config / POST /api/snmp "enterprise_oid"); the whole tree below
+-- then moves with it:
+--   <enterprise>.1.1   product OID (sysObjectID, entPhysicalVendorType of the chassis)
+--   <enterprise>.2.1   objects below (ssObjects)
+-- Everything is read-only.
+--
+-- Check:  snmptranslate -M +<dir with this file> -m +EPAPER154G-MIB -Tp simStation
+
+IMPORTS
+    MODULE-IDENTITY, OBJECT-TYPE, OBJECT-IDENTITY,
+    Integer32, Gauge32, Counter32, IpAddress, enterprises
+        FROM SNMPv2-SMI
+    DisplayString, TruthValue
+        FROM SNMPv2-TC
+    MODULE-COMPLIANCE, OBJECT-GROUP
+        FROM SNMPv2-CONF;
+
+epaper154gMIB MODULE-IDENTITY
+    LAST-UPDATED "202612210000Z"
+    ORGANIZATION "esp32s3epaper1.54G project"
+    CONTACT-INFO "https://github.com/cristianprice/esp32s3epaper1.54G"
+    DESCRIPTION
+        "Application state of the SimStation e-paper board: Wi-Fi, SD card,
+         FTP server, display, audio and memory."
+    REVISION "202612210000Z"
+    DESCRIPTION "First version."
+    ::= { simStation 2 }
+
+simStation OBJECT-IDENTITY
+    STATUS current
+    DESCRIPTION
+        "Enterprise subtree. 99999 is a placeholder; the device can be configured with
+         another enterprise OID."
+    ::= { enterprises 99999 }
+
+ssProducts OBJECT IDENTIFIER ::= { simStation 1 }
+
+ssEpaper154G OBJECT-IDENTITY
+    STATUS current
+    DESCRIPTION
+        "Waveshare ESP32-S3-ePaper-1.54G with the esp32s3epaper1.54G firmware
+         (sysObjectID)."
+    ::= { ssProducts 1 }
+
+ssObjects     OBJECT IDENTIFIER ::= { epaper154gMIB 1 }
+ssConformance OBJECT IDENTIFIER ::= { epaper154gMIB 2 }
+
+-- ---------------------------------------------------------------- Wi-Fi
+
+ssWifi OBJECT IDENTIFIER ::= { ssObjects 1 }
+
+ssWifiMode OBJECT-TYPE
+    SYNTAX      INTEGER { station(1), accessPoint(2) }
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "Active Wi-Fi mode: joined to a network (station, ifIndex 1) or own open
+         soft-AP (accessPoint, ifIndex 2, also after a station fallback)."
+    ::= { ssWifi 1 }
+
+ssWifiSsid OBJECT-TYPE
+    SYNTAX      DisplayString (SIZE (0..32))
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "Station: the configured network. Soft-AP: the device's own SSID."
+    ::= { ssWifi 2 }
+
+ssWifiChannel OBJECT-TYPE
+    SYNTAX      Integer32 (0..14)
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION "Current primary channel, 0 when no interface is up."
+    ::= { ssWifi 3 }
+
+ssWifiConnected OBJECT-TYPE
+    SYNTAX      TruthValue
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION "true while the station is associated and has an IP address."
+    ::= { ssWifi 4 }
+
+ssWifiClients OBJECT-TYPE
+    SYNTAX      Gauge32
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION "Stations connected to the soft-AP."
+    ::= { ssWifi 5 }
+
+ssWifiIpAddress OBJECT-TYPE
+    SYNTAX      IpAddress
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION "IPv4 address of the active interface (0.0.0.0 when none)."
+    ::= { ssWifi 6 }
+
+ssWifiRssi OBJECT-TYPE
+    SYNTAX      Integer32 (-127..0)
+    UNITS       "dBm"
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "Station signal strength, 0 when not connected. The same value with status
+         and timestamp is entPhySensorValue.17."
+    ::= { ssWifi 7 }
+
+-- ---------------------------------------------------------------- SD card
+
+ssStorage OBJECT IDENTIFIER ::= { ssObjects 2 }
+
+ssSdPresent OBJECT-TYPE
+    SYNTAX      TruthValue
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "true while a card is mounted (entPhysicalIndex 7 exists only then)."
+    ::= { ssStorage 1 }
+
+ssSdTotalKBytes OBJECT-TYPE
+    SYNTAX      Gauge32
+    UNITS       "KiB"
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION "File system size, 0 without a card."
+    ::= { ssStorage 2 }
+
+ssSdFreeKBytes OBJECT-TYPE
+    SYNTAX      Gauge32
+    UNITS       "KiB"
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION "Free space (cached by the SD service), 0 without a card."
+    ::= { ssStorage 3 }
+
+ssSdType OBJECT-TYPE
+    SYNTAX      DisplayString (SIZE (0..8))
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION "Card type: SDSC, SDHC, SDXC or MMC; empty without a card."
+    ::= { ssStorage 4 }
+
+-- ---------------------------------------------------------------- FTP server
+
+ssFtp OBJECT IDENTIFIER ::= { ssObjects 3 }
+
+ssFtpEnabled OBJECT-TYPE
+    SYNTAX      TruthValue
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION "FTP server enabled in the settings."
+    ::= { ssFtp 1 }
+
+ssFtpRunning OBJECT-TYPE
+    SYNTAX      TruthValue
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION "Listener open on TCP 21."
+    ::= { ssFtp 2 }
+
+ssFtpReadOnly OBJECT-TYPE
+    SYNTAX      TruthValue
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION "Uploads, deletes and renames are refused."
+    ::= { ssFtp 3 }
+
+ssFtpSessions OBJECT-TYPE
+    SYNTAX      Gauge32
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION "Open control sessions (at most 2)."
+    ::= { ssFtp 4 }
+
+-- ---------------------------------------------------------------- display
+
+ssDisplay OBJECT IDENTIFIER ::= { ssObjects 4 }
+
+ssDisplayState OBJECT-TYPE
+    SYNTAX      INTEGER { idle(1), refreshing(2) }
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION "A panel refresh takes about 20 s."
+    ::= { ssDisplay 1 }
+
+ssDisplayScreen OBJECT-TYPE
+    SYNTAX      INTEGER { image(1), status(2) }
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION "Screen shown: the image with the toolbar, or the status page."
+    ::= { ssDisplay 2 }
+
+ssDisplayImagePath OBJECT-TYPE
+    SYNTAX      DisplayString (SIZE (0..127))
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION "SD card path of the current screen image, empty if none."
+    ::= { ssDisplay 3 }
+
+ssDisplayRefreshes OBJECT-TYPE
+    SYNTAX      Counter32
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION "Panel refreshes since boot."
+    ::= { ssDisplay 4 }
+
+-- ---------------------------------------------------------------- audio
+
+ssAudio OBJECT IDENTIFIER ::= { ssObjects 5 }
+
+ssAudioState OBJECT-TYPE
+    SYNTAX      INTEGER { unknown(1), idle(2), recording(3), playing(4), paused(5) }
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION "Recorder and player state; unknown until the audio service reports."
+    ::= { ssAudio 1 }
+
+-- ---------------------------------------------------------------- memory
+
+ssMemory OBJECT IDENTIFIER ::= { ssObjects 6 }
+
+ssHeapFree OBJECT-TYPE
+    SYNTAX      Gauge32
+    UNITS       "bytes"
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION "Free heap, internal RAM and PSRAM together."
+    ::= { ssMemory 1 }
+
+ssHeapMinFree OBJECT-TYPE
+    SYNTAX      Gauge32
+    UNITS       "bytes"
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION "Lowest free heap since boot."
+    ::= { ssMemory 2 }
+
+ssInternalFree OBJECT-TYPE
+    SYNTAX      Gauge32
+    UNITS       "bytes"
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION "Free internal RAM."
+    ::= { ssMemory 3 }
+
+ssInternalMinFree OBJECT-TYPE
+    SYNTAX      Gauge32
+    UNITS       "bytes"
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION "Lowest free internal RAM since boot."
+    ::= { ssMemory 4 }
+
+ssPsramFree OBJECT-TYPE
+    SYNTAX      Gauge32
+    UNITS       "bytes"
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION "Free PSRAM."
+    ::= { ssMemory 5 }
+
+ssPsramTotal OBJECT-TYPE
+    SYNTAX      Gauge32
+    UNITS       "bytes"
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION "PSRAM managed by the heap."
+    ::= { ssMemory 6 }
+
+-- ---------------------------------------------------------------- conformance
+
+ssCompliances OBJECT IDENTIFIER ::= { ssConformance 1 }
+ssGroups      OBJECT IDENTIFIER ::= { ssConformance 2 }
+
+ssCompliance MODULE-COMPLIANCE
+    STATUS      current
+    DESCRIPTION "The firmware implements every object, read-only."
+    MODULE      -- this module
+        MANDATORY-GROUPS { ssStateGroup }
+    ::= { ssCompliances 1 }
+
+ssStateGroup OBJECT-GROUP
+    OBJECTS {
+        ssWifiMode, ssWifiSsid, ssWifiChannel, ssWifiConnected, ssWifiClients,
+        ssWifiIpAddress, ssWifiRssi,
+        ssSdPresent, ssSdTotalKBytes, ssSdFreeKBytes, ssSdType,
+        ssFtpEnabled, ssFtpRunning, ssFtpReadOnly, ssFtpSessions,
+        ssDisplayState, ssDisplayScreen, ssDisplayImagePath, ssDisplayRefreshes,
+        ssAudioState,
+        ssHeapFree, ssHeapMinFree, ssInternalFree, ssInternalMinFree, ssPsramFree,
+        ssPsramTotal
+    }
+    STATUS      current
+    DESCRIPTION "Application state objects."
+    ::= { ssGroups 1 }
+
+END
