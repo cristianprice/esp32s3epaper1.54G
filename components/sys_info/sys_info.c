@@ -1,0 +1,118 @@
+#include "sys_info.h"
+
+#include "board.h"
+#include "driver/usb_serial_jtag.h"
+#include "esp_heap_caps.h"
+#include "esp_log.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+
+static const char *TAG = "sys_info";
+
+#define PERIOD_MS      5000
+#define SAMPLES        16
+#define TREND_SLOTS    6      // one per minute: compares now with 5 min ago
+#define USB_FULL_MV    4150   // at or above with no discharge trend: on USB
+#define CHARGE_RISE_MV 20     // rise over 5 min: charging, so on USB
+#define LOG_EVERY_MS   (5 * 60 * 1000)
+
+static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
+static sys_battery_t s_batt;
+
+static const struct { int mv, pct; } LIPO[] = {
+    { 4200, 100 }, { 4150, 95 }, { 4110, 90 }, { 4080, 85 }, { 4020, 80 }, { 3980, 75 },
+    { 3950, 70 },  { 3910, 65 }, { 3870, 60 }, { 3850, 55 }, { 3840, 50 }, { 3820, 45 },
+    { 3800, 40 },  { 3790, 35 }, { 3770, 30 }, { 3750, 25 }, { 3730, 20 }, { 3710, 15 },
+    { 3690, 10 },  { 3610, 5 },  { 3300, 0 },
+};
+
+int sys_info_battery_percent(int mv)
+{
+    const int n = sizeof LIPO / sizeof LIPO[0];
+    if (mv >= LIPO[0].mv) {
+        return 100;
+    }
+    for (int i = 1; i < n; i++) {
+        if (mv >= LIPO[i].mv) {
+            const int span = LIPO[i - 1].mv - LIPO[i].mv;
+            return LIPO[i].pct + (mv - LIPO[i].mv) * (LIPO[i - 1].pct - LIPO[i].pct) / span;
+        }
+    }
+    return 0;
+}
+
+void sys_info_battery(sys_battery_t *out)
+{
+    portENTER_CRITICAL(&s_mux);
+    *out = s_batt;
+    portEXIT_CRITICAL(&s_mux);
+}
+
+static int measure_mv(void)
+{
+    int sum = 0, n = 0;
+    for (int i = 0; i < SAMPLES; i++) {
+        const int mv = board_battery_mv();
+        if (mv > 0) {
+            sum += mv;
+            n++;
+        }
+        vTaskDelay(pdMS_TO_TICKS(2));
+    }
+    return n ? sum / n : -1;
+}
+
+static void sys_task(void *arg)
+{
+    (void)arg;
+    int trend[TREND_SLOTS];
+    int trend_n = 0, trend_head = 0;
+    int64_t next_trend = 0, next_log = 0;
+
+    for (;;) {
+        const int64_t now = esp_timer_get_time();
+        const int mv = measure_mv();
+        if (mv > 0) {
+            if (now >= next_trend) {
+                trend[trend_head] = mv;
+                trend_head = (trend_head + 1) % TREND_SLOTS;
+                if (trend_n < TREND_SLOTS) {
+                    trend_n++;
+                }
+                next_trend = now + 60LL * 1000 * 1000;
+            }
+            // Oldest slot once the window is full; otherwise no trend yet.
+            const int old = trend_n == TREND_SLOTS ? trend[trend_head] : mv;
+            const bool host = usb_serial_jtag_is_connected();
+            const bool full = mv >= USB_FULL_MV && mv >= old - 10;
+            const bool charging = mv > old + CHARGE_RISE_MV;
+            sys_battery_t b = {
+                .valid = true,
+                .mv = mv,
+                .percent = sys_info_battery_percent(mv),
+                .usb = host || full || charging,
+                .updated_us = now,
+            };
+            portENTER_CRITICAL(&s_mux);
+            s_batt = b;
+            portEXIT_CRITICAL(&s_mux);
+
+            if (now >= next_log) {
+                next_log = now + LOG_EVERY_MS * 1000LL;
+                ESP_LOGI(TAG, "battery %d mV %d%% usb=%d (host=%d full=%d charging=%d); "
+                         "internal free %u min %u, PSRAM free %u",
+                         mv, b.percent, b.usb, host, full, charging,
+                         (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                         (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
+                         (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+            }
+        }
+        vTaskDelay(pdMS_TO_TICKS(PERIOD_MS));
+    }
+}
+
+esp_err_t sys_info_start(void)
+{
+    return xTaskCreate(sys_task, "sys_info", 3072, NULL, 2, NULL) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM;
+}

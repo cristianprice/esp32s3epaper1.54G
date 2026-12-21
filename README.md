@@ -2,16 +2,18 @@
 
 PlatformIO + ESP-IDF 5.5 firmware for the
 [Waveshare ESP32-S3-ePaper-1.54G](https://docs.waveshare.com/ESP32-S3-ePaper-1.54G).
+`PLAN.md` (kept out of git) is the full design; this file describes what works today.
 
 ## Status
 
 | Feature | State |
 |---|---|
-| Board pins, power rails, battery voltage | works |
+| Board pins, power rails, battery voltage and % | works |
 | E-paper driver (power on, refresh, deep sleep, power off per refresh) | works (~21 s per refresh) |
-| Everything else (gfx, display service, sensors, Wi-Fi, web, MCP, SNMP, FTP, audio) | not yet |
-
-`src/main.c` currently draws a colour test pattern twice, powering the panel off in between.
+| `gfx`: text (Waveshare fonts), lines, rectangles, 7x7 glyphs | works |
+| Display service: toolbar, placeholder image area, status screen, redraw policy | works |
+| PWR button: short press toggles the status screen | works |
+| Wi-Fi, web, MCP, SD, FTP, image pipeline, audio, SNMP, simulation | not yet |
 
 ## Build, flash, monitor
 
@@ -21,6 +23,53 @@ PlatformIO + ESP-IDF 5.5 firmware for the
 
 After editing `sdkconfig.defaults`, delete `sdkconfig.esp32s3epaper154g` so the defaults apply.
 After a partition-table change, run `pio run -t erase` once before uploading.
+
+## The display
+
+The 1.54" panel has 4 colours and no partial refresh: every change is a full ~21 s refresh.
+The panel is powered only during a refresh and keeps its picture without power.
+
+**Image screen** (normal view):
+
+- **Toolbar** (top 10 px, 1 px rule below):
+  - left: Wi-Fi glyph (arcs; crossed out when not connected) and the IP address,
+    `AP <ip>` in soft-AP mode, or `no wifi`;
+  - right: battery glyph (4-level fill) and the battery % in 10 % steps, or a plug glyph
+    and `USB` on external power.
+- **Image area** (200x190): for now a placeholder with the device name, board name,
+  firmware version and a yellow "no image set" box. The image pipeline comes later.
+
+**Status screen** (full screen): device name, Wi-Fi state (SSID and IP when connected),
+the web, MCP, FTP and SNMP addresses, power source / battery, firmware version. Without
+Wi-Fi it says `Wi-Fi: not connected`.
+
+**When it redraws:** only when the rendered screen differs from what the panel shows. A hash
+of the shown frame is kept in NVS, so a reboot with nothing changed does not redraw.
+
+- First boot (no hash in NVS): the status screen, 15 s after boot.
+- Toolbar changes (IP, Wi-Fi up/down, battery crossing a 10 % step with 2 % hysteresis,
+  checked every 5 min, USB plugged/unplugged): not sooner than 15 s after boot and 60 s after
+  the previous refresh.
+- Button presses: immediately (or right after a refresh in progress). Presses within 400 ms
+  coalesce, so a double press that nets to no change costs nothing.
+
+## Buttons
+
+| Button | Action |
+|---|---|
+| PWR (GPIO18), short press | Toggle status screen / image screen |
+| PWR, long press | Nothing (logged). The firmware never releases the battery latch (GPIO17) |
+| BOOT (GPIO0) | Nothing yet (later: held at power-on resets Wi-Fi) |
+
+A button held while the board starts (PWR used to power on) is ignored until released.
+
+## Battery
+
+VBAT on GPIO4 (x2 divider), averaged over 16 samples every 5 s by `sys_info`. Percent from a
+LiPo table (3.30 V = 0 %, 4.20 V = 100 %). External power is assumed when the USB
+Serial/JTAG port sees a host, VBAT stays at or above 4.15 V without falling, or VBAT rises by
+more than 20 mV in 5 min (charging). A USB charger without a host and a battery that is
+already full and not rising may be shown as battery.
 
 ## Flash layout
 
@@ -37,8 +86,12 @@ when the table has no `ota_0` partition.
 
 | Component | Contents |
 |---|---|
-| `board` | Pin map (`board.h`), power rails, battery voltage |
-| `epd_1in54g` | 200x200 4-colour e-paper driver (from Waveshare's IDF example) |
+| `board` | Pin map (`board.h`), power rails, battery ADC, shared I2C bus, button polling |
+| `epd_1in54g` | 200x200 4-colour e-paper driver (from Waveshare's IDF example), power cycle per refresh |
+| `gfx` | Drawing on the 2bpp frame: pixels, lines, rectangles, text, 7x7 glyphs; fonts from Waveshare (ST BSD licence, header kept) |
+| `sys_info` | Battery cache (mV, %, USB), periodic heap log |
+| `display_svc` | Display task, toolbar, placeholder, status screen, redraw policy, preview render |
+| `src/main.c` | Start-up: NVS, board, services, buttons |
 
 ## Changes
 
@@ -47,3 +100,6 @@ when the table has no `ota_0` partition.
   into one-time bus init and a per-refresh power-on/wake/refresh/sleep/power-off cycle
   (`epd_show`); frame buffers may live in PSRAM; sdkconfig prepared for later phases
   (24 sockets, httpd WebSocket, mbedTLS and Wi-Fi/lwIP buffers in PSRAM, FATFS long names).
+- **Phase 1**: `gfx` with Waveshare fonts and glyphs; `sys_info` battery %; `display_svc`
+  with toolbar, placeholder image area, status screen and redraw policy; PWR short press
+  toggles the status screen.

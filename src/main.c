@@ -1,13 +1,12 @@
-#include <stdlib.h>
 #include "board.h"
-#include "epd_1in54g.h"
+#include "display_svc.h"
 #include "esp_chip_info.h"
 #include "esp_flash.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_psram.h"
-#include "esp_timer.h"
 #include "nvs_flash.h"
+#include "sys_info.h"
 
 static const char *TAG = "main";
 
@@ -22,6 +21,17 @@ static void nvs_init(void)
     ESP_ERROR_CHECK(err);
 }
 
+static void on_button(gpio_num_t button, board_btn_event_t event)
+{
+    if (button == BOARD_BTN_PWR && event == BOARD_BTN_SHORT) {
+        ESP_LOGI(TAG, "PWR short press: toggle status screen");
+        display_svc_toggle_status();
+    } else {
+        ESP_LOGI(TAG, "%s %s press (no action)", button == BOARD_BTN_PWR ? "PWR" : "BOOT",
+                 event == BOARD_BTN_SHORT ? "short" : "long");
+    }
+}
+
 void app_main(void)
 {
     board_power_init();
@@ -34,29 +44,13 @@ void app_main(void)
     ESP_LOGI(TAG, "ESP32-S3 rev %d, %d cores, flash %lu MB, PSRAM %u MB",
              chip.revision, chip.cores, (unsigned long)(flash >> 20),
              (unsigned)(esp_psram_get_size() >> 20));
-    ESP_LOGI(TAG, "battery: %d mV", board_battery_mv());
 
-    uint8_t *fb = heap_caps_malloc(EPD_BUF_LEN, MALLOC_CAP_SPIRAM);
-    if (fb == NULL) {
-        ESP_LOGE(TAG, "no memory for frame buffer");
-        return;
-    }
-    ESP_ERROR_CHECK(epd_bus_init());
+    ESP_ERROR_CHECK(sys_info_start());
+    ESP_ERROR_CHECK(display_svc_start());
+    ESP_ERROR_CHECK(board_buttons_start(on_button));
 
-    // Two full power cycles: proves the panel can be re-powered and re-woken.
-    for (int pass = 0; pass < 2; pass++) {
-        epd_buf_fill(fb, EPD_WHITE);
-        epd_buf_fill_rect(fb, 10,  10, 180, 40, pass ? EPD_RED : EPD_BLACK);
-        epd_buf_fill_rect(fb, 10,  55, 180, 40, pass ? EPD_BLACK : EPD_RED);
-        epd_buf_fill_rect(fb, 10, 100, 180, 40, EPD_YELLOW);
-        epd_buf_fill_rect(fb, 10, 145,  85, 45, EPD_RED);
-        epd_buf_fill_rect(fb, 105, 145, 85, 45, EPD_BLACK);
-        const int64_t t0 = esp_timer_get_time();
-        esp_err_t err = epd_show(fb);
-        ESP_LOGI(TAG, "refresh %d: %s in %lld ms", pass, esp_err_to_name(err),
-                 (esp_timer_get_time() - t0) / 1000);
-    }
-    free(fb);
-    ESP_LOGI(TAG, "done; min free internal heap %u",
-             (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL));
+    ESP_LOGI(TAG, "started; internal free %u min %u, PSRAM free %u",
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
 }
