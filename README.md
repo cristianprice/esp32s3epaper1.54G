@@ -19,7 +19,7 @@ PlatformIO + ESP-IDF 5.5 firmware for the
 | Wi-Fi: station or open soft-AP, 20 s fallback, periodic retry, BOOT reset | works |
 | mDNS `simstation-154g.local` (`_http._tcp`, `_mcp._tcp` on 8080) | works |
 | Time: Europe/Bucharest local time, PCF85063 RTC (UTC) at boot, SNTP on every reconnect and hourly, RTC set from SNTP | works |
-| HTTP server on 8080, embedded web app (Status, Wi-Fi, SD card, Screen tabs; others placeholders) | works |
+| HTTP server on 8080, embedded web app (Status, Wi-Fi, SD card, Screen, Simulation (HTTP part) tabs; others placeholders) | works |
 | SD card: mount at boot and on demand, insert/remove detection, REST (streamed, any size, Range), web file browser, MCP tools | works (physical insert/remove not tried yet) |
 | REST API: status, Wi-Fi, sensors (values, history, calibration), display and images, reboot | works |
 | MCP server `POST /mcp` (Streamable HTTP, stateless, tools only): system, Wi-Fi, sensor, display tools | works |
@@ -119,7 +119,16 @@ Open `http://simstation-154g.local:8080/` (or `http://<ip>:8080/`; in soft-AP mo
   photos work and travel fast.
 - **Status:** the Display card has a thumbnail of the screen (click: Screen tab) and the current
   image.
-- **Audio, Simulation, SNMP:** placeholders; later phases add them.
+- **Simulation:** two sections. *SNMP datasets*: a placeholder until Phase 11. *HTTP(S) device*:
+  active profile (select and activate; a profile with unsaved edits asks before switching),
+  state, errors and warnings, listener links and counters, HTTP/HTTPS enable and ports;
+  HTTPS identity (source, SHA-256 fingerprint, subject, SANs, validity, error) with "New device
+  certificate"; the route table in match order with hits (edit, move up/down, test, delete,
+  add) and an editor for method, path, status, delay, inline body or body file, content type,
+  headers and label; Save / Discard with the dirty state, and on a conflict "Reload from card"
+  or "Overwrite the card's file"; "Test a request" (method, URI, accept gzip) shows the status
+  line, headers and the first 2 KB of the body, computed on the device without the network.
+- **Audio, SNMP:** placeholders; later phases add them.
 
 The server (`http_server`) listens on 8080 with control port 32780 (other httpd instances
 will use other control ports), wildcard URI matching and room for 112 routes. Each service
@@ -846,3 +855,6 @@ when the table has no `ota_0` partition.
   replaced by an idle-session reaper (no spinning, no resets while every session is busy);
   socket count in `/api/sys/memory`; SD bounce buffer allocated on the first PSRAM I/O; socket
   table corrected (esp_http_server uses 3 sockets of its own).
+- **Phase 12: Simulation tab (HTTP)**: profile, listeners and counters, TLS details, route
+  table editor (add, edit, move, delete, save, discard, conflict handling), test a request;
+  a separate SNMP-datasets placeholder section for Phase 11.
