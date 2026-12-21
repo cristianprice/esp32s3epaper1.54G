@@ -1,4 +1,8 @@
 # Name,   Type, SubType, Offset,   Size
-nvs,      data, nvs,     0x9000,   0x6000,
-phy_init, data, phy,     0xf000,   0x1000,
-factory,  app,  factory, 0x10000,  0x7F0000,
+# The factory app stays at 0x10000: pioarduino's upload step flashes firmware.bin at 0x10000
+# unless an ota_0 partition exists, whatever the factory offset in this table says.
+# NVS (Wi-Fi, SNMPv3 localized keys, TLS identity, aliases, settings) is the last 192 KB.
+# 0x9000-0xEFFF is unused.
+phy_init, data, phy,     0xF000,   0x1000,
+factory,  app,  factory, 0x10000,  0x7C0000,
+nvs,      data, nvs,     0x7D0000, 0x30000,

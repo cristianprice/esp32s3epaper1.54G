@@ -3,6 +3,8 @@
 
 #include <stdbool.h>
 #include "driver/gpio.h"
+#include "driver/i2c_master.h"
+#include "esp_err.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -18,11 +20,11 @@ extern "C" {
 #define BOARD_EPD_PWR      GPIO_NUM_6    // low = panel powered
 
 // Power
-#define BOARD_VBAT_HOLD    GPIO_NUM_17   // high = keep battery power latched on
+#define BOARD_VBAT_HOLD    GPIO_NUM_17   // high = keep battery power latched on (never drive low)
 #define BOARD_VBAT_ADC     GPIO_NUM_4    // ADC1_CH3, VBAT = Vadc * 2
 #define BOARD_AUDIO_PWR    GPIO_NUM_42   // low = codec/amp powered
 
-// Buttons
+// Buttons (active low, internal pull-up; from Waveshare's 08_BATT_PWR_Test)
 #define BOARD_BTN_BOOT     GPIO_NUM_0
 #define BOARD_BTN_PWR      GPIO_NUM_18
 
@@ -50,8 +52,25 @@ void board_power_init(void);
 void board_epd_power(bool on);
 void board_audio_power(bool on);
 
-// Battery voltage in millivolts, or -1 on error.
+// One VBAT sample in millivolts, or -1 on error. Not thread-safe: sys_info is its only caller.
 int board_battery_mv(void);
+
+// Shared I2C master bus (GPIO47/48). board_i2c_init() runs once from app_main before any
+// user of the bus starts; the RTC, SHTC3 and codec drivers add their devices to this handle.
+esp_err_t board_i2c_init(void);
+i2c_master_bus_handle_t board_i2c_bus(void);
+
+// Buttons. The callback runs in the esp_timer task, so it must return quickly.
+typedef enum {
+    BOARD_BTN_SHORT,   // pressed 50 ms..1.5 s, reported on release
+    BOARD_BTN_LONG,    // held 1.5 s, reported once while still held
+} board_btn_event_t;
+typedef void (*board_btn_cb_t)(gpio_num_t button, board_btn_event_t event);
+
+// Polls BOOT and PWR every 20 ms. A button that is held at start (for example PWR held to
+// power the board on) is ignored until it has been released once.
+esp_err_t board_buttons_start(board_btn_cb_t cb);
+bool board_button_held(gpio_num_t button);
 
 #ifdef __cplusplus
 }
