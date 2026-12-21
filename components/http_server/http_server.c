@@ -11,6 +11,7 @@
 #include "freertos/semphr.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
+#include "freertos/idf_additions.h"
 
 static const char *TAG = "http";
 
@@ -291,7 +292,9 @@ static esp_err_t async_init(void)
     for (int i = 0; i < HTTP_ASYNC_WORKERS; i++) {
         char name[12];
         snprintf(name, sizeof name, "http_io%d", i);
-        if (xTaskCreate(async_worker, name, HTTP_ASYNC_STACK, NULL, 5, NULL) != pdPASS) {
+        // PSRAM stacks: async handlers must not write flash or NVS (see http_server.h).
+        if (xTaskCreatePinnedToCoreWithCaps(async_worker, name, HTTP_ASYNC_STACK, NULL, 5, NULL, tskNO_AFFINITY,
+                                            MALLOC_CAP_SPIRAM) != pdPASS) {
             return ESP_ERR_NO_MEM;
         }
     }

@@ -13,6 +13,8 @@
 // http_run_async(), which hands the request to one of HTTP_ASYNC_WORKERS worker tasks
 // (esp_http_server async requests) and returns at once, so the web app and MCP keep being
 // served on the other connections meanwhile. When every worker is busy the client gets 503.
+// The workers' stacks are in PSRAM, so an async handler must never write flash or NVS
+// (that runs with the cache off); SD card I/O (SDMMC) and sockets are fine.
 //
 // cJSON allocates from PSRAM (hooks installed by http_server_json_init(), called at start).
 #pragma once
@@ -30,11 +32,11 @@ extern "C" {
 #define HTTP_SERVER_PORT        8080
 #define HTTP_SERVER_CTRL_PORT   32780   // httpd control socket; other instances use others
 #define HTTP_SERVER_MAX_ROUTES  112
-#define HTTP_SERVER_STACK       10240
+#define HTTP_SERVER_STACK       7168    // high-water mark: ~2.7 KB used before MCP
 #define HTTP_JSON_MAX_BODY      (64 * 1024)
 #define HTTP_MAX_SOCKETS        7       // open connections on 8080
 #define HTTP_ASYNC_WORKERS      2
-#define HTTP_ASYNC_STACK        5120
+#define HTTP_ASYNC_STACK        6144    // PSRAM; ~4 KB used by a transfer
 
 // Queues (before start) or installs a route. The struct is copied; `uri` must stay valid.
 esp_err_t http_server_register(const httpd_uri_t *route);

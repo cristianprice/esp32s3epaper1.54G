@@ -7,6 +7,7 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/idf_additions.h"
 
 static const char *TAG = "sys_info";
 
@@ -114,5 +115,7 @@ static void sys_task(void *arg)
 
 esp_err_t sys_info_start(void)
 {
-    return xTaskCreate(sys_task, "sys_info", 3072, NULL, 2, NULL) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM;
+    // PSRAM stack: ADC reads and logging only, no flash or NVS writes.
+    return xTaskCreatePinnedToCoreWithCaps(sys_task, "sys_info", 3072, NULL, 2, NULL, tskNO_AFFINITY,
+                                           MALLOC_CAP_SPIRAM) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM;
 }

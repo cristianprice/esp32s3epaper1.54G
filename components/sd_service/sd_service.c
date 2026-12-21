@@ -16,6 +16,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "freertos/idf_additions.h"
 #include "sdmmc_cmd.h"
 
 static const char *TAG = "sd";
@@ -49,10 +50,12 @@ static struct { sd_event_cb_t cb; void *arg; } s_listeners[LISTENERS_MAX];
 static struct { char path[SD_VPATH_MAX]; const char *owner; } s_locks[SD_LOCKS_MAX];
 static portMUX_TYPE s_lock_mux = portMUX_INITIALIZER_UNLOCKED;
 static TaskHandle_t s_probe_task;
-static bool s_held_unmounted;
+static bool s_held_unmounted;            // unmounted on request: no auto-mount until the card is swapped
 #define BOUNCE_LEN (16 * 1024)
-static uint8_t *s_bounce;                 // internal DMA bounce for PSRAM transfer buffers
-static SemaphoreHandle_t s_bounce_mtx;             // unmounted on request: no auto-mount until the card is swapped
+// Internal DMA bounce for PSRAM transfer buffers: allocated while any file is open, freed
+// when the last one closes, so it costs no internal RAM at idle.
+static uint8_t *s_bounce;
+static SemaphoreHandle_t s_bounce_mtx;
 
 #define LOCK()   xSemaphoreTakeRecursive(s_mtx, portMAX_DELAY)
 #define UNLOCK() xSemaphoreGiveRecursive(s_mtx)
@@ -623,7 +626,6 @@ esp_err_t sd_service_start(void)
     }
     s_mtx = xSemaphoreCreateRecursiveMutex();
     s_bounce_mtx = xSemaphoreCreateMutex();
-    s_bounce = heap_caps_aligned_alloc(64, BOUNCE_LEN, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
     if (s_mtx == NULL || s_bounce_mtx == NULL) {
         return ESP_ERR_NO_MEM;
     }
@@ -634,7 +636,9 @@ esp_err_t sd_service_start(void)
         ESP_LOGW(TAG, "no card mounted at boot (%s); probing every %d s", s_info.last_error, PROBE_UNMOUNTED_MS / 1000);
     }
     board_shutdown_register("sd card", shutdown_hook, NULL);
-    if (xTaskCreate(probe_task, "sd_probe", 3584, NULL, 2, &s_probe_task) != pdPASS) {
+    // PSRAM stack: the probe only talks to the card (SDMMC), never to flash or NVS.
+    if (xTaskCreatePinnedToCoreWithCaps(probe_task, "sd_probe", 3584, NULL, 2, &s_probe_task, tskNO_AFFINITY,
+                                        MALLOC_CAP_SPIRAM) != pdPASS) {
         return ESP_ERR_NO_MEM;
     }
     if (s_card != NULL) {
@@ -856,7 +860,9 @@ esp_err_t sd_open(const char *vpath, sd_open_mode_t mode, sd_file_t **out)
     }
     if (err == ESP_OK) {
         f->write = mode != SD_OPEN_READ;
-        s_open++;
+        if (s_open++ == 0 && s_bounce == NULL) {
+            s_bounce = heap_caps_aligned_alloc(64, BOUNCE_LEN, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+        }
         *out = f;
     } else {
         heap_caps_free(f);
@@ -978,7 +984,12 @@ esp_err_t sd_close(sd_file_t *f)
     }
     FRESULT fr = s_gone ? FR_NOT_READY : f_close(&f->fil);
     LOCK();
-    s_open--;
+    if (--s_open == 0 && s_bounce != NULL) {
+        xSemaphoreTake(s_bounce_mtx, portMAX_DELAY);  // nobody can be inside: no file is open
+        heap_caps_free(s_bounce);
+        s_bounce = NULL;
+        xSemaphoreGive(s_bounce_mtx);
+    }
     UNLOCK();
     heap_caps_free(f);
     return fr_err(fr);

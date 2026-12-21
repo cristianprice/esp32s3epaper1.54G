@@ -37,6 +37,8 @@ extern "C" {
 esp_err_t device_api_register_rest(void);   // also registers the SD routes
 esp_err_t device_api_register_sd_rest(void);
 esp_err_t device_api_register_ftp_rest(void);   // GET/POST /api/ftp
+esp_err_t device_api_register_mem_rest(void);   // GET /api/sys/memory
+cJSON *api_memory_json(void);                   // heaps per capability, task stack marks
 
 cJSON *api_status_json(void);
 cJSON *api_time_json(void);

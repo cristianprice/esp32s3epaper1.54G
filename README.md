@@ -129,6 +129,7 @@ JSON in and out; no authentication. Errors are `{"error": "..."}` with a 4xx/5xx
 | `GET /api/display` | Screen, toolbar contents, refresh state |
 | `POST /api/display/status` | `{"on": true}` / `{"on": false}`; empty body toggles |
 | `POST /api/reboot` | Reboot after 1 s |
+| `GET /api/sys/memory` | Heaps (internal, DMA, PSRAM: free, minimum, largest block) and every task's stack high-water mark; `?print=1` also prints the internal heap map to the serial log |
 | `GET /api/sd` | Card: mounted, type, file system, capacity, total/free/used bytes, CID (name, serial, date), bus |
 | `GET /api/sd/list?path=/images&offset=&limit=` | Folder entries `{name, dir, size, mtime, modified}` (limit 0 = all) |
 | `GET /api/sd/file?path=` | Download (streamed; `Content-Length`, `Range: bytes=` gives 206; `&download=1` adds `Content-Disposition`) |
@@ -425,6 +426,47 @@ already full and not rising may be shown as battery.
   once against a reference thermometer.
 - The SHTC3 ID register is read at start (`sensors_shtc3_id()`, for ENTITY-MIB later).
 
+## Memory
+
+Internal RAM is the scarce resource (SSL, audio and MP3 still have to fit), so everything
+sizeable lives in the 8 MB PSRAM:
+
+- **PSRAM:** HTTP/MCP bodies and cJSON, SD and FTP transfer buffers (32 KB per transfer),
+  FATFS work areas and `FIL` objects (`CONFIG_FATFS_ALLOC_PREFER_EXTRAM`), FTP session state
+  and listings, the display frames, sensor history, Wi-Fi/lwIP buffers
+  (`CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP`, so the 64 KB TCP windows cost no internal RAM),
+  and any `malloc()` of 4 KB or more (`CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=4096`).
+- **PSRAM task stacks** (`CONFIG_SPIRAM_ALLOW_STACK_EXTERNAL_MEMORY`) for tasks that never
+  write flash or NVS: the two HTTP transfer workers, the FTP listener and its two session
+  tasks (created once at boot), the SD probe and `sys_info`. Tasks that write NVS (display,
+  Wi-Fi manager, the httpd task that saves settings) keep internal stacks.
+- **Internal only when needed:** a 16 KB DMA bounce buffer for the SD card, allocated while a
+  file is open and freed when the last one closes; 8 Wi-Fi static RX buffers (default 16)
+  and an RX block-ack window of 16; Wi-Fi code runs from flash (`CONFIG_ESP_WIFI_IRAM_OPT` and
+  `CONFIG_ESP_WIFI_RX_IRAM_OPT` off: IRAM comes out of the same SRAM as the heap); the httpd
+  stack is 7 KB (was 10 KB; about 3 KB stay free after MCP calls).
+- `GET /api/sys/memory` lists the heaps (internal, DMA, PSRAM: free, minimum, largest block)
+  and every task with its stack high-water mark and where its stack lives;
+  `?print=1` also prints `heap_caps_print_heap_info()` to the serial log.
+
+Measured with `GET /api/status` / `/api/sys/memory` (internal heap, bytes) and 20 MB
+transfers from a host on Wi-Fi through the same access point. "Before" is the Phase 7
+firmware; both throughput columns come from the same evening, two runs each, and the
+spread between runs of one firmware is larger than the difference between the firmwares.
+
+| | Before (Phase 7) | After |
+|---|---|---|
+| Idle: internal free | 132,759 | 197,739 |
+| Idle: internal minimum since boot | 96,736 | 162,020 |
+| Idle: largest internal block | 55,296 | 120,832 |
+| During an FTP upload and an HTTP download at once: minimum | 92,056 | 145,756 |
+| During that transfer: largest block | 55,296 | 104,448 |
+| HTTP upload / download (MB/s) | 0.92-1.63 / 0.94-1.32 | 0.81-1.02 / 0.97-1.12 |
+| FTP upload / download (MB/s) | 1.23-1.33 / 1.10-1.13 | 1.38-1.43 / 1.15-1.17 |
+| FTP up + HTTP down at once (MB/s) | 0.56 + 0.58 | 0.59 + 0.67 |
+
+The minimum includes about 32 KB that is in use only during start-up, before `app_main`.
+
 ## Flash layout
 
 | Partition | Offset | Size |
@@ -499,6 +541,10 @@ when the table has no `ota_0` partition.
   MLSD/MLST, REST resume for RETR and STOR, APPE, rename, mkdir/rmdir, ABOR, idle timeout,
   read-only mode, busy files, NVS settings); `GET/POST /api/ftp`; MCP `ftp_status`,
   `ftp_configure`; Services card on the SD card tab; socket budget raised to 32.
+- **Memory: PSRAM-first buffers + internal RAM tuning**: PSRAM stacks for the HTTP transfer
+  workers, FTP listener, SD probe and `sys_info`; the SD bounce buffer only while files are
+  open; 8 Wi-Fi static RX buffers, Wi-Fi code in flash, `malloc` of 4 KB and more from
+  PSRAM, httpd stack 7 KB; `GET /api/sys/memory` (heaps and task stacks).
 - **Version label**: the firmware version is `git describe` of the tree it was built from,
   recomputed on every build (`tools/fw_version.py`); it used to stay at the last CMake
   configure.
