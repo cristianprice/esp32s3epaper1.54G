@@ -9,6 +9,7 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "gfx.h"
 #include "nvs.h"
@@ -38,6 +39,8 @@ static display_state_t s_state;           // guarded by s_mux
 static bool s_user_pending, s_force_pending;
 static int64_t s_hold_until_us;           // guarded by s_mux; 0 = no network hold
 
+static bool s_power_off;                  // guarded by s_mux
+static SemaphoreHandle_t s_power_off_done;
 static uint8_t *s_frame;                  // composed screen, PSRAM
 static uint8_t *s_image;                  // image layer (rows TOOLBAR_H..199 used), PSRAM
 static uint32_t s_shown_hash;
@@ -110,6 +113,18 @@ void display_svc_get_state(display_state_t *out)
     portENTER_CRITICAL(&s_mux);
     *out = s_state;
     portEXIT_CRITICAL(&s_mux);
+}
+
+esp_err_t display_svc_power_off_page(uint32_t timeout_ms)
+{
+    if (s_power_off_done == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    portENTER_CRITICAL(&s_mux);
+    s_power_off = true;
+    portEXIT_CRITICAL(&s_mux);
+    wake(true, true);
+    return xSemaphoreTake(s_power_off_done, pdMS_TO_TICKS(timeout_ms)) == pdTRUE ? ESP_OK : ESP_ERR_TIMEOUT;
 }
 
 // ---- rendering ----
@@ -257,6 +272,22 @@ static void render_status(uint8_t *fb, const model_t *m)
     gfx_text(fb, 2, 191, "PWR: back to image", &Font8, EPD_BLACK, GFX_TRANSPARENT);
 }
 
+static void render_power_off(uint8_t *fb)
+{
+    epd_buf_fill(fb, EPD_WHITE);
+    gfx_fill_rect(fb, 0, 0, EPD_WIDTH, 22, EPD_BLACK);
+    text_centered(fb, 3, "SimStation-154G", &Font16, EPD_WHITE);
+    text_centered(fb, 62, "Powered off", &Font24, EPD_BLACK);
+    gfx_fill_rect(fb, 30, 92, 140, 3, EPD_RED);
+    gfx_fill_rect(fb, 14, 112, 172, 44, EPD_YELLOW);
+    text_centered(fb, 118, "Press PWR", &Font16, EPD_BLACK);
+    text_centered(fb, 137, "to turn on", &Font16, EPD_BLACK);
+    gfx_hline(fb, 0, 180, EPD_WIDTH, EPD_BLACK);
+    char s[48];
+    snprintf(s, sizeof s, "fw %.30s", fw_version());
+    gfx_text(fb, 2, 186, s, &Font8, EPD_BLACK, GFX_TRANSPARENT);
+}
+
 static void render(uint8_t *fb, const model_t *m)
 {
     if (m->screen == DISPLAY_SCREEN_STATUS) {
@@ -296,9 +327,11 @@ static void load_shown(display_screen_t *screen)
         return;
     }
     uint8_t sc;
-    if (nvs_get_u32(h, "hash", &s_shown_hash) == ESP_OK && nvs_get_u8(h, "screen", &sc) == ESP_OK) {
-        s_shown_known = true;
+    // The screen is restored even when the hash is gone (power-off page or an interrupted
+    // refresh): the panel content is then unknown and gets redrawn.
+    if (nvs_get_u8(h, "screen", &sc) == ESP_OK) {
         *screen = sc ? DISPLAY_SCREEN_STATUS : DISPLAY_SCREEN_IMAGE;
+        s_shown_known = nvs_get_u32(h, "hash", &s_shown_hash) == ESP_OK;
     }
     nvs_close(h);
 }
@@ -358,6 +391,29 @@ static void display_task(void *arg)
             xQueueReceive(s_wake, &token, 0);
         }
         const int64_t now = esp_timer_get_time();
+
+        portENTER_CRITICAL(&s_mux);
+        const bool power_off = s_power_off;
+        portEXIT_CRITICAL(&s_mux);
+        if (power_off) {
+            ESP_LOGW(TAG, "power-off page");
+            portENTER_CRITICAL(&s_mux);
+            s_state.refreshing = true;
+            portEXIT_CRITICAL(&s_mux);
+            s_shown_known = false;
+            forget_shown();
+            render_power_off(s_frame);
+            const esp_err_t err = epd_show(s_frame);
+            ESP_LOGW(TAG, "power-off page shown: %s", esp_err_to_name(err));
+            portENTER_CRITICAL(&s_mux);
+            s_state.refreshing = false;
+            s_state.last_err = err;
+            portEXIT_CRITICAL(&s_mux);
+            xSemaphoreGive(s_power_off_done);
+            for (;;) {
+                vTaskDelay(portMAX_DELAY);  // nothing more is drawn until power-off
+            }
+        }
 
         sys_battery_t b;
         sys_info_battery(&b);
@@ -442,7 +498,8 @@ esp_err_t display_svc_start(void)
     s_frame = heap_caps_malloc(EPD_BUF_LEN, MALLOC_CAP_SPIRAM);
     s_image = heap_caps_malloc(EPD_BUF_LEN, MALLOC_CAP_SPIRAM);
     s_wake = xQueueCreate(1, sizeof(uint8_t));
-    if (s_frame == NULL || s_image == NULL || s_wake == NULL) {
+    s_power_off_done = xSemaphoreCreateBinary();
+    if (s_frame == NULL || s_image == NULL || s_wake == NULL || s_power_off_done == NULL) {
         return ESP_ERR_NO_MEM;
     }
     esp_err_t err = epd_bus_init();

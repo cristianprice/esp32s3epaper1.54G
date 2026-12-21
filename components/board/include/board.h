@@ -20,7 +20,7 @@ extern "C" {
 #define BOARD_EPD_PWR      GPIO_NUM_6    // low = panel powered
 
 // Power
-#define BOARD_VBAT_HOLD    GPIO_NUM_17   // high = keep battery power latched on (never drive low)
+#define BOARD_VBAT_HOLD    GPIO_NUM_17   // high = battery power latched on; low only to power off
 #define BOARD_VBAT_ADC     GPIO_NUM_4    // ADC1_CH3, VBAT = Vadc * 2
 #define BOARD_AUDIO_PWR    GPIO_NUM_42   // low = codec/amp powered
 
@@ -48,9 +48,23 @@ extern "C" {
 
 // Configures the power-control pins: latches battery power on,
 // leaves the e-paper and audio rails off.
+// Releases any pad hold left by a previous deep sleep first (see board_power_release()).
 void board_power_init(void);
 void board_epd_power(bool on);
 void board_audio_power(bool on);
+
+// Drives the battery latch (GPIO17) low and holds it there, also through deep sleep: on
+// battery the board loses power (once PWR is released, since the button itself also powers
+// the board); on USB it keeps running. Also switches the panel and audio rails off.
+void board_power_release(void);
+
+// Shutdown hooks: services that must finish cleanly before power is cut (stop a recording,
+// flush and unmount the SD card) register one. board_shutdown_run() calls them in reverse
+// registration order (last started, first stopped), once. Hooks may block for a short time.
+#define BOARD_SHUTDOWN_HOOKS_MAX 8
+typedef void (*board_shutdown_fn_t)(void *arg);
+esp_err_t board_shutdown_register(const char *name, board_shutdown_fn_t fn, void *arg);
+void board_shutdown_run(void);
 
 // One VBAT sample in millivolts, or -1 on error. Not thread-safe: sys_info is its only caller.
 int board_battery_mv(void);
@@ -62,8 +76,8 @@ i2c_master_bus_handle_t board_i2c_bus(void);
 
 // Buttons. The callback runs in the esp_timer task, so it must return quickly.
 typedef enum {
-    BOARD_BTN_SHORT,   // pressed 50 ms..1.5 s, reported on release
-    BOARD_BTN_LONG,    // held 1.5 s, reported once while still held
+    BOARD_BTN_SHORT,   // pressed 50 ms..3 s, reported on release
+    BOARD_BTN_LONG,    // held 3 s, reported once while still held
 } board_btn_event_t;
 typedef void (*board_btn_cb_t)(gpio_num_t button, board_btn_event_t event);
 

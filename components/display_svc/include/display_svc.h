@@ -62,6 +62,11 @@ void display_svc_show_status(bool on);
 // Refresh now even if nothing changed.
 void display_svc_refresh(void);
 void display_svc_get_state(display_state_t *out);
+// Power-off page: waits for a refresh in progress, draws a full-screen "Powered off" page
+// and returns when the panel shows it (or after timeout_ms). The display task draws nothing
+// afterwards. The page is not remembered as shown, so the next boot redraws the screen that
+// was shown before (image or status).
+esp_err_t display_svc_power_off_page(uint32_t timeout_ms);
 // Renders the screen the panel should show now into fb (EPD_BUF_LEN bytes), without
 // touching the panel. For previews.
 void display_svc_render(uint8_t *fb);

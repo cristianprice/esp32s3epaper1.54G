@@ -5,11 +5,17 @@
 #include "esp_adc/adc_oneshot.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
 
 static const char *TAG = "board";
 
 void board_power_init(void)
 {
+    // A deep sleep entered from power-off holds these pads (latch low, rails off).
+    gpio_hold_dis(BOARD_VBAT_HOLD);
+    gpio_hold_dis(BOARD_EPD_PWR);
+    gpio_hold_dis(BOARD_AUDIO_PWR);
+    gpio_deep_sleep_hold_dis();
     // Set the levels before switching the pins to outputs, so the battery latch never
     // glitches low and the rails never glitch on.
     gpio_set_level(BOARD_VBAT_HOLD, 1);
@@ -27,6 +33,64 @@ void board_power_init(void)
 
 void board_epd_power(bool on)   { gpio_set_level(BOARD_EPD_PWR, on ? 0 : 1); }
 void board_audio_power(bool on) { gpio_set_level(BOARD_AUDIO_PWR, on ? 0 : 1); }
+
+void board_power_release(void)
+{
+    board_epd_power(false);
+    board_audio_power(false);
+    gpio_set_level(BOARD_VBAT_HOLD, 0);
+    gpio_hold_en(BOARD_EPD_PWR);
+    gpio_hold_en(BOARD_AUDIO_PWR);
+    gpio_hold_en(BOARD_VBAT_HOLD);
+    gpio_deep_sleep_hold_en();
+    ESP_LOGW(TAG, "battery latch released (GPIO%d low)", BOARD_VBAT_HOLD);
+}
+
+// ---- shutdown hooks ----
+
+static struct {
+    const char *name;
+    board_shutdown_fn_t fn;
+    void *arg;
+} s_hooks[BOARD_SHUTDOWN_HOOKS_MAX];
+static int s_hook_count;
+static portMUX_TYPE s_hook_mux = portMUX_INITIALIZER_UNLOCKED;
+static bool s_hooks_ran;
+
+esp_err_t board_shutdown_register(const char *name, board_shutdown_fn_t fn, void *arg)
+{
+    if (fn == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    esp_err_t err = ESP_OK;
+    portENTER_CRITICAL(&s_hook_mux);
+    if (s_hook_count < BOARD_SHUTDOWN_HOOKS_MAX) {
+        s_hooks[s_hook_count].name = name ? name : "?";
+        s_hooks[s_hook_count].fn = fn;
+        s_hooks[s_hook_count].arg = arg;
+        s_hook_count++;
+    } else {
+        err = ESP_ERR_NO_MEM;
+    }
+    portEXIT_CRITICAL(&s_hook_mux);
+    return err;
+}
+
+void board_shutdown_run(void)
+{
+    portENTER_CRITICAL(&s_hook_mux);
+    const bool ran = s_hooks_ran;
+    s_hooks_ran = true;
+    const int n = s_hook_count;
+    portEXIT_CRITICAL(&s_hook_mux);
+    if (ran) {
+        return;
+    }
+    for (int i = n - 1; i >= 0; i--) {
+        ESP_LOGI(TAG, "shutdown: %s", s_hooks[i].name);
+        s_hooks[i].fn(s_hooks[i].arg);
+    }
+}
 
 int board_battery_mv(void)
 {
@@ -84,7 +148,7 @@ i2c_master_bus_handle_t board_i2c_bus(void)
 
 #define BTN_POLL_MS   20
 #define BTN_SHORT_MIN 50
-#define BTN_LONG_MS   1500
+#define BTN_LONG_MS   3000
 
 typedef struct {
     gpio_num_t pin;

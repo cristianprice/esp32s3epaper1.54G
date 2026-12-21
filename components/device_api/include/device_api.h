@@ -16,6 +16,7 @@
 //   GET  /api/display                display state
 //   POST /api/display/status         {"on": true|false} (omitted = toggle)
 //   POST /api/reboot
+//   POST /api/power/off              {"wake_after_s": n} optional (tests: timer wake on USB)
 #pragma once
 
 #include <stdbool.h>
@@ -56,6 +57,10 @@ esp_err_t api_sensor_calibrate(double temp_offset_c, double rh_offset_pct, char 
 void api_display_status(int on);
 
 void api_reboot(uint32_t delay_ms);
+
+// Starts the power-off sequence (see power.h). wake_after_s 0 = wake only by PWR.
+esp_err_t api_power_off(const char *reason, uint32_t wake_after_s, char *msg, size_t len);
+cJSON *api_power_json(void);
 
 #ifdef __cplusplus
 }

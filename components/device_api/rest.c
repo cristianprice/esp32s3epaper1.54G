@@ -3,6 +3,7 @@
 #include <string.h>
 #include "device_api.h"
 #include "http_server.h"
+#include "power.h"
 #include "sensors.h"
 
 #define MSG_LEN 192
@@ -185,6 +186,27 @@ static esp_err_t post_reboot(httpd_req_t *req)
     return http_send_ok(req, "rebooting in 1 s");
 }
 
+static esp_err_t post_power_off(httpd_req_t *req)
+{
+    cJSON *body = http_recv_json(req);
+    if (body == NULL) {
+        return ESP_OK;
+    }
+    const cJSON *w = cJSON_GetObjectItem(body, "wake_after_s");
+    const double wake = cJSON_IsNumber(w) ? w->valuedouble : 0;
+    cJSON_Delete(body);
+    char msg[MSG_LEN];
+    esp_err_t err = (wake < 0 || wake > POWER_WAKE_AFTER_MAX_S) ? ESP_ERR_INVALID_ARG
+                    : api_power_off("REST /api/power/off", (uint32_t)wake, msg, sizeof msg);
+    if (err == ESP_ERR_INVALID_ARG) {
+        snprintf(msg, sizeof msg, "wake_after_s must be 0..%d", POWER_WAKE_AFTER_MAX_S);
+    }
+    if (err != ESP_OK) {
+        return http_send_error(req, status_for(err), "%s", msg);
+    }
+    return http_send_ok(req, msg);
+}
+
 esp_err_t device_api_register_rest(void)
 {
     static const struct {
@@ -205,6 +227,7 @@ esp_err_t device_api_register_rest(void)
         { "/api/display", HTTP_GET, get_display },
         { "/api/display/status", HTTP_POST, post_display_status },
         { "/api/reboot", HTTP_POST, post_reboot },
+        { "/api/power/off", HTTP_POST, post_power_off },
     };
     esp_err_t first = ESP_OK;
     for (size_t i = 0; i < sizeof routes / sizeof routes[0]; i++) {

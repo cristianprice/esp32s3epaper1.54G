@@ -46,6 +46,25 @@ static esp_err_t t_reboot(const cJSON *args, mcp_result_t *res)
     return ESP_OK;
 }
 
+static esp_err_t t_power_off(const cJSON *args, mcp_result_t *res)
+{
+    if (!mcp_arg_bool(args, "confirm", false)) {
+        return mcp_result_error(res, "This turns the device off (on battery it stays off until someone presses "
+                                     "PWR; on USB it deep-sleeps until PWR is pressed). You lose this MCP "
+                                     "connection. Call again with confirm=true.");
+    }
+    const int wake = mcp_arg_int(args, "wake_after_s", 0);
+    if (wake < 0) {
+        return mcp_result_error(res, "wake_after_s must be >= 0");
+    }
+    char msg[MSG_LEN];
+    if (api_power_off("MCP power_off", (uint32_t)wake, msg, sizeof msg) != ESP_OK) {
+        return mcp_result_error(res, "%s", msg);
+    }
+    mcp_result_text(res, "%s", msg);
+    return ESP_OK;
+}
+
 // ---- time ----
 
 static esp_err_t t_time_configure(const cJSON *args, mcp_result_t *res)
@@ -178,6 +197,15 @@ static const mcp_tool_t TOOLS[] = {
       "(mV, %, USB), temperature and humidity, Wi-Fi and display.",
       "{\"type\":\"object\",\"properties\":{}}", t_device_info },
     { "reboot", "Reboots the device after 1 s.", "{\"type\":\"object\",\"properties\":{}}", t_reboot },
+    { "power_off",
+      "Powers the device off like a 3 s PWR press: draws a 'Powered off' page (about 21 s), then releases "
+      "the battery latch. On USB power it deep-sleeps instead, woken by PWR (or by `wake_after_s`, meant for "
+      "tests). Requires confirm=true.",
+      "{\"type\":\"object\",\"properties\":{\"confirm\":{\"type\":\"boolean\"},"
+      "\"wake_after_s\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":86400,"
+      "\"description\":\"on USB only: also wake after this many seconds (0 = PWR only)\"}},"
+      "\"required\":[\"confirm\"]}",
+      t_power_off },
     { "time_configure",
       "Clock state: UTC and local time (with offset), POSIX time zone, source (sntp or rtc), last NTP "
       "sync and RTC drift. Pass `tz` (POSIX TZ string, saved) to change the zone; default Europe/Bucharest "

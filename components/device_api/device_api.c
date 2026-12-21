@@ -21,6 +21,7 @@
 #include "freertos/semphr.h"
 #include "http_server.h"
 #include "net_services.h"
+#include "power.h"
 #include "sensors.h"
 #include "sys_info.h"
 #include "wifi_manager.h"
@@ -158,6 +159,7 @@ cJSON *api_status_json(void)
     cJSON_AddItemToObject(o, "time", api_time_json());
     cJSON_AddItemToObject(o, "memory", memory_json());
     cJSON_AddItemToObject(o, "battery", battery_json());
+    cJSON_AddItemToObject(o, "power", api_power_json());
     cJSON_AddItemToObject(o, "sensors", api_sensors_json());
     cJSON_AddItemToObject(o, "wifi", api_wifi_json());
     cJSON_AddItemToObject(o, "display", api_display_json());
@@ -510,6 +512,37 @@ static void reboot_cb(void *arg)
 {
     (void)arg;
     esp_restart();
+}
+
+cJSON *api_power_json(void)
+{
+    cJSON *o = cJSON_CreateObject();
+    cJSON_AddStringToObject(o, "reset_reason", power_reset_reason());
+    cJSON_AddStringToObject(o, "wake_cause", power_wake_cause());
+    cJSON_AddBoolToObject(o, "powering_off", power_off_in_progress());
+    return o;
+}
+
+esp_err_t api_power_off(const char *reason, uint32_t wake_after_s, char *msg, size_t len)
+{
+    esp_err_t err = power_off_start(reason, wake_after_s);
+    switch (err) {
+    case ESP_OK:
+        snprintf(msg, len, "Powering off: the e-paper shows the power-off page (about 21 s), then the "
+                 "battery latch is released. On USB power the device deep-sleeps instead%s.",
+                 wake_after_s ? " and wakes by timer or PWR" : "; press PWR to wake it");
+        break;
+    case ESP_ERR_INVALID_STATE:
+        snprintf(msg, len, "a power-off is already in progress");
+        break;
+    case ESP_ERR_INVALID_ARG:
+        snprintf(msg, len, "wake_after_s must be 0..%d", POWER_WAKE_AFTER_MAX_S);
+        break;
+    default:
+        snprintf(msg, len, "power-off failed: %s", esp_err_to_name(err));
+        break;
+    }
+    return err;
 }
 
 void api_reboot(uint32_t delay_ms)

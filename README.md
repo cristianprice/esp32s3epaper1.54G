@@ -13,6 +13,7 @@ PlatformIO + ESP-IDF 5.5 firmware for the
 | `gfx`: text (Waveshare fonts), lines, rectangles, 7x7 glyphs | works |
 | Display service: toolbar, placeholder image area, status screen, redraw policy | works |
 | PWR button: short press toggles the status screen | works |
+| PWR long press (3 s), REST and MCP: power off (page, battery latch; deep sleep on USB) | works on USB (deep sleep and timer wake tested); battery cut-off and PWR wake need a hand on the button |
 | SHTC3 temperature/humidity: 10 s sampling, 24 h history, calibration offsets | works (log only; web/MCP/SNMP later) |
 | Wi-Fi: station or open soft-AP, 20 s fallback, periodic retry, BOOT reset | works |
 | mDNS `simstation-154g.local` (`_http._tcp`, `_mcp._tcp` on 8080) | works |
@@ -122,6 +123,7 @@ JSON in and out; no authentication. Errors are `{"error": "..."}` with a 4xx/5xx
 | `GET /api/display` | Screen, toolbar contents, refresh state |
 | `POST /api/display/status` | `{"on": true}` / `{"on": false}`; empty body toggles |
 | `POST /api/reboot` | Reboot after 1 s |
+| `POST /api/power/off` | Power off (see Buttons). Optional `{"wake_after_s": n}`: on USB also wake after n s (for remote tests) |
 
 Examples:
 
@@ -153,6 +155,7 @@ client host cannot resolve `.local` names, use the IP shown on the e-paper.
 |---|---|
 | `device_info` | Same as `GET /api/status` |
 | `reboot` | Reboot after 1 s |
+| `power_off` | Power off like a 3 s PWR press (`confirm: true`; optional `wake_after_s` for tests on USB) |
 | `time_configure` | Clock state; `tz` (POSIX string) changes the time zone |
 | `wifi_status` | Same as `GET /api/wifi` |
 | `wifi_scan` | Nearby networks |
@@ -230,10 +233,31 @@ of the shown frame is kept in NVS, so a reboot with nothing changed does not red
 | Button | Action |
 |---|---|
 | PWR (GPIO18), short press | Toggle status screen / image screen |
-| PWR, long press | Nothing (logged). The firmware never releases the battery latch (GPIO17) |
+| PWR, held 3 s | Power off (below) |
 | BOOT (GPIO0), held 5 s within 30 s of power-on | Forget the saved network, start the soft-AP |
 
-A button held while the board starts (PWR used to power on) is ignored until released.
+A button held while the board starts (PWR used to power on, or to wake it) is ignored until
+it has been released once, so the press that turns the board on can never turn it off again.
+
+**Power off** (PWR held 3 s, `POST /api/power/off`, MCP `power_off`, or the Power card of the
+web app), in the `power` component:
+
+1. shutdown hooks run, newest first (`board_shutdown_register()`; the SD card service and
+   the audio recorder register theirs as they are added);
+2. the e-paper shows "Powered off / Press PWR to turn on" (waits for a refresh in progress;
+   about 21 s);
+3. it waits until PWR is released (the button powers the board by itself while pressed);
+4. 200 ms later the battery latch GPIO17 goes low (as Waveshare's `08_BATT_PWR_Test`). **On
+   battery the board is now off**; PWR turns it on again (normal boot);
+5. still running 500 ms later means USB power: **deep sleep**, woken by PWR (GPIO18 low, ext0
+   with the RTC pull-up). GPIO17 stays held low during the sleep, so unplugging USB while it
+   sleeps removes all power: the board is then simply off. There is no VBUS-sense pin, so
+   "wake on unplug" is not possible and is not needed.
+
+A wake from deep sleep is a normal boot. The power-off page is not remembered as shown, so the
+next boot redraws the screen that was shown before (image or status). `GET /api/status`
+reports `power.reset_reason` (`poweron`, `usb`, `software`, `deepsleep`, `panic`, ...) and
+`power.wake_cause` (`pwr-button`, `timer`, `none`).
 
 ## Battery
 
@@ -273,10 +297,11 @@ when the table has no `ota_0` partition.
 
 | Component | Contents |
 |---|---|
-| `board` | Pin map (`board.h`), power rails, battery ADC, shared I2C bus, button polling |
+| `board` | Pin map (`board.h`), power rails, battery latch, shutdown hooks, battery ADC, shared I2C bus, button polling |
 | `epd_1in54g` | 200x200 4-colour e-paper driver (from Waveshare's IDF example), power cycle per refresh |
 | `gfx` | Drawing on the 2bpp frame: pixels, lines, rectangles, text, 7x7 glyphs; fonts from Waveshare (ST BSD licence, header kept) |
 | `sys_info` | Battery cache (mV, %, USB), periodic heap log |
+| `power` | Power-off sequence, deep sleep and wake on PWR, reset reason and wake cause |
 | `display_svc` | Display task, toolbar, placeholder, status screen, redraw policy, preview render |
 | `sensors` | SHTC3 driver, 10 s sampling cache, 24 h PSRAM history, NVS calibration |
 | `wifi_manager` | Ported from `esp32_mcp`: station or open soft-AP (exclusive), NVS config, 20 s fallback, retry from the fallback, scan |
@@ -315,6 +340,10 @@ when the table has no `ota_0` partition.
 - **Time zone and NTP**: Europe/Bucharest local time (POSIX TZ in NVS, `/api/time`, MCP
   `time_configure`), RTC conversion made time-zone independent (UTC), SNTP resync on every
   station reconnect and hourly, RTC drift logged at each sync.
+- **Phase 1: PWR long press powers off**: `power` component (shutdown hooks in `board`,
+  power-off page, battery latch release, deep sleep with PWR wake on USB), REST
+  `POST /api/power/off`, MCP `power_off`, web Power card button; long press is now 3 s; the
+  display restores the previous screen after a power cycle.
 - **Version label**: the firmware version is `git describe` of the tree it was built from,
   recomputed on every build (`tools/fw_version.py`); it used to stay at the last CMake
   configure.

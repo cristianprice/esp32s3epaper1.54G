@@ -108,10 +108,17 @@ App.tab({
       catch (e) { App.toast(e.message); }
     });
 
+    const offBtn = el("button", { type: "button", class: "danger" }, "Power off");
+    offBtn.addEventListener("click", async () => {
+      if (!confirm("Power the device off? It shows a 'Powered off' page, then turns off (on USB it sleeps). Press PWR to turn it on again.")) return;
+      try { await App.api("/api/power/off", { method: "POST", body: {} }); App.toast("Powering off (~25 s)…", 8000); }
+      catch (e) { App.toast(e.message); }
+    });
+
     view.append(sens,
       card("Device", devBody),
       card("Network", netBody),
-      card("Power", pwrBody),
+      el("section", { class: "card" }, el("h2", {}, "Power"), pwrBody, el("div", { class: "row" }, offBtn)),
       card("Memory", memBody),
       el("section", { class: "card" }, el("h2", {}, "Display"), dispBody, el("div", { class: "row" }, dispBtn, rebootBtn)));
 
@@ -154,6 +161,7 @@ App.tab({
       pwrBody.replaceChildren(kv([
         ["Source", b.usb ? "USB" : "battery"],
         ["Battery", b.valid ? `${b.percent} % (${(b.mv / 1000).toFixed(3)} V)` : null],
+        ["Last reset", s.power ? `${s.power.reset_reason}${s.power.wake_cause !== "none" ? " (wake: " + s.power.wake_cause + ")" : ""}` : undefined],
       ]));
       const m = s.memory;
       memBody.replaceChildren(kv([

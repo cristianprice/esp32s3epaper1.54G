@@ -13,6 +13,7 @@
 #include "mcp_server.h"
 #include "mcp_tools.h"
 #include "net_services.h"
+#include "power.h"
 #include "nvs_flash.h"
 #include "sensors.h"
 #include "sys_info.h"
@@ -39,9 +40,15 @@ static void nvs_init(void)
 
 static void on_button(gpio_num_t button, board_btn_event_t event)
 {
+    if (power_off_in_progress()) {
+        return;
+    }
     if (button == BOARD_BTN_PWR && event == BOARD_BTN_SHORT) {
         ESP_LOGI(TAG, "PWR short press: toggle status screen");
         display_svc_toggle_status();
+    } else if (button == BOARD_BTN_PWR && event == BOARD_BTN_LONG) {
+        ESP_LOGW(TAG, "PWR held 3 s: power off");
+        power_off_start("PWR long press", 0);
     } else {
         ESP_LOGI(TAG, "%s %s press (no action)", button == BOARD_BTN_PWR ? "PWR" : "BOOT",
                  event == BOARD_BTN_SHORT ? "short" : "long");
@@ -95,6 +102,7 @@ static bool boot_held_at_start(void)
 void app_main(void)
 {
     board_power_init();
+    power_boot_init();
     nvs_init();
     net_services_tz_init();  // local time zone before anything formats time
 
