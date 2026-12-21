@@ -1,0 +1,734 @@
+/* lwIP SNMP glue (device only): our UDP 161 receive task, the MIB tree registered with lwIP,
+ * the SNMPv3 USM callbacks and the dataset dispatch.
+ *
+ * Receive path (pattern from esp32SnmpEmulator snmp_agent.c): the task reads the community
+ * (v2c) or msgUserName (v3, plain text even with privacy) before handing the packet to
+ * snmp_receive(), and picks the MIB list for that packet:
+ *   - device view: lwIP MIB-II groups with our interfaces/ifMIB/entity/entitySensor leaves,
+ *     SNMP-FRAMEWORK-MIB, SNMP-USM-MIB and the private MIB. The write community is "" so
+ *     lwIP answers every SET with notWritable (snmp_msg.c), including lwIP's own read-write
+ *     objects (snmpEnableAuthenTraps, ipForwarding, ...): the real agent is read-only.
+ *   - dataset view (snmp_sim, phase 11): one leaf at .1 that forwards to the resolver.
+ * Packets are handled one at a time under sa_req_lock(), so switching communities and MIB
+ * lists per packet is safe. */
+#include <string.h>
+#include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
+#include "freertos/task.h"
+#include "lwip/api.h"
+#include "lwip/apps/snmp.h"
+#include "lwip/apps/snmp_core.h"
+#include "lwip/apps/snmp_mib2.h"
+#include "lwip/apps/snmp_scalar.h"
+#include "lwip/apps/snmp_snmpv2_framework.h"
+#include "lwip/apps/snmp_snmpv2_usm.h"
+#include "lwip/apps/snmp_threadsync.h"
+#include "lwip/apps/snmpv3.h"
+#include "lwip/netif.h"
+#include "lwip/udp.h"
+#include "sa_ber.h"
+#include "sa_internal.h"
+#include "snmp_core_priv.h"
+#include "snmp_msg.h"
+
+#if !LWIP_SNMP || !LWIP_SNMP_V3 || !SNMP_USE_NETCONN || !LWIP_SNMP_CONFIGURE_VERSIONS
+#error "snmp_agent: lwIP SNMP options missing (see components/snmp_agent/CMakeLists.txt)"
+#endif
+#if !MIB2_STATS
+#error "snmp_agent: MIB2_STATS=1 must be defined build-wide (root CMakeLists.txt) and CONFIG_LWIP_STATS=y"
+#endif
+_Static_assert(SNMP_MAX_VALUE_SIZE <= SNMP_AGENT_VALUE_MAX, "lwIP value buffer larger than snmp_agent_value_t");
+_Static_assert(SNMP_MAX_OBJ_ID_LEN <= SA_OID_MAX, "OID length");
+
+static const char *TAG = "snmp_agent";
+
+#ifndef SNMP_AGENT_TASK_STACK
+#define SNMP_AGENT_TASK_STACK 8192
+#endif
+#ifndef SNMP_AGENT_TASK_PRIO
+#define SNMP_AGENT_TASK_PRIO 5
+#endif
+#define RX_COPY_MAX 1500
+#define SA_NODE_LEAF 0x20   /* our own leaf node type: lwIP treats every non-tree node as a leaf */
+
+/* lwIP MIB-II group roots (defined in the lwIP sources, not exported by a header) */
+extern const struct snmp_scalar_array_node snmp_mib2_snmp_root;
+extern const struct snmp_tree_node snmp_mib2_udp_root;
+extern const struct snmp_tree_node snmp_mib2_tcp_root;
+extern const struct snmp_scalar_array_node snmp_mib2_icmp_root;
+extern const struct snmp_scalar_array_node snmp_mib2_system_node;
+extern const struct snmp_tree_node snmp_mib2_at_root;
+extern const struct snmp_tree_node snmp_mib2_ip_root;
+
+static struct netconn *s_conn;
+static uint8_t *s_rx;                 /* packet copy for peeking (PSRAM) */
+static uint32_t s_applied = UINT32_MAX;
+static char s_comm[SNMP_AGENT_NAME_MAX + 1] = "\x01";
+static const char s_v3_comm[] = "\x01v3";   /* lwIP compares v3 requests against the read community */
+/* system group strings lwIP reads (PSRAM, allocated by snmp_agent_start) */
+typedef struct {
+    u8_t descr[160], name[SNMP_AGENT_SYS_STR_MAX + 1], contact[SNMP_AGENT_SYS_STR_MAX + 1],
+        loc[SNMP_AGENT_SYS_STR_MAX + 1];
+    sa_val_t val;   /* value of the current varbind: SNMP task, or a holder of sa_req_lock() */
+} sa_bufs_t;
+static sa_bufs_t *s_b;
+static u16_t s_sysdescr_len, s_sysname_len, s_syscontact_len, s_sysloc_len;
+static struct snmp_obj_id s_dev_oid;
+static u32_t s_priv_base[SA_OID_MAX];
+static char s_eid[SNMP_AGENT_ENGINE_ID_MAX];
+static u8_t s_eid_len;
+
+/* dataset of the packet being processed */
+static char s_ds_name[SNMP_AGENT_NAME_MAX + 1];
+static bool s_ds_rw;
+static const snmp_agent_dataset_ops_t *s_ds_ops;
+
+#define s_val (s_b->val)
+
+/* ------------------------------------------------------------------ our modules as lwIP leaves */
+
+static const sa_mib_module_t *module_for(const u32_t *root, u8_t len)
+{
+    const sa_mib_module_t *mods[8];
+    size_t n = sa_mib_modules(mods, 8);
+    for (size_t i = 0; i < n; i++) {
+        if (mods[i]->base.len == len && !memcmp(mods[i]->base.v, root, len * 4u)) {
+            return mods[i];
+        }
+    }
+    return NULL;
+}
+
+static s16_t leaf_get_value(struct snmp_node_instance *ni, void *value)
+{
+    const sa_mib_module_t *m = ni->reference.const_ptr;
+    if (!m || !sa_mib_get(m, ni->instance_oid.id, ni->instance_oid.len, &s_val) || s_val.type != ni->asn1_type) {
+        return -1;
+    }
+    u16_t n = s_val.len > SNMP_MAX_VALUE_SIZE ? SNMP_MAX_VALUE_SIZE : s_val.len;
+    memcpy(value, s_val.v.bytes, n);
+    return (s16_t)n;
+}
+
+static void leaf_fill(struct snmp_node_instance *ni, const sa_mib_module_t *m)
+{
+    ni->asn1_type = s_val.type;
+    ni->access = SNMP_NODE_INSTANCE_READ_ONLY;
+    ni->get_value = leaf_get_value;
+    ni->set_test = NULL;
+    ni->set_value = NULL;
+    ni->release_instance = NULL;
+    ni->reference.const_ptr = m;
+}
+
+static snmp_err_t leaf_get_instance(const u32_t *root, u8_t root_len, struct snmp_node_instance *ni)
+{
+    const sa_mib_module_t *m = module_for(root, root_len);
+    if (!m || !sa_mib_get(m, ni->instance_oid.id, ni->instance_oid.len, &s_val)) {
+        return SNMP_ERR_NOSUCHINSTANCE;
+    }
+    leaf_fill(ni, m);
+    return SNMP_ERR_NOERROR;
+}
+
+static snmp_err_t leaf_get_next_instance(const u32_t *root, u8_t root_len, struct snmp_node_instance *ni)
+{
+    const sa_mib_module_t *m = module_for(root, root_len);
+    sa_oid_t next;
+    if (!m || !sa_mib_next(m, ni->instance_oid.id, ni->instance_oid.len, &next, &s_val) ||
+        root_len + next.len > SNMP_MAX_OBJ_ID_LEN) {
+        return SNMP_ERR_NOSUCHINSTANCE;
+    }
+    snmp_oid_assign(&ni->instance_oid, next.v, next.len);
+    leaf_fill(ni, m);
+    return SNMP_ERR_NOERROR;
+}
+
+#define SA_LEAF(name, arc) \
+    static const struct snmp_leaf_node name = { .node = { SA_NODE_LEAF, arc }, \
+                                                .get_instance = leaf_get_instance, \
+                                                .get_next_instance = leaf_get_next_instance }
+SA_LEAF(s_if_leaf, 2);
+SA_LEAF(s_ifmib_leaf, 31);
+SA_LEAF(s_entity_leaf, 47);
+SA_LEAF(s_sensor_leaf, 99);
+SA_LEAF(s_priv_leaf, 0);
+
+/* mib-2 with our interfaces group instead of lwIP's (ascending arcs) */
+static const struct snmp_node *const s_mib2_nodes[] = {
+    &snmp_mib2_system_node.node.node,
+    &s_if_leaf.node,
+    &snmp_mib2_at_root.node,
+    &snmp_mib2_ip_root.node,
+    &snmp_mib2_icmp_root.node.node,
+    &snmp_mib2_tcp_root.node,
+    &snmp_mib2_udp_root.node,
+    &snmp_mib2_snmp_root.node.node,
+    &s_ifmib_leaf.node,
+    &s_entity_leaf.node,
+    &s_sensor_leaf.node,
+};
+static const struct snmp_tree_node s_mib2_root = SNMP_CREATE_TREE_NODE(1, s_mib2_nodes);
+static const u32_t s_mib2_base[] = { 1, 3, 6, 1, 2, 1 };
+static const struct snmp_mib s_mib2 = SNMP_MIB_CREATE(s_mib2_base, &s_mib2_root.node);
+static struct snmp_mib s_priv_mib = { .base_oid = s_priv_base, .base_oid_len = 0, .root_node = &s_priv_leaf.node };
+static const struct snmp_mib *s_dev_mibs[] = { &s_mib2, &snmpframeworkmib, &snmpusmmib, &s_priv_mib };
+
+/* lwIP's ifTable is replaced, but snmp_mib2.c still references its root */
+const struct snmp_tree_node snmp_mib2_interface_root = { { SNMP_NODE_TREE, 2 }, 0, NULL };
+
+/* ip group index columns (ipAdEntIfIndex, ipRouteIfIndex, ipNetToMediaIfIndex) use our ifIndex
+ * instead of lwIP's netif number, which changes on every mode switch (linked with
+ * -Wl,--wrap=netif_to_num). Loopback and unknown netifs give 0. */
+u8_t __wrap_netif_to_num(const struct netif *netif)
+{
+    return (u8_t)sa_port_netif_ifindex(netif);
+}
+
+/* ------------------------------------------------------------------ dataset leaf at .1 */
+
+static const u32_t s_ds_base[] = { 1 };
+
+static snmp_err_t ds_err(snmp_agent_ds_result_t r)
+{
+    switch (r) {
+    case SNMP_AGENT_DS_OK: return SNMP_ERR_NOERROR;
+    case SNMP_AGENT_DS_NO_SUCH: return SNMP_ERR_NOCREATION;
+    case SNMP_AGENT_DS_NOT_WRITABLE: return SNMP_ERR_NOTWRITABLE;
+    case SNMP_AGENT_DS_WRONG_TYPE: return SNMP_ERR_WRONGTYPE;
+    case SNMP_AGENT_DS_WRONG_VALUE: return SNMP_ERR_WRONGVALUE;
+    case SNMP_AGENT_DS_NO_CREATION: return SNMP_ERR_NOCREATION;
+    default: return SNMP_ERR_GENERROR;
+    }
+}
+
+static size_t ds_full(const struct snmp_node_instance *ni, uint32_t *full)
+{
+    full[0] = 1;
+    memcpy(full + 1, ni->instance_oid.id, ni->instance_oid.len * 4u);
+    return ni->instance_oid.len + 1u;
+}
+
+static s16_t ds_get_value(struct snmp_node_instance *ni, void *value)
+{
+    uint32_t full[SA_OID_MAX + 1];
+    size_t n = ds_full(ni, full);
+    if (s_ds_ops->get(s_ds_name, full, n, &s_val, s_ds_ops->ctx) != SNMP_AGENT_DS_OK || s_val.type != ni->asn1_type) {
+        return -1;
+    }
+    u16_t l = s_val.len > SNMP_MAX_VALUE_SIZE ? SNMP_MAX_VALUE_SIZE : s_val.len;
+    memcpy(value, s_val.v.bytes, l);
+    return (s16_t)l;
+}
+
+static void ds_value(struct snmp_node_instance *ni, u16_t len, const void *value, sa_val_t *v)
+{
+    v->type = ni->asn1_type;
+    v->len = len > SNMP_AGENT_VALUE_MAX ? SNMP_AGENT_VALUE_MAX : len;
+    memcpy(v->v.bytes, value, v->len);
+}
+
+static snmp_err_t ds_set_test(struct snmp_node_instance *ni, u16_t len, void *value)
+{
+    if (!s_ds_rw || !s_ds_ops->set_test) {
+        return SNMP_ERR_NOTWRITABLE;   /* v3 user with access ro */
+    }
+    uint32_t full[SA_OID_MAX + 1];
+    size_t n = ds_full(ni, full);
+    ds_value(ni, len, value, &s_val);
+    return ds_err(s_ds_ops->set_test(s_ds_name, full, n, &s_val, s_ds_ops->ctx));
+}
+
+static snmp_err_t ds_set_value(struct snmp_node_instance *ni, u16_t len, void *value)
+{
+    if (!s_ds_rw || !s_ds_ops->set) {
+        return SNMP_ERR_NOTWRITABLE;
+    }
+    uint32_t full[SA_OID_MAX + 1];
+    size_t n = ds_full(ni, full);
+    ds_value(ni, len, value, &s_val);
+    return s_ds_ops->set(s_ds_name, full, n, &s_val, s_ds_ops->ctx) == SNMP_AGENT_DS_OK ? SNMP_ERR_NOERROR
+                                                                                         : SNMP_ERR_COMMITFAILED;
+}
+
+static void ds_fill(struct snmp_node_instance *ni)
+{
+    ni->asn1_type = s_val.type;
+    ni->access = SNMP_NODE_INSTANCE_READ_WRITE;   /* the dataset decides in set_test */
+    ni->get_value = ds_get_value;
+    ni->set_test = ds_set_test;
+    ni->set_value = ds_set_value;
+    ni->release_instance = NULL;
+}
+
+static snmp_err_t ds_get_instance(const u32_t *root, u8_t root_len, struct snmp_node_instance *ni)
+{
+    (void)root;
+    (void)root_len;
+    uint32_t full[SA_OID_MAX + 1];
+    size_t n = ds_full(ni, full);
+    if (!s_ds_ops || s_ds_ops->get(s_ds_name, full, n, &s_val, s_ds_ops->ctx) != SNMP_AGENT_DS_OK) {
+        return SNMP_ERR_NOSUCHINSTANCE;
+    }
+    ds_fill(ni);
+    return SNMP_ERR_NOERROR;
+}
+
+static snmp_err_t ds_get_next_instance(const u32_t *root, u8_t root_len, struct snmp_node_instance *ni)
+{
+    (void)root;
+    (void)root_len;
+    uint32_t full[SA_OID_MAX + 1], next[SNMP_MAX_OBJ_ID_LEN];
+    size_t n = ds_full(ni, full), nl = SNMP_MAX_OBJ_ID_LEN;
+    if (!s_ds_ops || !s_ds_ops->next ||
+        s_ds_ops->next(s_ds_name, full, n, next, &nl, &s_val, s_ds_ops->ctx) != SNMP_AGENT_DS_OK || nl < 2 ||
+        nl > SNMP_MAX_OBJ_ID_LEN || next[0] != 1) {
+        return SNMP_ERR_NOSUCHINSTANCE;
+    }
+    snmp_oid_assign(&ni->instance_oid, next + 1, (u8_t)(nl - 1));
+    ds_fill(ni);
+    return SNMP_ERR_NOERROR;
+}
+
+static const struct snmp_leaf_node s_ds_leaf = { .node = { SA_NODE_LEAF, 1 },
+                                                 .get_instance = ds_get_instance,
+                                                 .get_next_instance = ds_get_next_instance };
+static const struct snmp_mib s_ds_mib = SNMP_MIB_CREATE(s_ds_base, &s_ds_leaf.node);
+static const struct snmp_mib *s_ds_mibs[] = { &s_ds_mib };
+
+/* ------------------------------------------------------------------ SNMPv3 USM callbacks */
+
+void snmpv3_get_engine_id(const char **id, u8_t *len)
+{
+    *id = s_eid;
+    *len = s_eid_len;
+}
+
+err_t snmpv3_set_engine_id(const char *id, u8_t len)
+{
+    (void)id;
+    (void)len;
+    return ERR_VAL;   /* configured through the API only */
+}
+
+u32_t snmpv3_get_engine_boots(void)
+{
+    return g_sa.boots;
+}
+
+void snmpv3_set_engine_boots(u32_t boots)
+{
+    /* only reached when snmpEngineTime wraps (68 years); kept in RAM */
+    sa_lock();
+    g_sa.boots = boots;
+    sa_unlock();
+}
+
+u32_t snmpv3_get_engine_time(void)
+{
+    return sa_engine_time();
+}
+
+void snmpv3_reset_engine_time(void)
+{
+    sa_lock();
+    g_sa.time_offset_s = sa_uptime_cs() / 100;
+    sa_unlock();
+}
+
+static const sa_user_t *usable_user(const char *name)
+{
+    const sa_user_t *u = sa_user_find(name);
+    return (u && sa_user_usable(u)) ? u : NULL;
+}
+
+err_t snmpv3_get_user(const char *username, snmpv3_auth_algo_t *auth_algo, u8_t *auth_key,
+                      snmpv3_priv_algo_t *priv_algo, u8_t *priv_key)
+{
+    err_t err = ERR_VAL;
+    sa_lock();
+    const sa_user_t *u = username ? usable_user(username) : NULL;
+    if (u) {
+        if (auth_algo) {
+            *auth_algo = u->auth == SNMP_AGENT_AUTH_MD5 ? SNMP_V3_AUTH_ALGO_MD5
+                       : u->auth == SNMP_AGENT_AUTH_SHA ? SNMP_V3_AUTH_ALGO_SHA
+                                                         : SNMP_V3_AUTH_ALGO_INVAL;
+        }
+        if (auth_key) {
+            memcpy(auth_key, u->auth_key, 20);
+        }
+        if (priv_algo) {
+            *priv_algo = u->priv == SNMP_AGENT_PRIV_DES ? SNMP_V3_PRIV_ALGO_DES
+                       : u->priv == SNMP_AGENT_PRIV_AES ? SNMP_V3_PRIV_ALGO_AES
+                                                         : SNMP_V3_PRIV_ALGO_INVAL;
+        }
+        if (priv_key) {
+            memcpy(priv_key, u->priv_key, 20);
+        }
+        err = ERR_OK;
+    }
+    sa_unlock();
+    return err;
+}
+
+u8_t snmpv3_get_amount_of_users(void)
+{
+    u8_t n = 0;
+    sa_lock();
+    for (int i = 0; i < SNMP_AGENT_MAX_USERS; i++) {
+        n += g_sa.users[i].used && sa_user_usable(&g_sa.users[i]);
+    }
+    sa_unlock();
+    return n;
+}
+
+err_t snmpv3_get_user_storagetype(const char *username, snmpv3_user_storagetype_t *type)
+{
+    sa_lock();
+    bool ok = username && usable_user(username);
+    sa_unlock();
+    if (!ok) {
+        return ERR_VAL;
+    }
+    *type = SNMP_V3_USER_STORAGETYPE_READONLY;
+    return ERR_OK;
+}
+
+err_t snmpv3_get_username(char *username, u8_t index)
+{
+    err_t err = ERR_VAL;
+    u8_t k = 0;
+    sa_lock();
+    for (int i = 0; i < SNMP_AGENT_MAX_USERS; i++) {
+        const sa_user_t *u = &g_sa.users[i];
+        if (u->used && sa_user_usable(u) && k++ == index) {
+            strcpy(username, u->name);
+            err = ERR_OK;
+            break;
+        }
+    }
+    sa_unlock();
+    return err;
+}
+
+/* ------------------------------------------------------------------ transport (replaces snmp_netconn.c) */
+
+err_t snmp_sendto(void *handle, struct pbuf *p, const ip_addr_t *dst, u16_t port)
+{
+    struct netbuf buf;
+    memset(&buf, 0, sizeof(buf));
+    buf.p = p;
+    return netconn_sendto((struct netconn *)handle, &buf, dst, port);
+}
+
+u8_t snmp_get_local_ip_for_dst(void *handle, const ip_addr_t *dst, ip_addr_t *result)
+{
+    struct netconn *conn = (struct netconn *)handle;
+    struct netif *dst_if;
+    const ip_addr_t *dst_ip;
+    LWIP_UNUSED_ARG(conn);
+    ip_route_get_local_ip(&conn->pcb.udp->local_ip, dst, dst_if, dst_ip);
+    if (dst_if && dst_ip) {
+        ip_addr_copy(*result, *dst_ip);
+        return 1;
+    }
+    return 0;
+}
+
+/* ------------------------------------------------------------------ configuration */
+
+static void copy_os(u8_t *dst, u16_t *len, size_t cap, const char *src)
+{
+    size_t n = strlen(src);
+    if (n > cap - 1) {
+        n = cap - 1;
+    }
+    memcpy(dst, src, n);
+    dst[n] = 0;
+    *len = (u16_t)n;
+}
+
+/* Applies a changed configuration to lwIP. Caller holds sa_req_lock(). */
+static void apply_config(void)
+{
+    sa_lock();
+    if (g_sa.cfg_version == s_applied) {
+        sa_unlock();
+        return;
+    }
+    s_applied = g_sa.cfg_version;
+    snmp_v1_enable(0);
+    snmp_v2c_enable(g_sa.cfg.v2c_enabled);
+    snmp_v3_enable(g_sa.cfg.v3_enabled);
+    snprintf(s_comm, sizeof(s_comm), "%s", g_sa.cfg.community);
+    copy_os(s_b->descr, &s_sysdescr_len, sizeof(s_b->descr), g_sa.sys_descr);
+    copy_os(s_b->name, &s_sysname_len, sizeof(s_b->name), g_sa.cfg.sys_name);
+    copy_os(s_b->contact, &s_syscontact_len, sizeof(s_b->contact), g_sa.cfg.sys_contact);
+    copy_os(s_b->loc, &s_sysloc_len, sizeof(s_b->loc), g_sa.cfg.sys_location);
+    memcpy(s_eid, g_sa.eid, g_sa.eid_len);
+    s_eid_len = g_sa.eid_len;
+    /* sysObjectID = <enterprise>.1.1 */
+    u8_t n = g_sa.enterprise.len;
+    if (n + 2u <= SNMP_MAX_OBJ_ID_LEN) {
+        memcpy(s_dev_oid.id, g_sa.enterprise.v, n * 4u);
+        s_dev_oid.id[n] = 1;
+        s_dev_oid.id[n + 1] = 1;
+        s_dev_oid.len = (u8_t)(n + 2);
+    }
+    memcpy(s_priv_base, sa_mod_private.base.v, sa_mod_private.base.len * 4u);
+    s_priv_mib.base_oid_len = sa_mod_private.base.len;
+    sa_unlock();
+    snmp_set_device_enterprise_oid(&s_dev_oid);
+    snmp_set_mibs(s_dev_mibs, (u8_t)LWIP_ARRAYSIZE(s_dev_mibs));
+}
+
+/* ------------------------------------------------------------------ receive task */
+
+typedef struct {
+    int ver;
+    char comm[SNMP_AGENT_NAME_MAX + 1];
+    bool comm_ok;
+    char user[SNMP_AGENT_NAME_MAX + 1];
+    bool user_ok;
+} peek_t;
+
+/* Reads the version, the community (v1/v2c) or msgUserName (v3) from a request. */
+static void peek(struct pbuf *p, peek_t *out)
+{
+    memset(out, 0, sizeof(*out));
+    out->ver = -1;
+    u16_t len = pbuf_copy_partial(p, s_rx, RX_COPY_MAX, 0);
+    sa_ber_r_t r, msg, gd, spr, usm;
+    int64_t ver, tmp;
+    const uint8_t *s;
+    size_t sl;
+    sa_ber_r_init(&r, s_rx, len);
+    if (!sa_ber_enter(&r, ASN_SEQUENCE, &msg) || !sa_ber_get_int(&msg, &ver)) {
+        return;
+    }
+    out->ver = (int)ver;
+    if (ver != 3) {
+        if (sa_ber_get_str(&msg, ASN_OCTET_STR, &s, &sl) && sl <= SNMP_AGENT_NAME_MAX) {
+            memcpy(out->comm, s, sl);
+            out->comm[sl] = 0;
+            out->comm_ok = strlen(out->comm) == sl;
+        }
+        return;
+    }
+    if (!sa_ber_enter(&msg, ASN_SEQUENCE, &gd) || !sa_ber_get_str(&msg, ASN_OCTET_STR, &s, &sl)) {
+        return;
+    }
+    sa_ber_r_init(&spr, s, sl);
+    if (!sa_ber_enter(&spr, ASN_SEQUENCE, &usm) || !sa_ber_get_str(&usm, ASN_OCTET_STR, &s, &sl) ||
+        !sa_ber_get_int(&usm, &tmp) || !sa_ber_get_int(&usm, &tmp) || !sa_ber_get_str(&usm, ASN_OCTET_STR, &s, &sl) ||
+        sl > SNMP_AGENT_NAME_MAX) {
+        return;
+    }
+    memcpy(out->user, s, sl);
+    out->user[sl] = 0;
+    out->user_ok = strlen(out->user) == sl;
+}
+
+static void count(uint32_t *c)
+{
+    sa_lock();
+    (*c)++;
+    sa_unlock();
+}
+
+static void handle(struct netbuf *nb)
+{
+    sa_req_lock();
+    apply_config();
+    peek_t pk;
+    peek(nb->p, &pk);
+    const snmp_agent_dataset_ops_t *ops = sa_dataset_ops();
+    char ds[SNMP_AGENT_NAME_MAX + 1] = "";
+    bool rw = false, drop = false;
+    if (pk.ver == 1 && pk.comm_ok && strcmp(pk.comm, s_comm) && ops && ops->exists && ops->exists(pk.comm, ops->ctx)) {
+        snprintf(ds, sizeof(ds), "%s", pk.comm);
+        rw = true;
+    } else if (pk.ver == 3 && pk.user_ok && pk.user[0]) {
+        char view[SNMP_AGENT_NAME_MAX + 1] = "";
+        sa_lock();
+        const sa_user_t *u = usable_user(pk.user);
+        if (u && u->view[0] && strcmp(u->view, SNMP_AGENT_VIEW_DEVICE)) {
+            snprintf(view, sizeof(view), "%s", u->view);
+            rw = u->rw;
+        }
+        sa_unlock();
+        if (view[0]) {
+            if (ops && ops->exists && ops->exists(view, ops->ctx)) {
+                snprintf(ds, sizeof(ds), "%s", view);
+            } else {
+                drop = true;   /* dataset view without that dataset: no answer */
+            }
+        }
+    }
+    if (ds[0] && ops->prepare && !ops->prepare(ds, ops->ctx)) {
+        drop = true;
+    }
+    if (drop) {
+        count(&g_sa.ctr.dropped);
+    } else if (ds[0]) {
+        count(&g_sa.ctr.requests_dataset);
+        snprintf(s_ds_name, sizeof(s_ds_name), "%s", ds);
+        s_ds_rw = rw;
+        s_ds_ops = ops;
+        const char *c = pk.ver == 3 ? s_v3_comm : s_ds_name;
+        snmp_set_community(c);
+        snmp_set_community_write(c);
+        snmp_set_mibs(s_ds_mibs, 1);
+        snmp_receive(s_conn, nb->p, &nb->addr, nb->port);
+        snmp_set_mibs(s_dev_mibs, (u8_t)LWIP_ARRAYSIZE(s_dev_mibs));
+        s_ds_name[0] = 0;
+        s_ds_ops = NULL;
+    } else {
+        count(&g_sa.ctr.requests_device);
+        snmp_set_community(pk.ver == 3 ? s_v3_comm : s_comm);
+        snmp_set_community_write("");   /* read-only: every SET answers notWritable */
+        snmp_receive(s_conn, nb->p, &nb->addr, nb->port);
+    }
+    sa_req_unlock();
+}
+
+static void snmp_task(void *arg)
+{
+    (void)arg;
+    int64_t last_poll = sa_now_us();
+    for (;;) {
+        struct netbuf *nb = NULL;
+        if (netconn_recv(s_conn, &nb) == ERR_OK && nb) {
+            handle(nb);
+            netbuf_delete(nb);
+        }
+        int64_t now = sa_now_us();
+        if (now - last_poll >= 1000000) {
+            last_poll = now;
+            sa_poll_once();
+        }
+    }
+}
+
+esp_err_t snmp_agent_start(void)
+{
+    if (!g_sa.initialised) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (s_conn) {
+        return ESP_OK;
+    }
+    s_rx = sa_malloc_big(RX_COPY_MAX);
+    s_b = sa_calloc_big(1, sizeof(*s_b));
+    if (!s_rx || !s_b) {
+        return ESP_ERR_NO_MEM;
+    }
+    snmp_threadsync_init(&snmp_mib2_lwip_locks, snmp_mib2_lwip_synchronizer);
+    snmp_mib2_set_sysdescr(s_b->descr, &s_sysdescr_len);
+    snmp_mib2_set_sysname_readonly(s_b->name, &s_sysname_len);
+    snmp_mib2_set_syscontact_readonly(s_b->contact, &s_syscontact_len);
+    snmp_mib2_set_syslocation_readonly(s_b->loc, &s_sysloc_len);
+    snmp_set_auth_traps_enabled(0);   /* traps only on request */
+    snmp_set_community_write("");
+    sa_req_lock();
+    apply_config();
+    sa_req_unlock();
+
+    esp_err_t err = (esp_err_t)sa_port_start();
+    if (err != ESP_OK) {
+        return err;
+    }
+    sa_poll_once();
+
+    struct netconn *c = netconn_new(NETCONN_UDP);
+    if (!c) {
+        return ESP_ERR_NO_MEM;
+    }
+    if (netconn_bind(c, IP4_ADDR_ANY, SNMP_AGENT_PORT) != ERR_OK) {
+        netconn_delete(c);
+        ESP_LOGE(TAG, "cannot bind UDP %d", SNMP_AGENT_PORT);
+        return ESP_FAIL;
+    }
+    netconn_set_recvtimeout(c, 1000);
+    s_conn = c;
+    snmp_traps_handle = c;
+    /* Stack in PSRAM: this task never writes flash or NVS (the boots counter and every
+     * configuration change are saved by the callers of the API). */
+#if SNMP_AGENT_STACK_INTERNAL
+    BaseType_t ok = xTaskCreate(snmp_task, "snmp_agent", SNMP_AGENT_TASK_STACK, NULL, SNMP_AGENT_TASK_PRIO, NULL);
+#else
+    BaseType_t ok = xTaskCreatePinnedToCoreWithCaps(snmp_task, "snmp_agent", SNMP_AGENT_TASK_STACK, NULL,
+                                                    SNMP_AGENT_TASK_PRIO, NULL, tskNO_AFFINITY, MALLOC_CAP_SPIRAM);
+#endif
+    if (ok != pdPASS) {
+        netconn_delete(c);
+        s_conn = NULL;
+        return ESP_ERR_NO_MEM;
+    }
+    snmp_agent_engine_t e;
+    snmp_agent_get_engine(&e);
+    ESP_LOGI(TAG, "listening on UDP %d (v2c %s, v3 %s), engine %s boots %u", SNMP_AGENT_PORT,
+             g_sa.cfg.v2c_enabled ? "on" : "off", g_sa.cfg.v3_enabled ? "on" : "off", e.id_hex, (unsigned)e.boots);
+    return ESP_OK;
+}
+
+/* ------------------------------------------------------------------ reads for traps and REST */
+
+bool snmp_agent_read_oid(const uint32_t *oid, size_t len, snmp_agent_value_t *out)
+{
+    if (!oid || !len || len > SNMP_MAX_OBJ_ID_LEN || !s_conn) {
+        return false;
+    }
+    bool ok = false;
+    struct snmp_node_instance ni;
+    memset(&ni, 0, sizeof(ni));
+    sa_req_lock();
+    apply_config();
+    if (snmp_get_node_instance_from_oid(oid, (u8_t)len, &ni) == SNMP_ERR_NOERROR) {
+        if ((ni.access & SNMP_NODE_INSTANCE_ACCESS_READ) && ni.get_value) {
+            s16_t l = ni.get_value(&ni, out->v.bytes);
+            if (l >= 0) {
+                out->type = ni.asn1_type;
+                out->len = (uint16_t)(l & ~SNMP_GET_VALUE_RAW_DATA);
+                ok = true;
+            }
+        }
+        if (ni.release_instance) {
+            ni.release_instance(&ni);
+        }
+    }
+    sa_req_unlock();
+    return ok;
+}
+
+/* ------------------------------------------------------------------ counters */
+
+void sa_lwip_count_trap(void)
+{
+    snmp_stats.outtraps++;
+}
+
+void sa_lwip_counters(snmp_agent_counters_t *c)
+{
+    const struct snmp_statistics *s = &snmp_stats;
+    c->in_pkts = s->inpkts;
+    c->out_pkts = s->outpkts;
+    c->in_bad_versions = s->inbadversions;
+    c->in_bad_community_names = s->inbadcommunitynames;
+    c->in_asn_parse_errs = s->inasnparseerrs;
+    c->in_get_requests = s->ingetrequests;
+    c->in_get_nexts = s->ingetnexts;
+    c->in_set_requests = s->insetrequests;
+    c->out_get_responses = s->outgetresponses;
+    c->out_traps = s->outtraps;
+    c->out_no_such_names = s->outnosuchnames;
+    c->out_gen_errs = s->outgenerrs;
+    c->in_total_req_vars = s->intotalreqvars;
+    c->usm_unsupported_sec_levels = s->unsupportedseclevels;
+    c->usm_not_in_time_windows = s->notintimewindows;
+    c->usm_unknown_user_names = s->unknownusernames;
+    c->usm_unknown_engine_ids = s->unknownengineids;
+    c->usm_wrong_digests = s->wrongdigests;
+    c->usm_decryption_errors = s->decryptionerrors;
+}
