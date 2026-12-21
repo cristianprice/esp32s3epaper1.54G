@@ -28,17 +28,17 @@ nav.tabs a { display: inline-flex; align-items: center; padding: 10px 12px; colo
 nav.tabs a.active { color: var(--fg); border-bottom-color: var(--accent); }
 nav.tabs a.later { opacity: .6; }
 /* Cards flow in CSS columns (masonry): a tall card does not leave gaps beside it. The Status
-   tab has 3 columns, the others 2; 2 below 900 px (all tabs), 1 below 560 px. Wide cards and
+   and Audio tabs have 3 columns, the others 2; 2 below 900 px (all tabs), 1 below 560 px. Wide cards and
    section titles span every column. */
 main { max-width: 1180px; margin: 0 auto; padding: var(--gap-lg); columns: 2; column-gap: var(--gap-lg); }
-main[data-tab=status] { columns: 3; }
+main[data-tab=status], main[data-tab=audio] { columns: 3; }
 main > * { break-inside: avoid; width: 100%; margin: 0 0 var(--gap-lg); min-width: 0; }
 /* a column's last card loses its bottom margin at the column end: space the next spanner */
 @media (min-width: 561px) {
   main > :not(.wide):not(.sect) + .wide, main > :not(.wide):not(.sect) + .sect { margin-top: var(--gap-lg); }
 }
-@media (max-width: 900px) { main, main[data-tab=status] { columns: 2; } }
-@media (max-width: 560px) { main, main[data-tab=status] { columns: 1; } }
+@media (max-width: 900px) { main, main[data-tab=status], main[data-tab=audio] { columns: 2; } }
+@media (max-width: 560px) { main, main[data-tab=status], main[data-tab=audio] { columns: 1; } }
 
 /* ---- cards: a column of blocks separated by one gap ---- */
 .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; min-width: 0;

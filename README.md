@@ -25,7 +25,8 @@ PlatformIO + ESP-IDF 5.5 firmware for the
 | MCP server `POST /mcp` (Streamable HTTP, stateless, tools only): system, Wi-Fi, sensor, display tools | works |
 | FTP server on 21 (passive, 2 sessions, resume, read-only mode), Services card, REST and MCP | works (python ftplib and curl; FileZilla/WinSCP/Explorer not tried yet) |
 | HTTP(S) simulator on 80/443: profiles from `/sdcard/http`, routes, `www/` with gzip, live edits, TLS (profile pair or device certificate), REST and MCP | works |
-| Audio, SNMP agent, SNMP simulation | not yet |
+| Audio (ES8311): WAV recorder, WAV/MP3 player (SD or MCP base64), live listen over WebSocket, alert beeps; Audio tab, REST, MCP | integrated on `int/audio`, builds; not yet run on the board (see `docs/integration/int-audio.md`) |
+| SNMP agent, SNMP simulation | not yet |
 
 ## Build, flash, monitor
 
@@ -128,10 +129,14 @@ Open `http://simstation-154g.local:8080/` (or `http://<ip>:8080/`; in soft-AP mo
   headers and label; Save / Discard with the dirty state, and on a conflict "Reload from card"
   or "Overwrite the card's file"; "Test a request" (method, URI, accept gzip) shows the status
   line, headers and the first 2 KB of the body, computed on the device without the network.
-- **Audio, SNMP:** placeholders; later phases add them.
+- **Audio:** recorder (rate, stop-after, mic gain, timer, level meter), now-playing bar (pause,
+  stop, volume), live listen (WebSocket + WebAudio, ~200 ms buffer, level meter), alert beep
+  settings with a test button, and the recordings in `/recordings` (play on the device or in the
+  browser, download, rename, delete). See [Audio](#audio).
+- **SNMP:** placeholder; Phase 11 adds it.
 
 **Layout:** cards flow in CSS columns (masonry, so a tall card leaves no gaps beside it): 3 on
-the Status tab, 2 on the others, 2 below 900 px and 1 below 560 px; wide cards (charts, file
+the Status and Audio tabs, 2 on the others, 2 below 900 px and 1 below 560 px; wide cards (charts, file
 browser, route table) span all columns. `app.css` has a few shared primitives instead of per-element margins: `.row` (flex,
 centred, wrapping; fields with a label above the control line up on the controls), `.stack`
 (column), `.form-grid` (label | control, one column under 520 px), `.actions` (right-aligned
@@ -627,6 +632,40 @@ of the shown frame is kept in NVS, so a reboot with nothing changed does not red
 - Button presses: immediately (or right after a refresh in progress). Presses within 400 ms
   coalesce, so a double press that nets to no change costs nothing.
 
+## Audio
+
+Records the on-board microphone to `/sdcard/recordings/rec-YYYYMMDD-HHMMSS.wav` (16-bit mono,
+8 to 48 kHz). Plays WAV and MP3 (MPEG-1/2 Layer III) from the SD card or sent over MCP
+(`audio_play` with base64 `data`, optional `save_as`). Pause, resume, stop and volume (saved).
+Live listen in the browser over the WebSocket `/api/audio/live` (16 kHz PCM). Alert beeps for
+events, each switchable: MCP command (off by default), battery 20 % and 10 %, SD card inserted
+or removed, Wi-Fi connected or lost. Recording and playback exclude each other (`force`
+overrides). Recordings survive a power cut: the header is repaired at the next boot.
+
+| Method and path | Body / result |
+|---|---|
+| `GET /api/audio` | state: mode, path, format, rate, elapsed_ms, duration_ms, level, volume, live, alerts, last_recording |
+| `POST /api/audio/record` | `{rate?, max_seconds?, path?, gain?, force?}` -> `{ok, path}` |
+| `POST /api/audio/record/stop` | -> `{ok, recording:{path, duration_ms, size}}` |
+| `POST /api/audio/play` | `{path, force?}` |
+| `POST /api/audio/pause`, `/resume`, `/stop` | stop also returns the recording when one was running |
+| `POST /api/audio/volume`, `/mic_gain` | `{volume: 0..100}`, `{gain: 0..42}` (dB) |
+| `POST /api/audio/beep` | `{pattern?: single/double/rising/falling, freq?, ms?, count?}` |
+| `GET`, `POST /api/audio/alerts` | `{events:{sd_inserted:true, ...}, beep_level_db}` (partial updates) |
+| `GET /api/audio/recordings` | `/recordings` with rate and duration |
+| `GET /api/audio/live` | WebSocket: binary messages of 2 x 20 ms, 16 kHz mono s16le; `{"error":"busy"}` then close when playing or another listener is on (`?force=1` takes over) |
+
+Errors: 409 busy, 404 no such file, 415 unsupported audio, 503 no SD card, 507 card full.
+
+    curl -d '{"max_seconds":5}' -H 'Content-Type: application/json' http://simstation-154g.local:8080/api/audio/record
+    curl -d '{"path":"/music/song.mp3"}' -H 'Content-Type: application/json' http://simstation-154g.local:8080/api/audio/play
+    curl -d '{"pattern":"rising"}' -H 'Content-Type: application/json' http://simstation-154g.local:8080/api/audio/beep
+
+MCP: `audio_status`, `audio_record_start`, `audio_record_stop`, `audio_play` (`path` or base64
+`data`, `save_as`), `audio_pause`, `audio_resume`, `audio_stop`, `audio_set_volume` (and
+`mic_gain_db`), `audio_list_recordings`, `audio_beep`, `audio_set_alerts`. `sd_read` fetches a
+recording as base64.
+
 ## Buttons
 
 | Button | Action |
@@ -774,6 +813,7 @@ when the table has no `ota_0` partition.
 | `power` | Power-off sequence, deep sleep and wake on PWR, reset reason and wake cause |
 | `image_codec` | JPEG (`espressif/esp_new_jpeg`), PNG (`espressif/libpng`) and BMP decoding, crop/scale/rotate, Floyd-Steinberg or nearest colour to the 4-colour palette, 2bpp packing, PNG encoder for 2bpp frames |
 | `display_svc` | Display task, toolbar, image area (current image from the card, colour or placeholder; NVS; busy lock), status screen, redraw policy, image task (decode, preview, draw, clear) |
+| `audio_svc` | ES8311 codec and I2S task, WAV recorder (crash-safe header), WAV/MP3 player (libhelix), live-listen frames, beeps and alerts; REST in `device_api/audio_api.c`, MCP in `mcp_tools/mcp_audio.c` |
 | `sensors` | SHTC3 driver, 10 s sampling cache, 24 h PSRAM history, NVS calibration |
 | `wifi_manager` | Ported from `esp32_mcp`: station or open soft-AP (exclusive), NVS config, 20 s fallback, retry from the fallback, scan |
 | `net_services` | Hostname (NVS), mDNS, SNTP, PCF85063 RTC driver, Wi-Fi state to the display |
@@ -877,3 +917,7 @@ when the table has no `ota_0` partition.
   profile label on its own line above select + Activate, HTTP/HTTPS port rows as a small grid
   with narrow inputs and Apply on its own row, listener URLs on their own line, warnings small
   and wrapped at `/`; label/value lists wrap long values only when they do not fit.
+- **Phase 9: audio** (integration branch `int/audio`): `audio_svc` started after the SD
+  service; REST `/api/audio/*` and the live-listen WebSocket; MCP audio tools; Audio tab;
+  alert hooks (MCP call hook in `mcp_server`, low-battery callback in `sys_info`, SD and Wi-Fi
+  listeners in `main.c`). Not yet run on the board.
