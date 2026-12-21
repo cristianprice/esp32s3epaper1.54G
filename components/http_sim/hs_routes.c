@@ -103,6 +103,7 @@ int hs_route_validate(const cJSON *r, int idx, char *err, size_t n)
     if (headers) {
         if (!cJSON_IsObject(headers)) return fail(err, n, "%s.headers: must be an object of name: value strings", where);
         int count = 0;
+        size_t total = 0;
         for (const cJSON *h = headers->child; h; h = h->next) {
             const char *hn = h->string;
             if (++count > HS_MAX_HEADERS) return fail(err, n, "%s.headers: too many headers (max %d)", where, HS_MAX_HEADERS);
@@ -122,6 +123,10 @@ int hs_route_validate(const cJSON *r, int idx, char *err, size_t n)
                 return fail(err, n, "%s.headers[\"%s\"]: value is too long (max %d bytes)", where, hn, HS_HEADER_VALUE_MAX);
             }
             if (has_ctl(h->valuestring)) return fail(err, n, "%s.headers[\"%s\"]: value contains a control character", where, hn);
+            total += hl + strlen(h->valuestring) + 4;
+            if (total > HS_HEADERS_TOTAL_MAX) {
+                return fail(err, n, "%s.headers: too large (max %d bytes in total)", where, HS_HEADERS_TOTAL_MAX);
+            }
         }
     }
     const cJSON *body = cJSON_GetObjectItemCaseSensitive(r, "body");
@@ -198,8 +203,39 @@ const cJSON *hs_routes_validate(const cJSON *doc, char *err, size_t n)
     return routes;
 }
 
+// Nesting depth outside strings (cJSON parses recursively; keep it shallow for small stacks).
+static int json_depth(const char *t, size_t len, int *line, int *col)
+{
+    int depth = 0, max = 0;
+    bool str = false, esc = false;
+    *line = 1;
+    *col = 0;
+    for (size_t i = 0; i < len; i++) {
+        char c = t[i];
+        if (c == '\n') { (*line)++; *col = 0; } else (*col)++;
+        if (str) {
+            if (esc) esc = false;
+            else if (c == '\\') esc = true;
+            else if (c == '"') str = false;
+        } else if (c == '"') {
+            str = true;
+        } else if (c == '[' || c == '{') {
+            if (++depth > max) max = depth;
+            if (max > HS_JSON_DEPTH_MAX) return max;
+        } else if (c == ']' || c == '}') {
+            depth--;
+        }
+    }
+    return max;
+}
+
 cJSON *hs_routes_parse(const char *text, size_t len, char *err, size_t n)
 {
+    int dl, dc;
+    if (json_depth(text, len, &dl, &dc) > HS_JSON_DEPTH_MAX) {
+        fail(err, n, "JSON nested too deeply at line %d, column %d (max %d levels)", dl, dc, HS_JSON_DEPTH_MAX);
+        return NULL;
+    }
     const char *end = NULL;
     cJSON *doc = cJSON_ParseWithLengthOpts(text, len, &end, false);
     if (!doc) {

@@ -23,6 +23,8 @@ extern "C" {
 #define HS_MAX_HEADERS       16
 #define HS_HEADER_NAME_MAX   64
 #define HS_HEADER_VALUE_MAX  1024
+#define HS_HEADERS_TOTAL_MAX 4096          // all headers of a route (fits the 8 KB head buffer)
+#define HS_JSON_DEPTH_MAX    8             // routes.json nesting (cJSON recurses)
 #define HS_INLINE_BODY_MAX   16384
 #define HS_ROUTES_FILE_MAX   (256 * 1024)
 #define HS_CONTENT_TYPE_MAX  128

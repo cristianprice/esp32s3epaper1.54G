@@ -177,6 +177,7 @@ int hs_tls_generate(const char *const *dns, const uint8_t *ip, time_t now, hs_pe
     gmtime_r(&start, &a);
     b = a;
     b.tm_year += VALID_YEARS;
+    if (b.tm_mon == 1 && b.tm_mday == 29) b.tm_mday = 28;   // 29 Feb + 10 years may not exist
     strftime(before, sizeof(before), "%Y%m%d%H%M%S", &a);
     strftime(after, sizeof(after), "%Y%m%d%H%M%S", &b);
 

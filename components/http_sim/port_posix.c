@@ -22,6 +22,7 @@ static bool s_card = true;
 static bool s_quiet = true;
 static uint8_t s_ip[4] = {192, 168, 1, 222};
 static bool s_has_ip = true;
+static bool s_kv_guard;
 
 #define KV_MAX 16
 static struct { char key[16]; void *val; size_t len; } s_kv[KV_MAX];
@@ -32,6 +33,7 @@ void hs_posix_set_wall(time_t t) { s_wall = t; }
 void hs_posix_set_card(bool present) { s_card = present; }
 void hs_posix_set_ip(const uint8_t *ip) { s_has_ip = ip != NULL; if (ip) memcpy(s_ip, ip, 4); }
 void hs_posix_set_verbose(bool on) { s_quiet = !on; }
+void hs_posix_kv_guard(bool on) { s_kv_guard = on; }
 void hs_posix_kv_clear(void)
 {
     for (int i = 0; i < KV_MAX; i++) { free(s_kv[i].val); memset(&s_kv[i], 0, sizeof(s_kv[i])); }
@@ -191,6 +193,7 @@ void hs_buf_free(void *buf) { free(buf); }
 
 int hs_kv_get(const char *key, void *buf, size_t *len)
 {
+    if (s_kv_guard) { fprintf(stderr, "kv_get(%s) on the request path\n", key); abort(); }
     for (int i = 0; i < KV_MAX; i++) {
         if (s_kv[i].val && !strcmp(s_kv[i].key, key)) {
             if (s_kv[i].len > *len) return HS_ERR_INVALID;
@@ -204,6 +207,7 @@ int hs_kv_get(const char *key, void *buf, size_t *len)
 
 int hs_kv_set(const char *key, const void *buf, size_t len)
 {
+    if (s_kv_guard) { fprintf(stderr, "kv_set(%s) on the request path\n", key); abort(); }
     int slot = -1;
     for (int i = 0; i < KV_MAX; i++) {
         if (s_kv[i].val && !strcmp(s_kv[i].key, key)) { slot = i; break; }

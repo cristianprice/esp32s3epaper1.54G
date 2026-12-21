@@ -12,3 +12,5 @@ void hs_posix_set_card(bool present);         // simulate card removal
 void hs_posix_set_ip(const uint8_t *ip);      // NULL = no address
 void hs_posix_set_verbose(bool on);
 void hs_posix_kv_clear(void);
+// Abort on any key/value access (NVS must never be touched on the request path).
+void hs_posix_kv_guard(bool on);

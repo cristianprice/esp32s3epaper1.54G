@@ -363,7 +363,30 @@ static void test_fixtures(void)
     free(longv);
     CHECK_INT(hs_route_validate(r, 0, err, sizeof(err)), HS_ERR_INVALID);
     CHECK_STR(err, "routes[0].headers[\"X-Long\"]: value is too long (max 1024 bytes)");
+    cJSON_DeleteItemFromObject(r, "headers");
+    h = cJSON_AddObjectToObject(r, "headers");
+    char *v1000 = malloc(1001);
+    memset(v1000, 'v', 1000);
+    v1000[1000] = 0;
+    for (int i = 0; i < 5; i++) {
+        char k[24];
+        snprintf(k, sizeof(k), "X-Big%d", i);
+        cJSON_AddStringToObject(h, k, v1000);
+    }
+    free(v1000);
+    CHECK_INT(hs_route_validate(r, 2, err, sizeof(err)), HS_ERR_INVALID);
+    CHECK_STR(err, "routes[2].headers: too large (max 4096 bytes in total)");
     cJSON_Delete(r);
+
+    // Deep nesting is refused before cJSON recurses into it.
+    char deep[64];
+    snprintf(deep, sizeof(deep), "{\"routes\": [[[[[[[[[1]]]]]]]]]}");
+    CHECK(hs_routes_parse(deep, strlen(deep), err, sizeof(err)) == NULL, "deep accepted");
+    CHECK_STR(err, "JSON nested too deeply at line 1, column 19 (max 8 levels)");
+    const char *quoted = "[{\"method\":\"GET\",\"path\":\"/a\",\"body\":\"[[[[[[[[[[[[\"}]";
+    cJSON *qd = hs_routes_parse(quoted, strlen(quoted), err, sizeof(err));
+    CHECK(qd != NULL, "brackets in strings: %s", err);
+    cJSON_Delete(qd);
 
     // A routes.json over the size limit is refused by the loader with a clear message.
     char *huge = malloc(HS_ROUTES_FILE_MAX + 10);
@@ -520,6 +543,25 @@ static void test_matching(void)
     request(&r, "GET", "/caf%c3%a9", NULL);
     CHECK_INT(r.status, 200);
     resp_free(&r);
+
+    // A HEAD route after a GET route for the same path still answers HEAD.
+    r.status = 0;
+    {
+        cJSON *g = cJSON_Parse("{\"method\":\"GET\",\"path\":\"/hs\",\"body\":\"g\"}");
+        cJSON *hd = cJSON_Parse("{\"method\":\"HEAD\",\"path\":\"/hs\",\"status\":299}");
+        char e2[256];
+        CHECK(http_sim_set_route(g, -1, false, e2, sizeof(e2)) >= 0, "%s", e2);
+        CHECK(http_sim_set_route(hd, -1, false, e2, sizeof(e2)) >= 0, "%s", e2);
+        cJSON_Delete(g);
+        cJSON_Delete(hd);
+        request(&r, "HEAD", "/hs", NULL);
+        CHECK_INT(r.status, 299);
+        resp_free(&r);
+        request(&r, "GET", "/hs", NULL);
+        CHECK_INT(r.status, 200);
+        resp_free(&r);
+        CHECK_INT(http_sim_discard(e2, sizeof(e2)), HS_OK);
+    }
 
     // A HEAD-only route: GET on it is 405 with Allow: HEAD.
     request(&r, "HEAD", "/head-only", NULL);
@@ -896,6 +938,8 @@ static void test_live_edit(void)
     request(&resp, "GET", "/recovered", NULL);
     CHECK_INT(resp.status, 200);
     resp_free(&resp);
+    CHECK_INT(http_sim_save(false, err, sizeof(err)), HS_ERR_CONFLICT);
+    CHECK_STR(err, "routes.json on the SD card is invalid: fix it and discard, or save with force to replace it with the routes in use");
     put_text("http/lab/routes.json", "[{\"method\":\"GET\",\"path\":\"/fixed\",\"body_file\":\"data/none.bin\"}]");
     next_poll();
     st = http_sim_status();
@@ -998,6 +1042,32 @@ static void test_card_and_profiles(void)
     CHECK_INT(http_sim_err_status(HS_ERR_CONFLICT), 409);
 }
 
+// /http appears after start (card inserted later): the first requests pick the profile
+// without touching the key/value store (NVS on PSRAM-stack workers would crash).
+static void test_late_card(void)
+{
+    char cmd[600];
+    snprintf(cmd, sizeof(cmd), "mv '%s/http' '%s/http.off'", s_root, s_root);
+    if (system(cmd) != 0) fprintf(stderr, "mv failed\n");
+    reset_core();
+    char err[256];
+    CHECK_STR(state(), "no_profile");
+    hs_posix_kv_guard(true);
+    resp_t r;
+    request(&r, "GET", "/", NULL);
+    CHECK_INT(r.status, 503);
+    resp_free(&r);
+    snprintf(cmd, sizeof(cmd), "mv '%s/http.off' '%s/http'", s_root, s_root);
+    if (system(cmd) != 0) fprintf(stderr, "mv failed\n");
+    next_poll();
+    request(&r, "GET", "/", NULL);
+    CHECK_INT(r.status, 200);
+    CHECK(r.body_len == 15 && !memcmp(r.body, "default profile", 15), "default profile after late card");
+    resp_free(&r);
+    hs_posix_kv_guard(false);
+    (void)err;
+}
+
 void test_tls(const char *out_dir);     // test_tls.c (or the SKIPPED stub)
 
 int main(int argc, char **argv)
@@ -1017,6 +1087,7 @@ int main(int argc, char **argv)
     test_snapshot_swap();
     test_live_edit();
     test_card_and_profiles();
+    test_late_card();
     hs_core_deinit();
     test_tls(argc > 2 ? argv[2] : "/tmp/hs_tls_out");
     hs_core_deinit();

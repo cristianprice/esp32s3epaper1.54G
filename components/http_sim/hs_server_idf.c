@@ -33,12 +33,14 @@ static const char *TAG = "http_sim";
 #define HS_WORKERS        3
 #define HS_WORKER_STACK   8192     // PSRAM; workers never write flash/NVS
 #define HS_QUEUE          8
-#define HS_HTTP_SOCKETS   4        // + listener + control socket = 6
-#define HS_HTTPS_SOCKETS  2        // + listener + control socket = 4 (2 TLS sessions)
+// esp_http_server uses 3 sockets of its own (listener, control send, control receive).
+#define HS_HTTP_SOCKETS   3        // 3 + 3 = 6 sockets
+#define HS_HTTPS_SOCKETS  2        // 2 TLS sessions + 3 = 5 sockets (budget said 4; see INTEGRATION.md)
 #define HS_HTTP_STACK     4096     // listener tasks (PSRAM): parsing only
 #define HS_HTTPS_STACK    10240    // TLS handshakes run in the listener task
 #define HS_TLS_TASK_STACK 8192     // internal: key generation + NVS
 #define HS_STOP_WAIT_MS   10000
+#define HS_INIT_STACK     6144     // internal, one-shot: first profile load + NVS read
 
 typedef struct {
     const char *name;
@@ -436,10 +438,25 @@ static void on_sd_event(sd_event_t ev, void *arg)
     if (ev != SD_EVENT_INSERTED) return;      // on removal the listeners answer 503
     http_sim_config_t c;
     http_sim_get_config(&c);
-    char err[160];
+    char err[160] = "";
     xSemaphoreTake(s_lock, portMAX_DELAY);
     apply(&c, &c, err, sizeof(err));
     xSemaphoreGive(s_lock);
+}
+
+typedef struct {
+    const http_sim_init_t *init;
+    TaskHandle_t caller;
+    int result;
+} init_job_t;
+
+static void init_task(void *arg)
+{
+    init_job_t *job = arg;
+    job->result = hs_core_init(job->init);
+    ESP_LOGI(TAG, "core init done, stack left %u bytes", (unsigned)uxTaskGetStackHighWaterMark(NULL));
+    xTaskNotifyGive(job->caller);
+    vTaskDelete(NULL);
 }
 
 int http_sim_start(const http_sim_init_t *init)
@@ -457,7 +474,12 @@ int http_sim_start(const http_sim_init_t *init)
             return HS_ERR_NO_MEM;
         }
     }
-    int e = hs_core_init(init);
+    // The first profile load (parse + validate routes.json, NVS read) needs ~3.5 KB of stack:
+    // run it in a short-lived internal-stack task so the caller (main task) can stay small.
+    init_job_t job = {init, xTaskGetCurrentTaskHandle(), HS_ERR_NO_MEM};
+    if (xTaskCreate(init_task, "hs_init", HS_INIT_STACK, &job, tskIDLE_PRIORITY + 5, NULL) != pdPASS) return HS_ERR_NO_MEM;
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    int e = job.result;
     if (e != HS_OK) return e;
     static const hs_device_ops_t ops = {
         .apply_config = op_apply_config,

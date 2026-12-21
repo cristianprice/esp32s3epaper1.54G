@@ -61,7 +61,11 @@ if (err) ESP_LOGW(TAG, "http_sim: %d (see GET /api/sim/http)", err);
 ```
 
 - **Calling task:** call it from the main task.
-- **Stack:** `http_sim_start` needs no big stack. HTTPS identity runs in its own task.
+- **Stack:** `http_sim_start` needs no big stack.
+  - The first profile load (parse and validate `routes.json`, about 3.5 KB of stack, measured
+    with `xtensa-esp32s3-elf-gcc -fstack-usage`) runs in a one-shot `hs_init` task (6 KB,
+    internal). The caller waits for it.
+  - HTTPS identity runs in its own task.
 - **Listener start:** listeners start when `/sdcard/http` exists and the listener is enabled.
   Both are enabled by default.
 - **Card inserted later:** picked up through `sd_service_on_event`. `http_sim` uses 1 of its 4
@@ -94,6 +98,10 @@ The functions are thread safe:
 | `http_sim_tls_info()` | `{source: profile\|device\|none, sha256_fingerprint, not_before, not_after, subject, sans, error?}`. Never returns the key |
 | `http_sim_tls_regenerate(err, n)` | New device certificate, asynchronous: HTTPS restarts with it. Needs HTTPS enabled |
 | `http_sim_test_request(method, uri, accept_encoding, max_body)` | Runs a request without a socket: `{status, reason, headers{}, route_index?, file?, delay_ms?, body_length, body \| body_base64, body_truncated}` |
+
+**NVS on the request path:** none. The saved profile name is read once at init, and the
+  request path (`hs_acquire` → change check → profile pick) never touches NVS. A host test
+  aborts on any key/value access during requests.
 
 **NVS writes:** `select_profile`, `configure`, and the first HTTPS start (certificate) write NVS.
 - Call the first two from a task with an **internal** stack: the 8080 httpd task or the MCP
@@ -160,8 +168,8 @@ notices them on its own:
   - curl examples: `curl -i http://<ip>/api/status`, `curl -k https://<ip>/`,
     `curl -i -X PUT http://<ip>/x` (405 + Allow), `curl --compressed http://<ip>/app.js`.
 - **Socket budget:** the planned rows become real:
-  - HTTP 80: listener + control + 4 connections = **6**;
-  - HTTPS 443: listener + control + 2 sessions = **4**.
+  - HTTP 80: listener + 2 control sockets + 3 connections = **6**;
+  - HTTPS 443: listener + 2 control sockets + 2 sessions = **5** (see section 8).
 
   The control ports are 32781 (HTTP) and 32782 (HTTPS); 8080 uses 32780.
 - **MCP tool list and REST endpoints** (§4 and §5).
@@ -190,7 +198,7 @@ The file is either `{"routes": [ ... ]}` or a bare array. Save keeps the form it
 | `method` | Required. `GET HEAD POST PUT PATCH DELETE OPTIONS` or `*` (any) |
 | `path` | Required. Exact (`/a/b`), or a prefix ending in `/*` (`/api/*` matches `/api` and everything under `/api/`; `/*` matches all). `*` anywhere else, `..`, `%2e%2e`, backslash, `%2F`, NUL or control characters are rejected. Paths are compared after `%`-decoding, `//` and `.` removal; a trailing slash is ignored |
 | `status` | 200..599, default 200. 204/205/304 cannot have a body |
-| `headers` | Object of name: string. At most 16. Name: an RFC 7230 token of up to 64 characters. Value: up to 1024 characters, no control characters. `Content-Length`, `Transfer-Encoding`, `Connection`, `Keep-Alive`, `Upgrade`, `Trailer` and `TE` are refused: the simulator frames responses itself. `Content-Type` is refused: use `content_type`. No duplicates, ignoring case |
+| `headers` | Object of name: string. At most 16, and at most 4096 bytes in total. Name: an RFC 7230 token of up to 64 characters. Value: up to 1024 characters, no control characters. `Content-Length`, `Transfer-Encoding`, `Connection`, `Keep-Alive`, `Upgrade`, `Trailer` and `TE` are refused: the simulator frames responses itself. `Content-Type` is refused: use `content_type`. No duplicates, ignoring case |
 | `body` | Inline string, at most 16 KB. Exclusive with `body_file` |
 | `body_file` | Relative to the profile folder. No `..`, no absolute path, not under `tls/`. Streamed from the SD card and opened on every request. Missing at request time: 500, and a load-time warning in `status.warnings` |
 | `content_type` | Default: from the `body_file` extension; `text/plain; charset=utf-8` for `body`; none without a body |
@@ -201,6 +209,7 @@ The file is either `{"routes": [ ... ]}` or a bare array. Save keeps the form it
 - **Other limits:**
   - 128 routes;
   - 256 KB file;
+  - JSON nesting of at most 8 levels (checked before cJSON recurses);
   - two routes with the same method and normalised path are refused.
 - **Error format:** errors name the place, for example
   `routes.json: routes[3].headers["X-A"]: value contains a control character` or
@@ -210,7 +219,9 @@ The file is either `{"routes": [ ... ]}` or a bare array. Save keeps the form it
 
 1. **Matching:**
    - Routes are tried in order, and the first route whose path and method match wins.
-   - A `GET` route also answers `HEAD`, without a body.
+   - A `GET` route also answers `HEAD`, without a body, but only when no route for the path
+     has `HEAD` (or `*`) itself: an explicit `HEAD` route wins even when listed after the
+     `GET`.
    - A `*` route answers every supported method.
 2. **`www/` fallback:** a `GET` or `HEAD` that no route matches goes to `www/`.
    - **Precedence:** this applies even when a route for another method has the same path.
@@ -255,6 +266,8 @@ The file is either `{"routes": [ ... ]}` or a bare array. Save keeps the form it
      `discard` loads the file, or `save` with `force` overwrites it.
    - **Deleted file:** a deleted `routes.json` means no routes, and `www/` still serves.
 7. **Save:**
+   - If the file on the card is invalid (`state: error`, the old table still serving), save
+     also needs `force`: it would replace the file the user may be fixing.
    - Written to `routes.json.tmp`, synced, then the old file is removed and the `.tmp` renamed.
      FAT cannot rename over an existing file.
    - If power fails between remove and rename, the next load renames the complete `.tmp` back.
@@ -272,6 +285,7 @@ The file is either `{"routes": [ ... ]}` or a bare array. Save keeps the form it
 
 | Task | Stack | Caps | Notes |
 |---|---|---|---|
+| `hs_init` (one-shot) | 6 KB | **internal** | First profile load and NVS read in `http_sim_start`. Logs its high-water mark |
 | HTTP listener (httpd) | 4 KB | PSRAM (`task_caps`) | Parses requests and queues them; no flash or NVS |
 | HTTPS listener (httpd) | 10 KB | PSRAM | TLS handshakes run here |
 | `hs_wk0..2` workers | 8 KB each | PSRAM | Drain, `delay_ms`, SD streaming, `httpd_send` (TLS encryption) |
@@ -291,10 +305,17 @@ The file is either `{"routes": [ ... ]}` or a bare array. Save keeps the form it
     content length, × 2;
   - the certificate and key (< 2 KB);
   - the listener and worker stacks (≈ 38 KB).
-- **Sockets:**
-  - HTTP: `max_open_sockets = 4`, so 6 in all;
-  - HTTPS: `max_open_sockets = 2`, so 4 in all;
-  - this matches the README plan (28 of 32).
+- **Sockets:** esp_http_server uses **3** sockets of its own per instance (listener, control
+  send, control receive: `httpd_main.c`, "max_open_sockets + 3"), not 2 as the README budget
+  assumes.
+  - HTTP: `max_open_sockets = 3`, so **6** in all (budget 6). That is 3 simultaneous client
+    connections.
+  - HTTPS: `max_open_sockets = 2` (2 TLS sessions as required), so **5** in all. The budget
+    said 4; 4 would allow only 1 TLS session. **Deviation:** I kept 2 sessions; lower
+    `HS_HTTPS_SOCKETS` to 1 if the socket count matters more.
+  - **The README's 8080 row has the same error:** listener, control and 7 connections is 10,
+    not 9. Corrected total: 10 (8080) + 7 (FTP) + 6 (HTTP) + 5 (HTTPS) + 2 (SNMP) = 30 of 32.
+    Please fix the table when integrating.
 - **SD files:**
   - at most 3 body files open at once (one per worker), plus short-lived stats;
   - `SD_MAX_FILES` is 12, shared with FTP, recordings and display.

@@ -24,6 +24,7 @@ static struct {
     int64_t last_poll;
     bool card_ok;
     char error[320];
+    char saved_profile[HS_PROFILE_MAX + 1];   // NVS choice, read once at init (no NVS on the request path)
     char warnings[WARN_MAX][128];
     int warning_count;
     hs_device_ops_t ops;
@@ -138,10 +139,13 @@ static int load_locked(const char *profile_arg, char *err, size_t n)
         size_t len;
         e = read_all(vp, &text, &len, err, n);
         if (e != HS_OK) return e;
-        char msg[256];
-        doc = hs_routes_parse(text, len, msg, sizeof(msg));
+        static const char prefix[] = "routes.json: ";
+        size_t pl = sizeof(prefix) - 1;
+        if (n > pl + 1) memcpy(err, prefix, pl);
+        doc = hs_routes_parse(text, len, n > pl + 1 ? err + pl : err, n > pl + 1 ? n - pl : n);
         hs_free(text);
-        if (!doc) return fail(err, n, HS_ERR_INVALID, "routes.json: %s", msg);
+        if (!doc) return HS_ERR_INVALID;
+        if (n) err[0] = 0;
         top_array = cJSON_IsArray(doc);
         routes = top_array ? doc : cJSON_DetachItemFromObjectCaseSensitive(doc, "routes");
         if (!top_array) cJSON_Delete(doc);
@@ -187,18 +191,16 @@ static bool profile_exists(const char *name)
 // Saved profile, else "default", else the first by name.
 static void choose_profile_locked(void)
 {
-    char name[HS_PROFILE_MAX + 1] = "";
-    size_t len = sizeof(name) - 1;
-    if (hs_kv_get("profile", name, &len) == HS_OK) name[len] = 0;
-    else name[0] = 0;
+    char name[HS_PROFILE_MAX + 1];
+    snprintf(name, sizeof(name), "%s", S.saved_profile);
     if (!profile_exists(name)) {
         name[0] = 0;
         if (profile_exists("default")) strcpy(name, "default");
         else hs_fs_list(HS_HTTP_ROOT, pick_first, name);
     }
     if (!*name) return;
-    char err[320];
-    if (load_locked(name, err, sizeof(err)) != HS_OK) {
+    char *err = S.error;           // message buffer (keeps the stack small)
+    if (load_locked(name, err, sizeof(S.error)) != HS_OK) {
         // Serve www/ of the profile with no routes and report why.
         hs_snapshot_t *s = hs_snapshot_build(NULL, name, NULL);
         if (s) {
@@ -214,7 +216,6 @@ static void choose_profile_locked(void)
             S.base_exists = hs_fs_stat(vp, &st) == HS_OK;
             S.base = S.base_exists ? st : (hs_stat_t){0};
         }
-        snprintf(S.error, sizeof(S.error), "%s", err);
         hs_log(0, "profile %s: %s", name, err);
     }
 }
@@ -250,14 +251,12 @@ static void poll_locked(bool force)
         S.conflict = true;
         return;
     }
-    char err[320];
-    if (load_locked(S.profile, err, sizeof(err)) != HS_OK) {
+    if (load_locked(S.profile, S.error, sizeof(S.error)) != HS_OK) {
         // Keep serving the last good table; do not re-parse until the file changes again.
-        snprintf(S.error, sizeof(S.error), "%s", err);
         S.stale = true;
         S.base_exists = exists;
         S.base = exists ? st : (hs_stat_t){0};
-        hs_log(0, "%s: %s (keeping the previous routes)", vp, err);
+        hs_log(0, "%s: %s (keeping the previous routes)", vp, S.error);
     } else {
         hs_log(2, "%s reloaded: %d routes", vp, S.snap->count);
     }
@@ -273,6 +272,9 @@ int hs_core_init(const http_sim_init_t *init)
     if (!S.lock || !S.cfg_lock) return HS_ERR_NO_MEM;
     if (init) memcpy(S.reserved, init->reserved_ports, sizeof(S.reserved));
     config_load();
+    size_t plen = sizeof(S.saved_profile) - 1;
+    if (hs_kv_get("profile", S.saved_profile, &plen) == HS_OK) S.saved_profile[plen] = 0;
+    else S.saved_profile[0] = 0;
     S.card_ok = true;
     snprintf(S.tls.source, sizeof(S.tls.source), "none");
     hs_mutex_lock(S.lock);
@@ -472,6 +474,7 @@ int http_sim_select_profile(const char *name, bool force, char *err, size_t n)
     } else {
         // Remember the choice first, so choose_profile_locked() picks it even if routes.json is bad.
         hs_kv_set("profile", name, strlen(name));
+        snprintf(S.saved_profile, sizeof(S.saved_profile), "%s", name);
         char lerr[320];
         if (load_locked(name, lerr, sizeof(lerr)) != HS_OK) {
             S.profile[0] = 0;
@@ -636,6 +639,10 @@ int http_sim_save(bool force, char *err, size_t n)
             S.conflict = true;
             e = fail(err, n, HS_ERR_CONFLICT, "routes.json changed on the SD card since it was loaded: "
                      "discard to load it, or save with force to overwrite it");
+        } else if (S.stale && !force) {
+            // The file on the card is invalid; the table in use is an older one.
+            e = fail(err, n, HS_ERR_CONFLICT, "routes.json on the SD card is invalid: fix it and discard, "
+                     "or save with force to replace it with the routes in use");
         }
     }
     char *text = NULL;

@@ -184,13 +184,16 @@ void hs_decide(hs_snapshot_t *snap, const hs_request_t *req, hs_response_t *r)
 
     unsigned allowed = 0;
     const hs_route_t *match = NULL;
-    for (int i = 0; i < snap->count && !match; i++) {
+    // First the method itself (or "*"); a HEAD with no HEAD route then takes the first GET route.
+    const hs_route_t *get_for_head = NULL;
+    for (int i = 0; i < snap->count; i++) {
         const hs_route_t *rt = &snap->routes[i];
         if (!path_matches(rt, np)) continue;
-        unsigned rm = rt->methods | ((rt->methods & HS_M_GET) ? HS_M_HEAD : 0);
-        allowed |= rm;
-        if (rm & m) match = rt;
+        allowed |= rt->methods | ((rt->methods & HS_M_GET) ? HS_M_HEAD : 0);
+        if (!match && (rt->methods & m)) match = rt;
+        if (!get_for_head && m == HS_M_HEAD && (rt->methods & HS_M_GET)) get_for_head = rt;
     }
+    if (!match) match = get_for_head;
     if (match) {
         r->route = match;
         r->status = match->status;
@@ -311,34 +314,40 @@ static int64_t send_response(hs_response_t *r, const hs_sink_t *sink)
     return sent;
 }
 
+// hs_response_t is ~1.4 KB: it lives on the heap (PSRAM), not on the listener/worker stacks.
 int hs_serve(const hs_request_t *req, const hs_sink_t *sink, bool *close_conn)
 {
-    hs_response_t r;
+    hs_response_t *r = hs_calloc(1, sizeof(*r));
+    if (!r) {
+        if (close_conn) *close_conn = true;
+        return -1;
+    }
     hs_snapshot_t *snap = hs_acquire();
     if (!hs_card_ok()) {
-        memset(&r, 0, sizeof(r));
-        r.snap = snap;
-        set_text(&r, 503);
-        r.head = !strcmp(req->method, "HEAD");
+        r->snap = snap;
+        set_text(r, 503);
+        r->head = !strcmp(req->method, "HEAD");
     } else {
-        hs_decide(snap, req, &r);
+        hs_decide(snap, req, r);
     }
-    if (r.delay_ms && sink->sleep_ms) sink->sleep_ms(sink->ctx, r.delay_ms);
-    int64_t sent = send_response(&r, sink);
-    hs_count_response(&r, r.status, sent > 0 ? (uint64_t)sent : 0);
-    if (close_conn) *close_conn = r.close || sent < 0;
-    hs_response_free(&r);
+    if (r->delay_ms && sink->sleep_ms) sink->sleep_ms(sink->ctx, r->delay_ms);
+    int64_t sent = send_response(r, sink);
+    hs_count_response(r, r->status, sent > 0 ? (uint64_t)sent : 0);
+    if (close_conn) *close_conn = r->close || sent < 0;
+    hs_response_free(r);
+    hs_free(r);
     return sent < 0 ? -1 : 0;
 }
 
 int hs_serve_status(int status, bool close, const hs_sink_t *sink)
 {
-    hs_response_t r;
-    memset(&r, 0, sizeof(r));
-    set_text(&r, status);
-    r.close = close;
-    int64_t sent = send_response(&r, sink);
-    hs_count_response(&r, status, sent > 0 ? (uint64_t)sent : 0);
+    hs_response_t *r = hs_calloc(1, sizeof(*r));
+    if (!r) return -1;
+    set_text(r, status);
+    r->close = close;
+    int64_t sent = send_response(r, sink);
+    hs_count_response(r, status, sent > 0 ? (uint64_t)sent : 0);
+    hs_free(r);
     return sent < 0 ? -1 : 0;
 }
 
