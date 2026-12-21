@@ -1,0 +1,37 @@
+menu "Wi-Fi manager"
+
+    config WIFI_MGR_AP_SSID
+        string "Soft-AP SSID prefix"
+        default "SimStation-154G"
+        help
+            The open hotspot is named "<prefix>-XXXX", XXXX being the last 4 hex digits
+            of the station MAC address.
+
+    config WIFI_MGR_AP_CHANNEL
+        int "Default soft-AP channel"
+        range 1 13
+        default 6
+
+    config WIFI_MGR_AP_MAX_CONN
+        int "Max soft-AP clients"
+        range 1 10
+        default 4
+
+    config WIFI_MGR_STA_TIMEOUT_S
+        int "Station connect timeout before soft-AP fallback (s)"
+        range 5 300
+        default 20
+        help
+            If the saved mode is station and no IP is obtained in this time, the device
+            switches to the soft-AP (for this boot only) so it stays reachable. Station and
+            soft-AP never run at the same time.
+
+    config WIFI_MGR_PROBE_MIN
+        int "Retry the station from the fallback soft-AP every N minutes (0 = never)"
+        range 0 1440
+        default 5
+        help
+            Only while no client is connected to the soft-AP. The AP is down for up to
+            WIFI_MGR_STA_TIMEOUT_S seconds during each attempt.
+
+endmenu
