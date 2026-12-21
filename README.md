@@ -452,7 +452,7 @@ lwIP PCBs, not sockets.
 | **In use now** | **16** |
 | Planned: simulated HTTP on 80 (listener, control, 4 connections) | 6 |
 | Planned: simulated HTTPS on 443 (listener, control, 2 sessions) | 4 |
-| Planned: SNMP agent (UDP 161) and trap sender | 2 |
+| SNMP agent (UDP 161 netconn) and trap sender (1 socket during a send) | 2 |
 | **Total planned** | **28 of 32** |
 
 ## Time

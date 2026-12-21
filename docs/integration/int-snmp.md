@@ -20,7 +20,7 @@ It was built only, never flashed.
 | Web | `web/js/64_snmp_common.js`, `web/js/70_snmp.js`, `web/js/65_sim_snmp.js`, `web/css/70_snmp.css`, `tools/build_web.py` | See section 2 |
 
 **Simulator glue (`device_api/snmp_api.c`, `api_snmp_start`):**
-- `snmp_sim_init()` on `/sdcard/snmp`, with these settings:
+- `snmp_sim_init()` on `/sdcard/snmp` (`snmp_sim.c` patched: rescans run in the worker, see section 6), with these settings:
   - default config: 3 MB index budget, 256 KB cache, 4 open files;
   - `uptime_cs` = `esp_timer` / 10 ms.
 
@@ -137,7 +137,7 @@ Expected conflicts:
 
 | | `d1609ea` | `int/snmp` | Delta |
 |---|---|---|---|
-| Image (`esp_idf_size`) | 1,389,909 B | 1,555,053 B | +165,144 B |
+| Image (`esp_idf_size`) | 1,389,909 B | 1,555,121 B | +165,212 B |
 | DIRAM static (`.data` + `.bss`) | 53,800 B | 57,848 B | +4,048 B (`.bss` +2,560, `.data` +1,488) |
 | DIRAM total incl. `.text` | 132,355 B | 136,403 B | +4,048 B |
 | IRAM | 16,384 (full) | 16,384 | 0 |
@@ -309,12 +309,16 @@ REBOOT=1 ./04_readonly.sh  # snmpset -> notWritable (v2c, v3 ro and rw); snmp_se
 - **MCP `sd_write` in chunks to a dataset name.** Each chunk is one open/close, so it triggers a
   re-index, and partial last lines produce transient parse warnings. Upload to `<name>.part`,
   then `sd_move`, as the tool description says.
-- **Hook stack use.** `snmp_sim_file_end_write()` re-scans `/sdcard/snmp` in the writer's task:
-  - about 2.5 KB of stack (paths, and a 1 KB sidecar buffer);
-  - on the FTP session task (6 KB PSRAM) and the HTTP async workers (6 KB PSRAM, at the end of
-    an upload).
-
-  Check their high-water marks in `/api/sys/memory` after `12_ftp_replace.sh`.
+- **Hook stack use (fixed in `snmp_sim.c`).**
+  - With the worker running, `snmp_sim_poll()` (called by `snmp_sim_file_end_write()`) and
+    `snmp_sim_set_storage_available(true)` now only flag a rescan and wake the worker. The
+    directory scan (about 3 KB of stack) no longer runs on the writer's task: httpd, mcp, FTP
+    sessions, HTTP workers, or the SD probe.
+  - New datasets therefore appear a moment after the upload ends, not synchronously.
+  - A held dataset (upload in progress) is no longer dropped when its file is briefly missing,
+    as between REST PUT's remove and rename.
+  - Host tests (`test/host/snmp_sim`) were **not** re-run after this change, by instruction.
+    Run `make test` there once.
 - **MCP `snmp_send_trap` runs inline** in the httpd or mcp task and blocks the MCP lock for up
   to receivers × (retries + 1) × timeout. REST does not.
 - **The FATFS overwrite window.** An FTP STOR over a dataset holds it for the whole upload: no
