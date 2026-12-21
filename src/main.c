@@ -16,6 +16,7 @@
 #include "power.h"
 #include "sd_service.h"
 #include "ftp_server.h"
+#include "http_sim.h"
 #include "nvs_flash.h"
 #include "sensors.h"
 #include "sys_info.h"
@@ -101,6 +102,29 @@ static bool boot_held_at_start(void)
     return ms >= BOOT_RESET_HOLD_MS;
 }
 
+// Simulated HTTP(S) device on 80/443 (components/http_sim). Started once the station has an
+// address or the soft-AP is up (at most WIFI_SETTLE_MS): nobody can connect before that, and
+// its first routes.json read (16 KB SD bounce buffer, 6 KB init stack) would otherwise land on
+// the Wi-Fi association, the lowest point of the internal heap.
+static void http_sim_start_when_online(void)
+{
+    for (int ms = 0; ms < WIFI_SETTLE_MS; ms += 200) {
+        wifi_mgr_status_t w;
+        wifi_manager_get_status(&w);
+        if (w.sta_connected || w.ap_active) {
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(200));
+    }
+    ESP_LOGI(TAG, "network up; internal free %u min %u", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL));
+    const http_sim_init_t hs = { .reserved_ports = { HTTP_SERVER_PORT, FTP_PORT } };
+    const int err = http_sim_start(&hs);
+    if (err != 0) {
+        ESP_LOGW(TAG, "HTTP simulator: %d (see GET /api/sim/http)", err);
+    }
+}
+
 void app_main(void)
 {
     board_power_init();
@@ -148,15 +172,16 @@ void app_main(void)
     ESP_ERROR_CHECK(mcp_tools_register_core());
     ESP_ERROR_CHECK(mcp_tools_register_sd());
     ESP_ERROR_CHECK(mcp_tools_register_display());
+    ESP_ERROR_CHECK(mcp_tools_register_http_sim());
     ESP_ERROR_CHECK(mcp_server_register_http());
     ESP_ERROR_CHECK(http_server_start());
     err = ftp_server_start();
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "FTP server: %s", esp_err_to_name(err));
     }
-
     ESP_ERROR_CHECK(board_buttons_start(on_button));
     boot_reset_watch();
+    http_sim_start_when_online();
 
     ESP_LOGI(TAG, "started; internal free %u min %u, PSRAM free %u",
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),

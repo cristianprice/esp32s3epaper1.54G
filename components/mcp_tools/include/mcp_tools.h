@@ -31,6 +31,10 @@ esp_err_t mcp_tools_register_sd(void);
 // display_status, display_set_image, display_get_image, display_draw, display_clear,
 // display_show_status (mcp_display.c).
 esp_err_t mcp_tools_register_display(void);
+// http_sim_status, http_sim_select_profile, http_sim_list_routes, http_sim_set_route,
+// http_sim_remove_route, http_sim_save, http_sim_discard, http_sim_configure,
+// http_sim_tls_info, http_sim_test (mcp_http_sim.c).
+esp_err_t mcp_tools_register_http_sim(void);
 
 #ifdef __cplusplus
 }

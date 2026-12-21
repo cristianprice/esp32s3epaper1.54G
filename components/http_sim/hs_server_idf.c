@@ -16,6 +16,7 @@
 #include "esp_heap_caps.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/idf_additions.h"
 #include "freertos/queue.h"
@@ -41,6 +42,15 @@ static const char *TAG = "http_sim";
 #define HS_TLS_TASK_STACK 8192     // internal: key generation + NVS
 #define HS_STOP_WAIT_MS   10000
 #define HS_INIT_STACK     6144     // internal, one-shot: first profile load + NVS read
+// Connections. LRU purge is off: with it, esp_http_server spins on the listening socket while
+// every session is busy (delay_ms, big downloads) and may close a just-accepted connection
+// before its request is read (client sees a reset). Without it, extra connections wait in the
+// TCP backlog until a session frees; the reaper below frees idle keep-alive sessions so they
+// cannot block waiting clients.
+#define HS_SLOTS          4        // >= HS_HTTP_SOCKETS, HS_HTTPS_SOCKETS
+#define HS_IDLE_FULL_MS   2000     // all sessions used: close those idle this long
+#define HS_IDLE_MAX_MS    30000    // close any session idle this long
+#define HS_TLS_IP_WAIT_MS 30000    // at boot, wait this long for an IP (it goes into the certificate SANs)
 
 typedef struct {
     const char *name;
@@ -52,6 +62,8 @@ typedef struct {
     char error[160];
     hs_pem_pair_t pair;      // HTTPS: must outlive the server (parsed per handshake)
     bool pending;            // HTTPS: identity task running
+    uint16_t max_sessions;
+    struct { int fd; int64_t last_ms; int busy; } slot[HS_SLOTS];   // per-connection activity (reaper)
 } listener_t;
 
 typedef struct {
@@ -59,8 +71,79 @@ typedef struct {
     listener_t *l;
 } job_t;
 
-static listener_t s_http = {.name = "HTTP"}, s_https = {.name = "HTTPS", .tls = true};
+static listener_t s_http = {.name = "HTTP", .max_sessions = HS_HTTP_SOCKETS},
+                  s_https = {.name = "HTTPS", .tls = true, .max_sessions = HS_HTTPS_SOCKETS};
 static SemaphoreHandle_t s_lock;     // listener state
+static portMUX_TYPE s_slot_mux = portMUX_INITIALIZER_UNLOCKED;
+
+// Records activity on a connection: busy +1 when a request starts, -1 when it is answered.
+static void slot_touch(listener_t *l, int fd, int busy_delta)
+{
+    const int64_t now = hs_now_ms();
+    taskENTER_CRITICAL(&s_slot_mux);
+    int free_i = -1, i;
+    for (i = 0; i < HS_SLOTS && l->slot[i].fd != fd; i++) {
+        if (free_i < 0 && l->slot[i].fd < 0) free_i = i;
+    }
+    if (i == HS_SLOTS && free_i >= 0) {
+        i = free_i;
+        l->slot[i].fd = fd;
+        l->slot[i].busy = 0;
+    }
+    if (i < HS_SLOTS) {
+        l->slot[i].last_ms = now;
+        l->slot[i].busy += busy_delta;
+        if (l->slot[i].busy < 0) l->slot[i].busy = 0;
+    }
+    taskEXIT_CRITICAL(&s_slot_mux);
+}
+
+// Caller holds s_lock. Closes idle sessions: after HS_IDLE_MAX_MS, or after HS_IDLE_FULL_MS
+// when every session is in use (someone may be waiting in the backlog).
+static void reap_listener(listener_t *l)
+{
+    if (!l->h) return;
+    size_t n = HS_SLOTS;
+    int fds[HS_SLOTS];
+    if (httpd_get_client_list(l->h, &n, fds) != ESP_OK) return;
+    const int64_t now = hs_now_ms();
+    int close_fd[HS_SLOTS], nclose = 0;
+    taskENTER_CRITICAL(&s_slot_mux);
+    for (int i = 0; i < HS_SLOTS; i++) {            // forget closed connections
+        bool open = false;
+        for (size_t k = 0; k < n; k++) open |= fds[k] == l->slot[i].fd;
+        if (!open) l->slot[i].fd = -1;
+    }
+    for (size_t k = 0; k < n; k++) {                  // new connections (no request yet)
+        int i, free_i = -1;
+        for (i = 0; i < HS_SLOTS && l->slot[i].fd != fds[k]; i++) {
+            if (free_i < 0 && l->slot[i].fd < 0) free_i = i;
+        }
+        if (i == HS_SLOTS && free_i >= 0) {
+            l->slot[free_i].fd = fds[k];
+            l->slot[free_i].last_ms = now;
+            l->slot[free_i].busy = 0;
+        }
+    }
+    const int64_t limit = n >= l->max_sessions ? HS_IDLE_FULL_MS : HS_IDLE_MAX_MS;
+    for (int i = 0; i < HS_SLOTS; i++) {
+        if (l->slot[i].fd >= 0 && l->slot[i].busy == 0 && now - l->slot[i].last_ms >= limit) {
+            close_fd[nclose++] = l->slot[i].fd;
+            l->slot[i].last_ms = now;                 // do not ask twice
+        }
+    }
+    taskEXIT_CRITICAL(&s_slot_mux);
+    for (int i = 0; i < nclose; i++) httpd_sess_trigger_close(l->h, close_fd[i]);
+}
+
+static void reap_cb(void *arg)
+{
+    (void)arg;
+    if (xSemaphoreTake(s_lock, 0) != pdTRUE) return;
+    reap_listener(&s_http);
+    reap_listener(&s_https);
+    xSemaphoreGive(s_lock);
+}
 static QueueHandle_t s_jobs;
 static atomic_int s_https_gen;
 static bool s_started;
@@ -130,7 +213,9 @@ static void serve_job(const job_t *job)
         hs_request_t r = {http_method_str((enum http_method)req->method), req->uri, has_ae ? ae : NULL};
         hs_serve(&r, &sink, &close);
     }
-    if (close) httpd_sess_trigger_close(req->handle, httpd_req_to_sockfd(req));
+    const int fd = httpd_req_to_sockfd(req);
+    if (close) httpd_sess_trigger_close(req->handle, fd);
+    slot_touch(job->l, fd, -1);
     httpd_req_async_handler_complete(req);
 }
 
@@ -157,8 +242,12 @@ static esp_err_t on_request(httpd_req_t *req)
 {
     listener_t *l = req->user_ctx;
     if (!atomic_load(&l->active)) return refuse(req, l, 503);
+    slot_touch(l, httpd_req_to_sockfd(req), +1);
     httpd_req_t *copy = NULL;
-    if (httpd_req_async_handler_begin(req, &copy) != ESP_OK) return refuse(req, l, 503);
+    if (httpd_req_async_handler_begin(req, &copy) != ESP_OK) {
+        slot_touch(l, httpd_req_to_sockfd(req), -1);
+        return refuse(req, l, 503);
+    }
     job_t job = {copy, l};
     atomic_fetch_add(&l->inflight, 1);
     if (xQueueSend(s_jobs, &job, 0) != pdTRUE) {
@@ -167,6 +256,7 @@ static esp_err_t on_request(httpd_req_t *req)
         hs_sink_t sink = {sink_send, NULL, &ctx};
         hs_serve_status(503, true, &sink);
         httpd_sess_trigger_close(copy->handle, httpd_req_to_sockfd(copy));
+        slot_touch(l, httpd_req_to_sockfd(copy), -1);
         httpd_req_async_handler_complete(copy);
     }
     return ESP_OK;
@@ -179,7 +269,8 @@ static void base_config(httpd_config_t *c, uint16_t port, uint16_t ctrl, uint16_
     c->max_open_sockets = sockets;
     c->max_uri_handlers = 1;
     c->uri_match_fn = httpd_uri_match_wildcard;
-    c->lru_purge_enable = true;          // async (busy) sessions are never purged
+    c->lru_purge_enable = false;         // see HS_IDLE_FULL_MS: waiting clients queue in the backlog
+    c->backlog_conn = 8;
     c->recv_wait_timeout = 5;
     c->send_wait_timeout = 5;
     c->stack_size = stack;
@@ -323,7 +414,44 @@ static void https_task(void *arg)
     vTaskDelete(NULL);
 }
 
-// Caller holds s_lock. Starts the identity task, which starts the listener.
+// Caller holds s_lock. Creates the identity task, which starts the listener.
+static int create_tls_task(tls_job_t *job)
+{
+    if (xTaskCreate(https_task, "hs_tls", HS_TLS_TASK_STACK, job, tskIDLE_PRIORITY + 3, NULL) != pdPASS) {
+        free(job);
+        s_https.pending = false;
+        snprintf(s_https.error, sizeof(s_https.error), "cannot start the HTTPS identity task (no memory)");
+        return HS_ERR_NO_MEM;
+    }
+    return HS_OK;
+}
+
+// At boot http_sim starts before Wi-Fi has an address. The identity task is created only once
+// there is one (or after HS_TLS_IP_WAIT_MS): a new device certificate gets the IP SAN, and its
+// 8 KB internal stack does not overlap the Wi-Fi start-up (the lowest point of the heap).
+static esp_timer_handle_t s_ip_timer;
+static tls_job_t *s_ip_job;
+static int64_t s_ip_since;
+
+static void ip_wait_cb(void *arg)
+{
+    (void)arg;
+    uint8_t ip[4];
+    if (xSemaphoreTake(s_lock, 0) != pdTRUE) return;    // busy (a listener stopping): next tick
+    if (s_ip_job && atomic_load(&s_https_gen) != s_ip_job->gen) {
+        free(s_ip_job);                                   // superseded or stopped
+        s_ip_job = NULL;
+    } else if (s_ip_job && (hs_net_ipv4(ip) || hs_now_ms() - s_ip_since >= HS_TLS_IP_WAIT_MS)) {
+        tls_job_t *job = s_ip_job;
+        s_ip_job = NULL;
+        s_https.error[0] = 0;
+        create_tls_task(job);
+    }
+    if (!s_ip_job) esp_timer_stop(s_ip_timer);
+    xSemaphoreGive(s_lock);
+}
+
+// Caller holds s_lock. Starts the identity task (now, or once there is an IP address).
 static int start_https(uint16_t port, bool regenerate)
 {
     tls_job_t *job = malloc(sizeof(*job));
@@ -333,12 +461,18 @@ static int start_https(uint16_t port, bool regenerate)
     s_https.port = port;
     s_https.pending = true;
     s_https.error[0] = 0;
-    if (xTaskCreate(https_task, "hs_tls", HS_TLS_TASK_STACK, job, tskIDLE_PRIORITY + 3, NULL) != pdPASS) {
-        free(job);
-        s_https.pending = false;
-        snprintf(s_https.error, sizeof(s_https.error), "cannot start the HTTPS identity task (no memory)");
-        return HS_ERR_NO_MEM;
+    uint8_t ip[4];
+    if (hs_net_ipv4(ip)) return create_tls_task(job);
+    if (!s_ip_timer) {
+        const esp_timer_create_args_t a = {.callback = ip_wait_cb, .name = "hs_ipwait"};
+        if (esp_timer_create(&a, &s_ip_timer) != ESP_OK) return create_tls_task(job);
     }
+    free(s_ip_job);                                       // an older deferred job is superseded
+    s_ip_job = job;
+    s_ip_since = hs_now_ms();
+    snprintf(s_https.error, sizeof(s_https.error), "waiting for an IP address");
+    esp_timer_stop(s_ip_timer);
+    esp_timer_start_periodic(s_ip_timer, 500 * 1000);
     return HS_OK;
 }
 
@@ -492,6 +626,10 @@ int http_sim_start(const http_sim_init_t *init)
     esp_event_handler_register(ESP_HTTPS_SERVER_EVENT, HTTPS_SERVER_EVENT_ERROR, on_https_event, NULL);
 #endif
     sd_service_on_event(on_sd_event, NULL);
+    for (int i = 0; i < HS_SLOTS; i++) s_http.slot[i].fd = s_https.slot[i].fd = -1;
+    static esp_timer_handle_t reaper;
+    const esp_timer_create_args_t ra = {.callback = reap_cb, .name = "hs_reap"};
+    if (esp_timer_create(&ra, &reaper) == ESP_OK) esp_timer_start_periodic(reaper, 1000 * 1000);
     s_started = true;
     http_sim_config_t c;
     http_sim_get_config(&c);
@@ -502,6 +640,11 @@ int http_sim_start(const http_sim_init_t *init)
     xSemaphoreGive(s_lock);
     if (e != HS_OK) ESP_LOGE(TAG, "%s", err);
     return e;
+}
+
+bool http_sim_started(void)
+{
+    return s_started;
 }
 
 void http_sim_stop(void)

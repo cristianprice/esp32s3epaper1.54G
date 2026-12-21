@@ -3,10 +3,26 @@
 `components/http_sim` is the HTTP(S) device simulator from PLAN §13.2. It serves a simulated
 site from `/sdcard/http/<profile>/` on its own listeners: HTTP on port 80 and HTTPS on port 443.
 
-It was built on the parallel host-only track:
-- host-tested (ASan/UBSan, `test/host/http_sim`);
-- build-checked for the device with `pio run`;
-- **not flashed and not run on the board yet**.
+It was built on the parallel host-only track (host-tested with ASan/UBSan in `test/host/http_sim`,
+build-checked) and **integrated in Phase 12** on `main`: wired into `main.c`, REST, MCP and the
+web app, and tested on the board (see README "HTTP(S) simulator"). Changes made during the
+integration, which this file's sections below predate:
+- `main.c` calls `http_sim_start()` once the station has an address or the soft-AP is up
+  (at most 25 s), not right after the 8080 server: nobody can connect earlier, and the first
+  `routes.json` load no longer lands on the Wi-Fi start-up peak of the internal heap.
+- `http_sim_started()` tells REST/MCP whether the management API may be used (503 before).
+- The HTTPS identity task is created only once there is an IP address (or after 30 s), so a
+  new device certificate gets the IP SAN; at boot before this the AP's 192.168.4.1 was used.
+- LRU purge is off. With it, esp_http_server spins on the listening socket while every
+  session is busy, and may close a just-accepted connection before its request is read
+  (resets). Now extra connections wait in the TCP backlog (`backlog_conn` 8) and a 1 s
+  reaper closes idle keep-alive sessions (2 s idle when all sessions are used, 30 s otherwise).
+- Small reads (`routes.json`, PEM) go through a short internal buffer (`port_idf.c`), and
+  `sd_service` allocates its 16 KB bounce buffer on the first PSRAM I/O instead of every open.
+- On the board: PSRAM listener/worker stacks work with mbedTLS (no fallback needed); stack
+  marks: `hs_init` 2.1 KB free of 6 KB, `hs_tls` 2.0 KB free of 8 KB, HTTPS listener 6.9 KB
+  free of 10 KB after RSA-2048 handshakes, 8080 httpd 2.1 KB free of 7 KB after profile
+  switches.
 
 This file lists everything the integrating (board-owning) agent must add.
 

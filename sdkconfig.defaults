@@ -65,3 +65,6 @@ CONFIG_LWIP_SNTP_UPDATE_DELAY=3600000
 
 # Image pipeline: libpng allocates from PSRAM
 CONFIG_LIBPNG_PREFER_PSRAM=y
+
+# Simulated HTTPS on 443 (http_sim): esp_https_server + esp-tls server support
+CONFIG_ESP_HTTPS_SERVER_ENABLE=y

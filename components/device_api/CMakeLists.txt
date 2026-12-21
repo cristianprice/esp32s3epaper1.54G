@@ -1,5 +1,5 @@
-idf_component_register(SRCS "device_api.c" "rest.c" "sd_api.c" "ftp_api.c" "mem_api.c" "display_api.c"
+idf_component_register(SRCS "device_api.c" "rest.c" "sd_api.c" "ftp_api.c" "mem_api.c" "display_api.c" "http_sim_api.c"
                        INCLUDE_DIRS "include"
                        REQUIRES json display_svc
-                       PRIV_REQUIRES http_server wifi_manager net_services sensors sys_info power sd_service ftp_server
-                                     image_codec esp_app_format esp_timer esp_psram spi_flash esp_hw_support heap)
+                       PRIV_REQUIRES http_server wifi_manager net_services sensors sys_info power sd_service ftp_server http_sim
+                                     image_codec esp_app_format esp_timer esp_psram spi_flash esp_hw_support heap lwip)

@@ -53,8 +53,9 @@ static TaskHandle_t s_probe_task;
 static bool s_held_unmounted;            // unmounted on request: no auto-mount until the card is swapped
 static volatile bool s_shutdown;          // power-off: no new opens, I/O fails, no remount
 #define BOUNCE_LEN (16 * 1024)
-// Internal DMA bounce for PSRAM transfer buffers: allocated while any file is open, freed
-// when the last one closes, so it costs no internal RAM at idle.
+// Internal DMA bounce for PSRAM transfer buffers: allocated by the first read or write of a
+// PSRAM buffer while files are open, freed when the last file closes, so it costs no internal
+// RAM at idle, nor for files only read into internal buffers (small config files).
 static uint8_t *s_bounce;
 static SemaphoreHandle_t s_bounce_mtx;
 
@@ -959,9 +960,7 @@ esp_err_t sd_open(const char *vpath, sd_open_mode_t mode, sd_file_t **out)
     }
     if (err == ESP_OK) {
         f->write = mode != SD_OPEN_READ;
-        if (s_open++ == 0 && s_bounce == NULL) {
-            s_bounce = heap_caps_aligned_alloc(64, BOUNCE_LEN, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
-        }
+        s_open++;
         *out = f;
     } else {
         heap_caps_free(f);
@@ -981,9 +980,20 @@ static bool io_failed(FRESULT fr, esp_err_t *err)
 // PSRAM buffers go through the shared internal DMA bounce buffer in BOUNCE_LEN pieces, one
 // card command per piece (the SDMMC driver's own bounce path uses 8 KB commands). Internal
 // buffers go straight through.
+// Without the bounce buffer (no memory) PSRAM I/O goes through the driver's own bounce path.
 static bool needs_bounce(const void *buf)
 {
-    return s_bounce != NULL && !esp_ptr_internal(buf);
+    if (esp_ptr_internal(buf)) {
+        return false;
+    }
+    if (s_bounce == NULL) {
+        LOCK();
+        if (s_bounce == NULL && s_open > 0) {
+            s_bounce = heap_caps_aligned_alloc(64, BOUNCE_LEN, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+        }
+        UNLOCK();
+    }
+    return s_bounce != NULL;
 }
 
 ssize_t sd_read(sd_file_t *f, void *buf, size_t len, esp_err_t *err)
