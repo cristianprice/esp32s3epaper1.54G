@@ -1,0 +1,1 @@
+routes[0].method: must be one of GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS or "*"

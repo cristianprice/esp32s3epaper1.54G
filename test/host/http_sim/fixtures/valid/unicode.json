@@ -1,0 +1,12 @@
+[
+  {
+    "method": "GET",
+    "path": "/caf%C3%A9",
+    "body": "café"
+  },
+  {
+    "method": "GET",
+    "path": "/my%20page",
+    "body": "x"
+  }
+]

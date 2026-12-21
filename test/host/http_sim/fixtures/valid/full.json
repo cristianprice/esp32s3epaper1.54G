@@ -1,0 +1,46 @@
+{
+  "routes": [
+    {
+      "name": "status",
+      "method": "GET",
+      "path": "/api/status",
+      "status": 200,
+      "headers": {
+        "X-Sim": "1",
+        "Cache-Control": "no-store"
+      },
+      "body": "{\"ok\":true}",
+      "content_type": "application/json"
+    },
+    {
+      "method": "POST",
+      "path": "/api/login",
+      "status": 302,
+      "headers": {
+        "Location": "/home"
+      }
+    },
+    {
+      "method": "*",
+      "path": "/cgi-bin/*",
+      "status": 503,
+      "body": "busy",
+      "delay_ms": 250
+    },
+    {
+      "method": "GET",
+      "path": "/firmware.bin",
+      "body_file": "data/fw.bin"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/item",
+      "status": 204
+    },
+    {
+      "method": "GET",
+      "path": "/",
+      "body": "root"
+    }
+  ]
+}

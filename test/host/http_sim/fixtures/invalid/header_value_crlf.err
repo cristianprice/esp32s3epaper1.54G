@@ -1,0 +1,1 @@
+routes[0].headers["X-A"]: value contains a control character

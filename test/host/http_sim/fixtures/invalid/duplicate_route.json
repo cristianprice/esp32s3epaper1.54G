@@ -1,0 +1,1 @@
+{"routes":[{"method":"GET","path":"/a/"},{"method":"POST","path":"/a"},{"method":"GET","path":"//a"}]}

@@ -1,0 +1,2 @@
+[{"method":"GET","path":"/a","headers":{"X-A":"1
+Set-Cookie: a=b"}}]
