@@ -130,7 +130,9 @@ Open `http://simstation-154g.local:8080/` (or `http://<ip>:8080/`; in soft-AP mo
   line, headers and the first 2 KB of the body, computed on the device without the network.
 - **Audio, SNMP:** placeholders; later phases add them.
 
-**Layout:** `app.css` has a few shared primitives instead of per-element margins: `.row` (flex,
+**Layout:** cards flow in CSS columns (masonry, so a tall card leaves no gaps beside it): 3 on
+the Status tab, 2 on the others, 2 below 900 px and 1 below 560 px; wide cards (charts, file
+browser, route table) span all columns. `app.css` has a few shared primitives instead of per-element margins: `.row` (flex,
 centred, wrapping; fields with a label above the control line up on the controls), `.stack`
 (column), `.form-grid` (label | control, one column under 520 px), `.actions` (right-aligned
 buttons), one control height (`--ctl-h`) for inputs, selects and buttons, cards as flex
@@ -870,3 +872,8 @@ when the table has no `ota_0` partition.
   `app.css`, applied to every tab (calibration form, Wi-Fi forms and scan rows, SD file table and
   Services card, Screen options, Simulation tab); `[hidden]` now always hides (the Screen tab
   showed an empty preview box).
+- **Web UI: Status cards in 3 columns, Simulation HTTP card alignment**: CSS-columns card
+  layout on every tab (3 on Status), page width 1180 px; the Simulated site card has the
+  profile label on its own line above select + Activate, HTTP/HTTPS port rows as a small grid
+  with narrow inputs and Apply on its own row, listener URLs on their own line, warnings small
+  and wrapped at `/`; label/value lists wrap long values only when they do not fit.

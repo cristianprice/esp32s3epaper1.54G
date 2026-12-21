@@ -51,6 +51,7 @@ const App = {
       a.classList.toggle("active", a.dataset.id === tab.id));
     const view = document.getElementById("view");
     view.innerHTML = "";
+    view.dataset.tab = tab.id;          // per-tab layout (columns) in app.css
     tab.render(view);
   },
 

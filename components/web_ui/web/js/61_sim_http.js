@@ -12,6 +12,11 @@ function simRouteOnly(r) {
   return o;
 }
 
+// Text with a line-break opportunity after every "/" (paths wrap at separators, not mid-word).
+function simWbr(text) {
+  return String(text).split("/").flatMap((part, i, a) => i < a.length - 1 ? [part + "/", el("wbr")] : [part]);
+}
+
 function simShort(s, n) { s = String(s); return s.length > n ? s.slice(0, n - 1) + "…" : s; }
 
 App.simSection({
@@ -25,7 +30,8 @@ App.simSection({
     const httpsPort = el("input", { type: "number", min: 1, max: 65535 });
     const cfgBtn = el("button", { type: "button" }, "Apply");
     const statusCard = el("section", { class: "card" }, el("h2", {}, "Simulated site", el("small", {}, "/sdcard/http/<profile>")),
-      el("div", { class: "row" }, el("label", {}, "Active profile", profSel), profBtn),
+      el("div", { class: "stack" }, el("span", { class: "muted" }, "Active profile"),
+        el("div", { class: "row" }, profSel, profBtn)),
       statusBody,
       el("div", { class: "form-grid keep" }, el("label", { class: "check" }, httpOn, "HTTP port"), httpPort,
         el("label", { class: "check" }, httpsOn, "HTTPS port"), httpsPort),
@@ -70,10 +76,10 @@ App.simSection({
       const host = location.hostname;
       const url = `${scheme}://${host}${(scheme === "http" ? l.port === 80 : l.port === 443) ? "" : ":" + l.port}/`;
       const parts = [];
-      if (l.running) parts.push(el("span", { class: "ok" }, "listening "), el("a", { href: url, target: "_blank" }, url));
+      if (l.running) parts.push(el("span", { class: "ok" }, "listening"), el("a", { href: url, target: "_blank", class: "url" }, url));
       else if (l.starting) parts.push(el("span", { class: "warn" }, "starting"));
       else parts.push(el("span", { class: "muted" }, "off"));
-      if (l.in_flight) parts.push(` · ${l.in_flight} in flight`);
+      if (l.in_flight) parts.push(el("span", { class: "muted" }, ` · ${l.in_flight} in flight`));
       if (l.error) parts.push(el("div", { class: "err" }, l.error));
       return el("span", {}, parts);
     }
@@ -88,7 +94,7 @@ App.simSection({
       statusBody.replaceChildren(kv([
         ["State", el("span", { class: stateCls }, s.state)],
         ["Error", s.error ? el("span", { class: "err" }, s.error) : undefined],
-        ["Warnings", s.warnings.length ? el("ul", { class: "plain" }, s.warnings.map(w => el("li", { class: "warn" }, w))) : undefined],
+        ["Warnings", s.warnings.length ? el("ul", { class: "warns" }, s.warnings.map(w => el("li", {}, simWbr(w)))) : undefined],
         ["Routes", s.routes],
         ["HTTP", listenerText(s.http, "http")],
         ["HTTPS", listenerText(s.https, "https")],
