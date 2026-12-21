@@ -1,0 +1,3 @@
+SNMPv2-MIB::sysDescr.0 = STRING: Linux host 6.8.0
+SNMPv2-MIB::sysObjectID.0 = OID: NET-SNMP-MIB::netSnmpAgentOIDs.10
+iso.3.6.1.2.1.1.3.0 = Timeticks: (1234) 0:00:12.34
