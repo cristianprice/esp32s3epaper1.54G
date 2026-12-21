@@ -35,8 +35,9 @@ After editing `sdkconfig.defaults`, delete `sdkconfig.esp32s3epaper154g` so the 
 and writes the byte array `components/web_ui/web_assets.c` (git-ignored). PlatformIO runs it
 before every build (`extra_scripts = pre:tools/build_web.py`), rewriting the file only when
 the content changes. With plain ESP-IDF run `python tools/build_web.py` after editing the web
-files. A generated C array is used instead of `EMBED_FILES` because PlatformIO's ESP-IDF
-builder does not regenerate embedded-file objects when the data file changes.
+files. A generated C source is used instead of `EMBED_FILES` by choice: PlatformIO's ESP-IDF
+builder generates embedded-file sources only when they are missing, so a plain C file that
+SCons tracks by content is the safer way to get web edits into every build.
 After a partition-table change, run `pio run -t erase` once before uploading.
 
 ## Ports and URLs
@@ -60,7 +61,8 @@ screen with the SSID and addresses. Anyone in range can join it: use it on a tru
 to the open soft-AP for this boot (the saved network is kept). While in that fallback, and only
 while nobody is connected to the soft-AP, the station is retried every 5 minutes (the AP is
 down for up to 20 s during each try). A station link that drops after it was up gets the same
-20 s fallback.
+20 s fallback (tested on the device: fallback and the 5-minute retry; the lost-link case
+has not been tested with a real router outage yet).
 
 **Forget Wi-Fi with the BOOT button:** press and hold BOOT for 5 s within the first 30 s after
 power-on (or reset). The saved network is erased and the soft-AP starts. BOOT is a strapping
