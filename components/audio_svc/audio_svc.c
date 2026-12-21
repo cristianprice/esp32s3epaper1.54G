@@ -946,8 +946,8 @@ static void pump_output(void)
     }
     au_meter_feed(&s_meter, s_mono, OUT_BLOCK);
     au_mono_to_stereo(s_mono, OUT_BLOCK, s_out);
-    if (s_out_open) {
-        esp_codec_dev_write(s_play_dev, s_out, OUT_BLOCK * 2 * sizeof(int16_t));
+    if (!s_out_open || esp_codec_dev_write(s_play_dev, s_out, OUT_BLOCK * 2 * sizeof(int16_t)) != ESP_CODEC_DEV_OK) {
+        vTaskDelay(pdMS_TO_TICKS(5));   // never spin at this priority
     }
     if (playing) {
         s_play_samples += got;
