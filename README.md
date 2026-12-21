@@ -18,6 +18,7 @@ PlatformIO + ESP-IDF 5.5 firmware for the
 | mDNS `simstation-154g.local` (`_http._tcp`, `_mcp._tcp` on 8080) | works |
 | Time: PCF85063 RTC at boot, SNTP (`pool.ntp.org`), RTC set from SNTP | works |
 | HTTP server on 8080, embedded web app (Status, Wi-Fi tabs; others placeholders) | works |
+| REST API: status, Wi-Fi, sensors (values, history, calibration), display, reboot | works |
 | MCP, SD, FTP, image pipeline, audio, SNMP, simulation | not yet |
 
 ## Build, flash, monitor
@@ -91,6 +92,33 @@ Open `http://simstation-154g.local:8080/` (or `http://<ip>:8080/`; in soft-AP mo
 The server (`http_server`) listens on 8080 with control port 32780 (other httpd instances
 will use other control ports), wildcard URI matching and room for 112 routes. Each service
 registers its own routes with `http_server_register()`. Unknown paths get a JSON 404.
+
+## REST API (port 8080)
+
+JSON in and out; no authentication. Errors are `{"error": "..."}` with a 4xx/5xx status.
+
+| Method and path | Purpose |
+|---|---|
+| `GET /api/status` | Device, chip, firmware, uptime, UTC time and source, memory, battery, sensors, Wi-Fi, display |
+| `GET /api/wifi` | Mode, station (SSID, IP, RSSI, MAC), soft-AP, hostname, URLs |
+| `GET /api/wifi/scan` | Nearby networks (takes ~3 s) |
+| `POST /api/wifi` | `{"ssid","password","persist":true}` joins a network 1 s after the reply; `{"hostname"}` renames |
+| `DELETE /api/wifi` | Forget the saved network, start the open soft-AP |
+| `GET /api/sensors` | Temperature, humidity, age, read counters, calibration |
+| `GET /api/sensors/history?minutes=60&points=240` | `[age_min, temperature_c, humidity_pct]`, oldest first, averaged to `points` |
+| `POST /api/sensors/calibration` | `{"temp_offset_c": -3.5, "rh_offset_pct": 4}` (either may be omitted) |
+| `GET /api/display` | Screen, toolbar contents, refresh state |
+| `POST /api/display/status` | `{"on": true}` / `{"on": false}`; empty body toggles |
+| `POST /api/reboot` | Reboot after 1 s |
+
+Examples:
+
+    curl http://simstation-154g.local:8080/api/status
+    curl "http://simstation-154g.local:8080/api/sensors/history?minutes=1440&points=120"
+    curl -X POST -d '{"ssid":"MyNet","password":"secret123"}' http://192.168.4.1:8080/api/wifi
+    curl -X POST -d '{"temp_offset_c":-3.2}' http://simstation-154g.local:8080/api/sensors/calibration
+
+The station password is never returned by any endpoint.
 
 ## Time
 
@@ -191,6 +219,7 @@ when the table has no `ota_0` partition.
 | `net_services` | Hostname (NVS), mDNS, SNTP, PCF85063 RTC driver, Wi-Fi state to the display |
 | `http_server` | esp_http_server on 8080, route registration API, JSON/body/query helpers, PSRAM cJSON |
 | `web_ui` | The embedded web app (`web/`, bundled by `tools/build_web.py`) served at `/` |
+| `device_api` | Service functions shared by REST and MCP (status, Wi-Fi, sensors, display, reboot) and the REST routes |
 | `src/main.c` | Start-up: NVS, board, services, buttons |
 
 ## Changes
@@ -213,4 +242,5 @@ when the table has no `ota_0` partition.
   holds automatic redraws while Wi-Fi settles and shows the status screen in soft-AP mode;
   BOOT held 5 s after power-on forgets Wi-Fi.
 - **Phase 4**: `http_server` on 8080 with a route registration API; `web_ui` single-page app
-  (Status and Wi-Fi tabs, placeholders for the rest), gzipped at build time.
+  (Status and Wi-Fi tabs, placeholders for the rest), gzipped at build time; `device_api`
+  with the status, Wi-Fi, sensor, display and reboot REST endpoints.

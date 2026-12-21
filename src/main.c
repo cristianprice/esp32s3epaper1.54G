@@ -1,4 +1,5 @@
 #include "board.h"
+#include "device_api.h"
 #include "display_svc.h"
 #include "esp_chip_info.h"
 #include "esp_flash.h"
@@ -8,10 +9,12 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "http_server.h"
 #include "net_services.h"
 #include "nvs_flash.h"
 #include "sensors.h"
 #include "sys_info.h"
+#include "web_ui.h"
 #include "wifi_manager.h"
 
 static const char *TAG = "main";
@@ -120,6 +123,11 @@ void app_main(void)
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "network services: %s", esp_err_to_name(err));
     }
+
+    // Port 8080: each service registers its routes, then the server starts.
+    ESP_ERROR_CHECK(device_api_register_rest());
+    ESP_ERROR_CHECK(web_ui_register());
+    ESP_ERROR_CHECK(http_server_start());
 
     ESP_ERROR_CHECK(board_buttons_start(on_button));
     boot_reset_watch();
