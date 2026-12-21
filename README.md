@@ -19,7 +19,8 @@ PlatformIO + ESP-IDF 5.5 firmware for the
 | Time: PCF85063 RTC at boot, SNTP (`pool.ntp.org`), RTC set from SNTP | works |
 | HTTP server on 8080, embedded web app (Status, Wi-Fi tabs; others placeholders) | works |
 | REST API: status, Wi-Fi, sensors (values, history, calibration), display, reboot | works |
-| MCP, SD, FTP, image pipeline, audio, SNMP, simulation | not yet |
+| MCP server `POST /mcp` (Streamable HTTP, stateless, tools only): system, Wi-Fi, sensor, display tools | works |
+| SD, FTP, image pipeline, audio, SNMP, simulation | not yet |
 
 ## Build, flash, monitor
 
@@ -42,7 +43,7 @@ After a partition-table change, run `pio run -t erase` once before uploading.
 
 | Port | Service | State |
 |---|---|---|
-| TCP 8080 | Web app `/`, REST `/api/*` | works (MCP `/mcp` not yet) |
+| TCP 8080 | Web app `/`, REST `/api/*`, MCP `/mcp` | works |
 | TCP 80 / 443 | Simulated HTTP / HTTPS site | not yet |
 | TCP 21 | FTP (SD card) | not yet |
 | UDP 161 | SNMP v2c/v3 | not yet |
@@ -119,6 +120,46 @@ Examples:
     curl -X POST -d '{"temp_offset_c":-3.2}' http://simstation-154g.local:8080/api/sensors/calibration
 
 The station password is never returned by any endpoint.
+
+## MCP server
+
+`POST http://simstation-154g.local:8080/mcp` (or `http://<ip>:8080/mcp`): MCP Streamable
+HTTP, JSON-RPC 2.0, plain JSON replies (no SSE), stateless, tools only, no authentication.
+Protocol versions 2025-06-18, 2025-03-26 and 2024-11-05. Bodies up to 1 MB are received into
+PSRAM (larger: HTTP 413). Calls run one at a time in the web server task, so a `wifi_scan`
+(about 3 s) briefly holds the web app too.
+
+Client configuration (Claude Code, Claude Desktop and other MCP clients):
+
+```json
+{ "mcpServers": { "simstation": { "type": "http", "url": "http://simstation-154g.local:8080/mcp" } } }
+```
+
+or `claude mcp add --transport http simstation http://simstation-154g.local:8080/mcp`. If the
+client host cannot resolve `.local` names, use the IP shown on the e-paper.
+
+| Tool | Does |
+|---|---|
+| `device_info` | Same as `GET /api/status` |
+| `reboot` | Reboot after 1 s |
+| `wifi_status` | Same as `GET /api/wifi` |
+| `wifi_scan` | Nearby networks |
+| `wifi_configure` | `ssid`, `password`, `persist` (join a network) and/or `hostname` |
+| `wifi_forget` | Forget the network, start the open soft-AP (`confirm: true` required) |
+| `sensor_read` | Temperature, humidity, age |
+| `sensor_history` | `minutes` (1..1440), `points` (2..120): `[age_min, temperature_c, humidity_pct]` |
+| `sensor_set_calibration` | `temp_offset_c`, `rh_offset_pct` |
+| `display_status` | Screen, toolbar contents, refresh state |
+| `display_show_status` | `on` (default true): status page or back to the image |
+
+Quick test with curl:
+
+    curl -s -X POST -H 'Content-Type: application/json' \
+      -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"sensor_read"}}' \
+      http://simstation-154g.local:8080/mcp
+
+Tools live with their service: a component builds a `mcp_tool_t` array and registers it with
+`mcp_tools_register_array()` at boot; handlers call the same `device_api` functions as REST.
 
 ## Time
 
@@ -220,6 +261,8 @@ when the table has no `ota_0` partition.
 | `http_server` | esp_http_server on 8080, route registration API, JSON/body/query helpers, PSRAM cJSON |
 | `web_ui` | The embedded web app (`web/`, bundled by `tools/build_web.py`) served at `/` |
 | `device_api` | Service functions shared by REST and MCP (status, Wi-Fi, sensors, display, reboot) and the REST routes |
+| `mcp_server` | Ported from `esp32_mcp`: JSON-RPC core, tool registry, result builders, PSRAM memory; `/mcp` on the 8080 server |
+| `mcp_tools` | Registration helper and the system, Wi-Fi, sensor and display tools |
 | `src/main.c` | Start-up: NVS, board, services, buttons |
 
 ## Changes
@@ -244,3 +287,5 @@ when the table has no `ota_0` partition.
 - **Phase 4**: `http_server` on 8080 with a route registration API; `web_ui` single-page app
   (Status and Wi-Fi tabs, placeholders for the rest), gzipped at build time; `device_api`
   with the status, Wi-Fi, sensor, display and reboot REST endpoints.
+- **Phase 5**: `mcp_server` ported from `esp32_mcp` (own httpd and `cmd_queue` replaced by
+  `/mcp` routes on the shared server and a mutex, 1 MB body cap); `mcp_tools` with 11 tools.

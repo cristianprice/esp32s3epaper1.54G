@@ -10,6 +10,8 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "http_server.h"
+#include "mcp_server.h"
+#include "mcp_tools.h"
 #include "net_services.h"
 #include "nvs_flash.h"
 #include "sensors.h"
@@ -127,6 +129,8 @@ void app_main(void)
     // Port 8080: each service registers its routes, then the server starts.
     ESP_ERROR_CHECK(device_api_register_rest());
     ESP_ERROR_CHECK(web_ui_register());
+    ESP_ERROR_CHECK(mcp_tools_register_core());
+    ESP_ERROR_CHECK(mcp_server_register_http());
     ESP_ERROR_CHECK(http_server_start());
 
     ESP_ERROR_CHECK(board_buttons_start(on_button));

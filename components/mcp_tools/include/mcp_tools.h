@@ -1,0 +1,31 @@
+// MCP tools of the device.
+//
+// Registration pattern: every service owns its tools. A component defines a static array of
+// mcp_tool_t (name, description, JSON-schema string, handler) and registers it with
+// mcp_tools_register_array() from its own *_register_mcp() function, called from main at boot.
+// Handlers call the same service functions as the REST API (device_api), so web and MCP
+// behave the same.
+//
+// This component registers the system, Wi-Fi, sensor and display tools and sets the
+// server instructions:
+//   device_info, reboot, wifi_status, wifi_scan, wifi_configure, wifi_forget,
+//   sensor_read, sensor_history, sensor_set_calibration, display_status, display_show_status
+#pragma once
+
+#include <stddef.h>
+#include "esp_err.h"
+#include "mcp_server.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// Registers `count` tools; returns the first error (the others are still registered).
+esp_err_t mcp_tools_register_array(const mcp_tool_t *tools, size_t count);
+
+// Instructions text and the core tools listed above.
+esp_err_t mcp_tools_register_core(void);
+
+#ifdef __cplusplus
+}
+#endif

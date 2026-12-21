@@ -1,0 +1,21 @@
+menu "MCP server"
+
+    config MCP_MAX_BODY_KB
+        int "Max request body (KB)"
+        range 16 16384
+        default 1024
+        help
+            Largest JSON-RPC request accepted. Bodies are received straight into PSRAM.
+            Larger requests are rejected with HTTP 413 before allocating.
+
+    config MCP_MAX_TOOLS
+        int "Max registered tools"
+        range 8 256
+        default 128
+
+    config MCP_LOCK_WAIT_MS
+        int "Max wait for the previous MCP request to finish (ms)"
+        range 100 60000
+        default 20000
+
+endmenu
