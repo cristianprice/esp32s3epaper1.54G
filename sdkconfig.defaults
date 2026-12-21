@@ -62,3 +62,6 @@ CONFIG_FATFS_MAX_LFN=255
 
 # SNTP: resync hourly (also forced on every station reconnect by net_services)
 CONFIG_LWIP_SNTP_UPDATE_DELAY=3600000
+
+# Image pipeline: libpng allocates from PSRAM
+CONFIG_LIBPNG_PREFER_PSRAM=y

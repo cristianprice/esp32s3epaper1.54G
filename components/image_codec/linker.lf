@@ -1,0 +1,15 @@
+# esp_new_jpeg puts its colour conversion and IDCT (about 6 KB) in IRAM, which on the ESP32-S3
+# comes out of the internal heap. Internal RAM is the scarce resource here, so that code runs
+# from flash instead (decode time measured in README).
+[sections:img_jpeg_iram]
+entries:
+    .iram1+
+
+[scheme:img_jpeg_iram_to_flash]
+entries:
+    img_jpeg_iram -> flash_text
+
+[mapping:img_esp_new_jpeg]
+archive: libesp_new_jpeg.a
+entries:
+    * (img_jpeg_iram_to_flash)

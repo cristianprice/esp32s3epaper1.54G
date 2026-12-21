@@ -520,6 +520,7 @@ when the table has no `ota_0` partition.
 | `sd_service` | SD card: mount, insert/remove probe, card info, path rules, file I/O, busy locks |
 | `ftp_server` | Passive-mode FTP on 21 over `sd_service`, 2 sessions, NVS settings, read-only mode |
 | `power` | Power-off sequence, deep sleep and wake on PWR, reset reason and wake cause |
+| `image_codec` | JPEG (`espressif/esp_new_jpeg`), PNG (`espressif/libpng`) and BMP decoding, crop/scale/rotate, Floyd-Steinberg or nearest colour to the 4-colour palette, 2bpp packing, PNG encoder for 2bpp frames |
 | `display_svc` | Display task, toolbar, placeholder, status screen, redraw policy, preview render |
 | `sensors` | SHTC3 driver, 10 s sampling cache, 24 h PSRAM history, NVS calibration |
 | `wifi_manager` | Ported from `esp32_mcp`: station or open soft-AP (exclusive), NVS config, 20 s fallback, retry from the fallback, scan |
@@ -588,3 +589,7 @@ when the table has no `ota_0` partition.
   received in an HTTP worker and run in a new `mcp` task (web app stays responsive); refused
   bodies are drained so clients see the reply; 128 Wi-Fi dynamic RX buffers (two concurrent
   uploads no longer stall).
+- **Phase 8: image_codec**: JPEG (`esp_new_jpeg`, baseline, decoder scaling 1/2-1/8), PNG
+  (`libpng`, PSRAM), BMP; crop, box filter, bilinear, rotation, letterbox, Floyd-Steinberg /
+  nearest colour to the 4-colour palette, 2bpp; PNG encoder; JPEG working buffers and code
+  moved out of internal RAM.

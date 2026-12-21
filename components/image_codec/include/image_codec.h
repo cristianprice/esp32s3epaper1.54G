@@ -1,0 +1,112 @@
+// Image pipeline for the 4-colour e-paper: decode JPEG / PNG / BMP, rotate, scale, dither to
+// black/white/yellow/red and pack into the panel's 2bpp frame; and PNG encoding of 2bpp frames
+// (previews, generated images).
+//
+// Decoders:
+//   JPEG  espressif/esp_new_jpeg, baseline only (progressive gets ESP_ERR_NOT_SUPPORTED with a
+//         "re-encode as baseline" message). Decoded with the decoder's own 1/2, 1/4 or 1/8
+//         scaling when the picture is much bigger than the screen, so a 12 MP photo is decoded
+//         at about 500x375 and never needs full-size RGB in memory.
+//   PNG   espressif/libpng (PSRAM allocations), row by row; palette, grey, 16-bit and alpha
+//         (composited over white). Interlaced PNGs need the whole picture in memory (<= 1 MP).
+//   BMP   own code: 24/32-bit and 8-bit (or less) palette, uncompressed, bottom-up or top-down.
+//
+// Pipeline (all buffers in PSRAM): source rows -> crop to the used rectangle -> integer box
+// filter (leaves 1..2x the target size) -> bilinear to the target size -> rotation ->
+// letterbox -> Floyd-Steinberg (or nearest colour) to the palette -> 2bpp.
+//
+// Not thread-safe per call state is local, but the work needs up to a few MB of PSRAM: callers
+// run one image job at a time (display_svc does, in its image task).
+#pragma once
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include "esp_err.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define IMG_AREA_W 200
+#define IMG_AREA_H 190
+
+// Limits (inputs beyond them get ESP_ERR_INVALID_SIZE with a message).
+#define IMG_MAX_FILE_BYTES   (4u * 1024 * 1024)    // JPEG input is decoded from PSRAM whole
+#define IMG_MAX_PIXELS       (50u * 1000 * 1000)   // width x height of a JPEG (decoded scaled down)
+#define IMG_MAX_PIXELS_ROWS  (16u * 1000 * 1000)   // PNG and BMP: every pixel is processed, about
+                                                   // 0.85 us each (8 MP PNG: 6.9 s), so 16 MP is ~14 s
+#define IMG_MAX_DIM          20000
+#define IMG_MAX_DECODED      (2u * 1024 * 1024)    // RGB888 bytes of a JPEG after its scaling
+#define IMG_MAX_INTERLACED   (1000u * 1000)        // pixels of an interlaced PNG
+
+// Palette of the panel as RGB, in epd_color_t order (black, white, yellow, red). Tunable:
+// these are the colours the dither aims at and the colours of the PNG previews.
+#define IMG_PAL_BLACK   0, 0, 0
+#define IMG_PAL_WHITE   255, 255, 255
+#define IMG_PAL_YELLOW  230, 200, 0
+#define IMG_PAL_RED     190, 30, 30
+extern const uint8_t IMG_PALETTE[4][3];
+
+typedef enum { IMG_FIT_FIT, IMG_FIT_FILL, IMG_FIT_STRETCH } img_fit_t;   // letterbox, crop, distort
+typedef enum { IMG_DITHER_FS, IMG_DITHER_NONE } img_dither_t;             // Floyd-Steinberg, nearest
+typedef enum { IMG_FMT_UNKNOWN, IMG_FMT_JPEG, IMG_FMT_PNG, IMG_FMT_BMP } img_format_t;
+
+typedef struct {
+    uint16_t rotate;        // 0, 90, 180, 270 (clockwise)
+    img_fit_t fit;
+    img_dither_t dither;
+} img_opts_t;
+
+#define IMG_OPTS_DEFAULT { .rotate = 0, .fit = IMG_FIT_FIT, .dither = IMG_DITHER_FS }
+
+// Input stream: read() returns bytes read (0 at the end, < 0 on error).
+typedef struct {
+    int (*read)(void *ctx, uint8_t *buf, size_t n);
+    void *ctx;
+    size_t size;            // total bytes if known (0 = unknown)
+    const uint8_t *mem;     // the whole input when it is in memory (no copy for JPEG), else NULL
+} img_reader_t;
+
+typedef struct {
+    img_format_t format;
+    int width, height;      // as stored
+    int decoded_w, decoded_h;  // after the JPEG decoder's scaling (= width/height otherwise)
+    int scale_den;          // JPEG decoder scaling 1, 2, 4, 8
+    uint32_t decode_ms;     // decode + crop/box filter
+    uint32_t total_ms;      // whole render incl. dither and packing
+} img_info_t;
+
+// Reader over a memory buffer (ctx must stay valid while it is used).
+typedef struct {
+    const uint8_t *data;
+    size_t len, pos;
+} img_mem_ctx_t;
+void image_codec_mem_reader(img_reader_t *r, img_mem_ctx_t *ctx, const uint8_t *data, size_t len);
+
+img_format_t image_codec_sniff(const uint8_t *head, size_t n);
+const char *image_codec_format_name(img_format_t f);    // "jpeg", "png", "bmp", "unknown"
+const char *image_codec_fit_name(img_fit_t f);          // "fit", "fill", "stretch"
+const char *image_codec_dither_name(img_dither_t d);    // "floyd-steinberg", "none"
+// Parse option names (NULL or "" keeps *out). false if the name is unknown.
+bool image_codec_parse_fit(const char *s, img_fit_t *out);
+bool image_codec_parse_dither(const char *s, img_dither_t *out);   // "floyd-steinberg"/"fs", "none"/"nearest"
+bool image_codec_valid_rotate(int deg);
+
+// Decodes `in` and renders it into rows y0 .. y0+IMG_AREA_H-1 of the 200-pixel-wide 2bpp frame
+// `fb` (epd_1in54g layout). On error fb is untouched and msg says why:
+//   ESP_ERR_NOT_SUPPORTED  format or variant not supported (progressive JPEG, RLE BMP, ...)
+//   ESP_ERR_INVALID_SIZE   too large (see the limits above)
+//   ESP_ERR_INVALID_ARG    corrupt or truncated data, bad options
+//   ESP_ERR_NO_MEM         out of PSRAM
+esp_err_t image_codec_render(const img_reader_t *in, const img_opts_t *opts, uint8_t *fb, int y0,
+                             img_info_t *info, char *msg, size_t msglen);
+
+// Encodes rows y0 .. y0+h-1 of a 2bpp frame as a 2-bit palette PNG with IMG_PALETTE.
+// *out is PSRAM; free it with image_codec_free().
+esp_err_t image_codec_encode_png(const uint8_t *fb, int y0, int h, uint8_t **out, size_t *len);
+void image_codec_free(void *p);
+
+#ifdef __cplusplus
+}
+#endif
