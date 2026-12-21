@@ -98,8 +98,8 @@ Sizes are from `esp_idf_size` on `firmware.map`:
 
 | | d1609ea (main) | int/audio | delta |
 |---|---|---|---|
-| Image (`Total image size`) | 1,389,909 B | 1,523,953 B | +134,044 B (+9.6 %) |
-| `firmware.bin` | 1,390,064 B | 1,524,112 B | +134,048 B |
+| Image (`Total image size`) | 1,389,909 B | 1,524,225 B | +134,316 B (+9.7 %) |
+| `firmware.bin` | 1,390,064 B | 1,524,384 B | +134,320 B |
 | Static DIRAM (.text+.data+.bss) | 132,355 B | 135,327 B | +2,972 B |
 | of which .bss / .data / .text | 29,480 / 24,320 / 78,555 | 30,440 / 24,992 / 79,895 | +960 / +672 / +1,340 |
 
