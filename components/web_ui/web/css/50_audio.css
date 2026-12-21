@@ -1,0 +1,42 @@
+/* Shared layout primitives (AGENT_BRIEF web UI and card layout rules). Defined here because
+   this branch's app.css does not have them yet (main's af7bc8b has --ctl-h/.stack/.actions,
+   the masonry class is still to come). Drop this block once app.css has them. */
+:root { --ctl-h: 36px; }
+.stack { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.stack > .row { margin-top: 0; }
+.actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; align-items: center; }
+.masonry { grid-column: 1 / -1; columns: 3; column-gap: 16px; }
+.masonry > .card { break-inside: avoid; margin-bottom: 16px; }
+@media (max-width: 900px) { .masonry { columns: 2; } }
+@media (max-width: 560px) { .masonry { columns: 1; } }
+
+/* Audio tab */
+.au button, .au select, .au input[type=number] { height: var(--ctl-h); }
+.au button, .au .acts a { display: inline-flex; align-items: center; justify-content: center; gap: 4px; }
+.au .acts button, .au .acts a { height: 28px; min-width: 32px; padding: 0 6px; text-decoration: none; }
+.au .meter { margin-top: 0; }
+.au .row { margin-top: 0; align-items: flex-end; }
+.au .row > label { flex: 1 1 110px; min-width: 0; }
+.au .row > label.au-narrow { flex: 0 0 auto; }
+.au input[type=number] { width: 96px; }
+.au .row > select { flex: 1 1 auto; width: auto; min-width: 0; }
+.au-ellipsis { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.au .au-status { flex-wrap: nowrap; justify-content: space-between; align-items: baseline; }
+.au-status > .au-ellipsis { flex: 1 1 auto; }
+.au-time { font-size: 26px; font-weight: 600; font-variant-numeric: tabular-nums; flex: none; }
+.au-path { font-weight: 600; }
+.au-num { font-variant-numeric: tabular-nums; white-space: nowrap; text-align: right; }
+.au .au-vol { flex-wrap: nowrap; align-items: center; }
+.au-range { flex: 1 1 auto; min-width: 0; height: var(--ctl-h); }
+.au-vol .au-num { flex: none; min-width: 48px; color: var(--fg); }
+.au-alerts { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 6px 12px; }
+.au-player { width: 100%; }
+.au-list { display: flex; flex-direction: column; min-width: 0; }
+.au-rec { display: grid; grid-template-columns: minmax(0, 1fr) 56px 72px 128px max-content; align-items: center;
+          gap: 8px; padding: 5px 2px; border-bottom: 1px solid var(--line); font-size: 14px; }
+.au-rec.au-head { color: var(--muted); font-size: 12px; }
+.au-date { white-space: nowrap; font-size: 12px; }
+@media (max-width: 620px) {
+  .au-rec { grid-template-columns: minmax(0, 1fr) 48px max-content; }
+  .au-rec .au-size, .au-rec .au-date { display: none; }
+}

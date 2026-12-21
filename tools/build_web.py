@@ -21,6 +21,9 @@ def build(project_dir):
         html = f.read()
     with open(os.path.join(web, "app.css"), encoding="utf-8") as f:
         css = f.read()
+    for path in sorted(glob.glob(os.path.join(web, "css", "*.css"))):  # per-tab styles, after app.css
+        with open(path, encoding="utf-8") as f:
+            css += "/* ---- " + os.path.basename(path) + " ---- */\n" + f.read()
     js_parts = []
     for path in sorted(glob.glob(os.path.join(web, "js", "*.js"))):
         with open(path, encoding="utf-8") as f:
