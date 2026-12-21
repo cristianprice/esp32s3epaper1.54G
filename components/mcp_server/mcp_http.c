@@ -7,10 +7,16 @@
  * DELETE /mcp   200: sessions are stateless, nothing to tear down
  * OPTIONS /mcp  CORS preflight
  *
- * Bodies are received into PSRAM up to CONFIG_MCP_MAX_BODY_KB. Each body is executed under
- * one mutex, so tool calls run strictly one at a time in arrival order. They run in the
- * http_server task (HTTP_SERVER_STACK), so a slow tool (wifi_scan, up to 15 s) also holds
- * the web app and REST requests for that time.
+ * Limits (PSRAM): one body may be up to CONFIG_MCP_MAX_BODY_KB (else 413 and a JSON-RPC
+ * error naming the limit); all bodies being received or executed together may use
+ * CONFIG_MCP_MAX_INFLIGHT_KB (else 503 "device memory busy, retry"). Both are checked from
+ * Content-Length before anything is allocated; a refused body is not stored (see refuse()).
+ *
+ * Small bodies (<= CONFIG_MCP_INLINE_MAX_KB) are received and executed in the http_server
+ * task. Larger ones are received by an http_server async worker (PSRAM stack, no flash
+ * writes there) and executed by the "mcp" task (internal stack, since tools may write NVS),
+ * so the web app keeps answering while a megabyte arrives. Execution is serialised by one
+ * mutex: tool calls run strictly one at a time.
  */
 #include "mcp_internal.h"
 
@@ -21,19 +27,58 @@
 #include "esp_random.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
 #include "freertos/semphr.h"
+#include "freertos/task.h"
 #include "http_server.h"
 #include "sdkconfig.h"
 
 static const char *TAG = "mcp_http";
 
-#define MAX_BODY ((size_t)CONFIG_MCP_MAX_BODY_KB * 1024)
+#define MAX_BODY        ((size_t)CONFIG_MCP_MAX_BODY_KB * 1024)
+#define INFLIGHT_BUDGET ((size_t)CONFIG_MCP_MAX_INFLIGHT_KB * 1024)
+#define INLINE_MAX      ((size_t)CONFIG_MCP_INLINE_MAX_KB * 1024)
 #define RECV_TIMEOUT_RETRIES 5
+#define EXEC_BUSY       ((size_t)-1)
+#define DRAIN_MAX       ((size_t)4 * 1024 * 1024)   // refused bodies up to this are read and dropped
+#define DRAIN_CHUNK     ((size_t)16 * 1024)
 
 static char s_session_id[33];
 static uint32_t s_req_count;
 static SemaphoreHandle_t s_run_mtx;
 static bool s_registered;
+
+static portMUX_TYPE s_budget_mux = portMUX_INITIALIZER_UNLOCKED;
+static size_t s_inflight;        // bytes of request bodies reserved
+
+typedef struct {
+    const char *body;
+    size_t len;
+    char *out;
+    size_t out_len;              // EXEC_BUSY: the run mutex was not obtained
+    SemaphoreHandle_t done;
+} exec_job_t;
+static QueueHandle_t s_exec_q;
+
+static bool budget_take(size_t n, size_t *now)
+{
+    bool ok = false;
+    portENTER_CRITICAL(&s_budget_mux);
+    if (s_inflight + n <= INFLIGHT_BUDGET) {
+        s_inflight += n;
+        ok = true;
+    }
+    *now = s_inflight;
+    portEXIT_CRITICAL(&s_budget_mux);
+    return ok;
+}
+
+static void budget_give(size_t n)
+{
+    portENTER_CRITICAL(&s_budget_mux);
+    s_inflight = s_inflight >= n ? s_inflight - n : 0;
+    portEXIT_CRITICAL(&s_budget_mux);
+}
 
 static void set_common_headers(httpd_req_t *req)
 {
@@ -66,6 +111,39 @@ static esp_err_t send_rpc_error(httpd_req_t *req, const char *status, int code, 
     return err;
 }
 
+/**
+ * Refuses a request without keeping its body. esp_http_server calls handlers only once the
+ * body is arriving (even a client sending "Expect: 100-continue" gives up waiting and sends
+ * it), and closing with unread data resets the connection before the client reads the
+ * answer: so up to DRAIN_MAX bytes are read and dropped; bigger bodies: answer and close.
+ */
+static esp_err_t refuse(httpd_req_t *req, const char *status, int code, const char *msg)
+{
+    size_t left = req->content_len;
+    const bool drain = left <= DRAIN_MAX;
+    if (!drain) {
+        httpd_resp_set_hdr(req, "Connection", "close");
+    }
+    send_rpc_error(req, status, code, msg);
+    if (!drain) {
+        return ESP_FAIL;  /* the connection is closed */
+    }
+    char *buf = mcp_alloc(DRAIN_CHUNK);
+    int timeouts = 0;
+    while (buf && left > 0) {
+        int n = httpd_req_recv(req, buf, left < DRAIN_CHUNK ? left : DRAIN_CHUNK);
+        if (n == HTTPD_SOCK_ERR_TIMEOUT && ++timeouts <= RECV_TIMEOUT_RETRIES) {
+            continue;
+        }
+        if (n <= 0) {
+            break;
+        }
+        left -= (size_t)n;
+    }
+    mcp_free(buf);
+    return left == 0 ? ESP_OK : ESP_FAIL;
+}
+
 /** Receives exactly `len` bytes, tolerating a few socket timeouts. */
 static esp_err_t recv_body(httpd_req_t *req, char *buf, size_t len)
 {
@@ -85,44 +163,80 @@ static esp_err_t recv_body(httpd_req_t *req, char *buf, size_t len)
     return ESP_OK;
 }
 
-static esp_err_t post_mcp(httpd_req_t *req)
+/** Executes one body under the run mutex. false if the mutex was not obtained in time. */
+static bool execute(const char *body, size_t len, char **out, size_t *out_len)
 {
-    uint32_t n = ++s_req_count;
-    size_t len = req->content_len;
+    *out = NULL;
+    *out_len = 0;
+    if (xSemaphoreTake(s_run_mtx, pdMS_TO_TICKS(CONFIG_MCP_LOCK_WAIT_MS)) != pdTRUE) {
+        return false;
+    }
+    mcp_rpc_handle(body, len, out, out_len);
+    xSemaphoreGive(s_run_mtx);
+    return true;
+}
 
-    if (len == 0) {
-        return send_rpc_error(req, "411 Length Required", -32600,
-                              "Request body with Content-Length required");
+static void exec_task(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        exec_job_t *job;
+        if (xQueueReceive(s_exec_q, &job, portMAX_DELAY) == pdTRUE) {
+            if (!execute(job->body, job->len, &job->out, &job->out_len)) {
+                job->out = NULL;
+                job->out_len = EXEC_BUSY;
+            }
+            xSemaphoreGive(job->done);
+        }
     }
-    if (len > MAX_BODY) {
-        char msg[96];
-        snprintf(msg, sizeof(msg), "Request body %u B exceeds the %u B limit", (unsigned)len,
-                 (unsigned)MAX_BODY);
-        return send_rpc_error(req, "413 Payload Too Large", -32600, msg);
-    }
+}
+
+/**
+ * Receives the body (already counted in the budget), executes it and sends the reply.
+ * in_worker: running in an async worker (PSRAM stack), so execution goes to the MCP task.
+ */
+static esp_err_t serve(httpd_req_t *req, bool in_worker)
+{
+    const uint32_t n = ++s_req_count;
+    const size_t len = req->content_len;
+    const int64_t t0 = esp_timer_get_time();
     char *body = mcp_alloc(len + 1);
     if (!body) {
-        return send_rpc_error(req, "503 Service Unavailable", -32603,
-                              "Out of memory receiving request");
+        return refuse(req, "503 Service Unavailable", -32603, "Out of memory receiving request");
     }
-    int64_t t0 = esp_timer_get_time();
     if (recv_body(req, body, len) != ESP_OK) {
         mcp_free(body);
         return ESP_FAIL;  /* closes the socket */
     }
     body[len] = '\0';
-    int64_t t_recv = esp_timer_get_time();
+    const int64_t t_recv = esp_timer_get_time();
 
     char *out = NULL;
     size_t out_len = 0;
-    if (xSemaphoreTake(s_run_mtx, pdMS_TO_TICKS(CONFIG_MCP_LOCK_WAIT_MS)) != pdTRUE) {
-        mcp_free(body);
-        return send_rpc_error(req, "503 Service Unavailable", -32603, "Device busy: previous request still running");
+    bool ran;
+    if (in_worker) {
+        exec_job_t job = {.body = body, .len = len, .done = xSemaphoreCreateBinary()};
+        exec_job_t *jp = &job;
+        if (!job.done) {
+            mcp_free(body);
+            return send_rpc_error(req, "503 Service Unavailable", -32603, "Out of memory");
+        }
+        xQueueSend(s_exec_q, &jp, portMAX_DELAY);
+        xSemaphoreTake(job.done, portMAX_DELAY);
+        vSemaphoreDelete(job.done);
+        ran = job.out_len != EXEC_BUSY;
+        out = job.out;
+        out_len = ran ? job.out_len : 0;
+    } else {
+        ran = execute(body, len, &out, &out_len);
     }
-    mcp_rpc_handle(body, len, &out, &out_len);
-    xSemaphoreGive(s_run_mtx);
     mcp_free(body);
-    int64_t t_exec = esp_timer_get_time();
+    if (!ran) {
+        httpd_resp_set_hdr(req, "Retry-After", "2");
+        return send_rpc_error(req, "503 Service Unavailable", -32603,
+                              "Device busy: previous request still running");
+    }
+    const int64_t t_exec = esp_timer_get_time();
 
     esp_err_t err;
     if (!out) {
@@ -134,12 +248,56 @@ static esp_err_t post_mcp(httpd_req_t *req)
         err = send_json(req, "200 OK", out, out_len);
         mcp_free(out);
     }
-    ESP_LOGI(TAG, "#%lu %u B in -> %u B out (recv %lld, exec %lld, send %lld ms)%s",
+    ESP_LOGI(TAG, "#%lu %u B in -> %u B out (recv %lld, exec %lld, send %lld ms)%s%s",
              (unsigned long)n, (unsigned)len, (unsigned)out_len,
              (long long)(t_recv - t0) / 1000, (long long)(t_exec - t_recv) / 1000,
-             (long long)(esp_timer_get_time() - t_exec) / 1000,
+             (long long)(esp_timer_get_time() - t_exec) / 1000, in_worker ? " [worker]" : "",
              err == ESP_OK ? "" : " SEND FAILED");
     return err;
+}
+
+static esp_err_t serve_async(httpd_req_t *req)
+{
+    const size_t len = req->content_len;
+    const esp_err_t err = serve(req, true);
+    budget_give(len);
+    return err;
+}
+
+static esp_err_t post_mcp(httpd_req_t *req)
+{
+    const size_t len = req->content_len;
+    char msg[136];
+
+    if (len == 0) {
+        return send_rpc_error(req, "411 Length Required", -32600,
+                              "Request body with Content-Length required");
+    }
+    if (len > MAX_BODY) {
+        snprintf(msg, sizeof(msg),
+                 "Request body %u B exceeds the %u KB limit; send large files in chunks (sd_write) or over FTP",
+                 (unsigned)len, (unsigned)CONFIG_MCP_MAX_BODY_KB);
+        return refuse(req, "413 Payload Too Large", -32600, msg);
+    }
+    size_t now;
+    if (!budget_take(len, &now)) {
+        snprintf(msg, sizeof(msg), "device memory busy, retry (%u KB of the %u KB budget for MCP requests in flight is in use)",
+                 (unsigned)(now / 1024), (unsigned)CONFIG_MCP_MAX_INFLIGHT_KB);
+        httpd_resp_set_hdr(req, "Retry-After", "2");
+        return refuse(req, "503 Service Unavailable", -32000, msg);
+    }
+    if (len <= INLINE_MAX) {
+        const esp_err_t err = serve(req, false);
+        budget_give(len);
+        return err;
+    }
+    if (http_try_async(req, serve_async) == ESP_OK) {
+        return ESP_OK;  /* the worker owns the request and its share of the budget now */
+    }
+    budget_give(len);
+    httpd_resp_set_hdr(req, "Retry-After", "2");
+    return refuse(req, "503 Service Unavailable", -32000,
+                  "device busy (every transfer worker is in use), retry");
 }
 
 static esp_err_t get_mcp(httpd_req_t *req)
@@ -175,7 +333,9 @@ esp_err_t mcp_server_register_http(void)
     }
     mcp_mem_init();
     s_run_mtx = xSemaphoreCreateMutex();
-    if (!s_run_mtx) {
+    s_exec_q = xQueueCreate(HTTP_ASYNC_WORKERS, sizeof(exec_job_t *));
+    if (!s_run_mtx || !s_exec_q ||
+        xTaskCreate(exec_task, "mcp", CONFIG_MCP_TASK_STACK, NULL, 5, NULL) != pdPASS) {
         return ESP_ERR_NO_MEM;
     }
     snprintf(s_session_id, sizeof(s_session_id), "%08lx%08lx%08lx%08lx",
@@ -195,7 +355,7 @@ esp_err_t mcp_server_register_http(void)
         }
     }
     s_registered = first == ESP_OK;
-    ESP_LOGI(TAG, "MCP at /mcp: %u tools, body limit %u KB", (unsigned)mcp_registry_count(),
-             (unsigned)CONFIG_MCP_MAX_BODY_KB);
+    ESP_LOGI(TAG, "MCP at /mcp: %u tools, body limit %u KB, %u KB in flight", (unsigned)mcp_registry_count(),
+             (unsigned)CONFIG_MCP_MAX_BODY_KB, (unsigned)CONFIG_MCP_MAX_INFLIGHT_KB);
     return first;
 }

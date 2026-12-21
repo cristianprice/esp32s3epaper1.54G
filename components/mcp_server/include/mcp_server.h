@@ -10,10 +10,14 @@
  * Memory: request bodies, parsed JSON and responses live in PSRAM (see
  * CONFIG_MCP_MAX_BODY_KB), so large calls do not consume internal RAM.
  *
+ * Limits: CONFIG_MCP_MAX_BODY_KB per request (HTTP 413), CONFIG_MCP_MAX_INFLIGHT_KB
+ * for all request bodies at once (HTTP 503 "device memory busy, retry").
+ *
  * Ordering: each HTTP request is executed under one mutex, so requests and the
  * tool calls inside them run strictly one at a time, in arrival order. Tool
- * handlers run in the http_server task and may block for bounded time (e.g.
- * waiting for a Wi-Fi scan), which also holds the web app meanwhile.
+ * handlers of small requests run in the http_server task (holding the web app
+ * meanwhile); requests over CONFIG_MCP_INLINE_MAX_KB run in the "mcp" task. Both
+ * stacks are internal, so handlers may write NVS.
  *
  * Usage (stateless, tools only):
  *   1. register tools with mcp_server_register_tool() (any time; each service
@@ -37,7 +41,7 @@ typedef struct mcp_result mcp_result_t;
 /**
  * @brief Tool implementation.
  *
- * Runs in the http_server task, one call at a time. Build the result with the mcp_result_*()
+ * Runs in the http_server task or the mcp task, one call at a time. Build the result with the mcp_result_*()
  * helpers. Return ESP_OK even for "soft" failures reported with
  * mcp_result_error() (they reach the LLM as `isError: true` so it can fix its
  * call); any other return value is turned into such an error automatically.

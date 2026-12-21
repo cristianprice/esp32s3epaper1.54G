@@ -51,6 +51,9 @@ httpd_handle_t http_server_handle(void);
 // example when a request body was not read to the end).
 typedef esp_err_t (*http_async_fn_t)(httpd_req_t *req);
 esp_err_t http_run_async(httpd_req_t *req, http_async_fn_t fn);
+// Like http_run_async() but sends nothing when it cannot dispatch: ESP_ERR_NOT_FINISHED when
+// every worker is busy, ESP_ERR_NO_MEM; the caller then answers the request itself.
+esp_err_t http_try_async(httpd_req_t *req, http_async_fn_t fn);
 // Busy workers right now (0..HTTP_ASYNC_WORKERS).
 int http_async_busy(void);
 

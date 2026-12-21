@@ -3,10 +3,34 @@ menu "MCP server"
     config MCP_MAX_BODY_KB
         int "Max request body (KB)"
         range 16 16384
-        default 1024
+        default 2048
         help
-            Largest JSON-RPC request accepted. Bodies are received straight into PSRAM.
-            Larger requests are rejected with HTTP 413 before allocating.
+            Largest JSON-RPC request accepted (2 MB: about 1.5 MB of binary data as base64).
+            Bodies are received straight into PSRAM. Larger requests are rejected with
+            HTTP 413 and a JSON-RPC error before anything is allocated.
+
+    config MCP_MAX_INFLIGHT_KB
+        int "Request bodies in flight, all requests together (KB)"
+        range 16 65536
+        default 3072
+        help
+            Budget for the bodies of all MCP requests being received or executed at once.
+            A request whose Content-Length does not fit in what is left gets HTTP 503
+            "device memory busy, retry" (with Retry-After) before anything is allocated.
+
+    config MCP_INLINE_MAX_KB
+        int "Bodies up to this size are handled in the web server task (KB)"
+        range 1 1024
+        default 32
+        help
+            Small requests are received and executed in the http_server task. Larger ones
+            are received by an http_server async worker and executed by the MCP task, so
+            the web app keeps answering while a megabyte arrives.
+
+    config MCP_TASK_STACK
+        int "MCP task stack (bytes, internal RAM: tools may write NVS)"
+        range 4096 16384
+        default 6144
 
     config MCP_MAX_TOOLS
         int "Max registered tools"

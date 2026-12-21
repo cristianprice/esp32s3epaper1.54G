@@ -306,19 +306,31 @@ int http_async_busy(void)
     return s_async_free ? HTTP_ASYNC_WORKERS - (int)uxSemaphoreGetCount(s_async_free) : 0;
 }
 
-esp_err_t http_run_async(httpd_req_t *req, http_async_fn_t fn)
+esp_err_t http_try_async(httpd_req_t *req, http_async_fn_t fn)
 {
     if (s_async_q == NULL || xSemaphoreTake(s_async_free, 0) != pdTRUE) {
-        httpd_resp_set_hdr(req, "Retry-After", "5");
-        return http_send_error(req, "503 Service Unavailable", "%d file transfers already running; retry later",
-                               HTTP_ASYNC_WORKERS);
+        return ESP_ERR_NOT_FINISHED;
     }
     async_job_t job = { .fn = fn };
     if (httpd_req_async_handler_begin(req, &job.req) != ESP_OK) {
         xSemaphoreGive(s_async_free);
-        return http_send_error(req, "503 Service Unavailable", "out of memory");
+        return ESP_ERR_NO_MEM;
     }
     xQueueSend(s_async_q, &job, portMAX_DELAY);  // a free worker exists, so this never blocks long
+    return ESP_OK;
+}
+
+esp_err_t http_run_async(httpd_req_t *req, http_async_fn_t fn)
+{
+    const esp_err_t err = http_try_async(req, fn);
+    if (err == ESP_ERR_NOT_FINISHED) {
+        httpd_resp_set_hdr(req, "Retry-After", "5");
+        return http_send_error(req, "503 Service Unavailable", "%d file transfers already running; retry later",
+                               HTTP_ASYNC_WORKERS);
+    }
+    if (err != ESP_OK) {
+        return http_send_error(req, "503 Service Unavailable", "out of memory");
+    }
     return ESP_OK;
 }
 

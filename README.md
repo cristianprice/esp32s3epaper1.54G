@@ -158,9 +158,28 @@ The station password is never returned by any endpoint.
 
 `POST http://simstation-154g.local:8080/mcp` (or `http://<ip>:8080/mcp`): MCP Streamable
 HTTP, JSON-RPC 2.0, plain JSON replies (no SSE), stateless, tools only, no authentication.
-Protocol versions 2025-06-18, 2025-03-26 and 2024-11-05. Bodies up to 1 MB are received into
-PSRAM (larger: HTTP 413). Calls run one at a time in the web server task, so a `wifi_scan`
-(about 3 s) briefly holds the web app too.
+Protocol versions 2025-06-18, 2025-03-26 and 2024-11-05.
+
+**Request size:** a request may be up to **2 MB** (about 1.5 MB of binary data as base64);
+all MCP requests in flight together may use **3 MB**. Both limits are checked from
+`Content-Length` before anything is allocated, and bodies live in PSRAM:
+
+| Case | Reply |
+|---|---|
+| Body over 2 MB | HTTP 413 + JSON-RPC error `-32600` "Request body N B exceeds the 2048 KB limit; send large files in chunks (sd_write) or over FTP" |
+| Body fits, but the 3 MB budget is used by requests still arriving or running | HTTP 503 + `Retry-After: 2` + JSON-RPC error `-32000` "device memory busy, retry (...)" |
+
+A refused body of up to 4 MB is read and dropped so the client gets the reply (closing the
+connection with unread data would reset it first); a bigger one gets the reply and a close.
+Measured: 1.9 MB request 200 in 2.7 s; 2.1 MB 413; three 1.5 MB requests at once: two 200
+(2.7 and 3.0 s), one 503; internal heap stayed at 172-175 KB free meanwhile (PSRAM went down
+to 3.4 MB free and back).
+
+**Where calls run:** requests up to 32 KB are received and executed in the web server task, so
+a `wifi_scan` (about 3 s) briefly holds the web app. Bigger ones are received by one of the
+two HTTP transfer workers and executed by the `mcp` task (6 KB internal stack, because tools
+may write NVS), so the web app keeps answering while a megabyte arrives. Tool calls still run
+one at a time (one mutex).
 
 Client configuration (Claude Code, Claude Desktop and other MCP clients):
 
@@ -187,7 +206,7 @@ client host cannot resolve `.local` names, use the IP shown on the e-paper.
 | `sd_info` | Card state, capacity, free space, CID |
 | `sd_list` | `path`, `offset`, `limit` (1..1000, default 200) |
 | `sd_read` | `path`, `offset`, `length` (at most 256 KB per call), `encoding` auto/text/base64; returns `data`, `size`, `eof` |
-| `sd_write` | `path`, `data`, `encoding` text/base64, `mode` overwrite/create/append. Large files: chunks of up to ~512 KB of base64, first `overwrite`, then `append` (MCP requests are capped at 1 MB) |
+| `sd_write` | `path`, `data`, `encoding` text/base64, `mode` overwrite/create/append. Large files: chunks of up to ~512 KB of base64, first `overwrite`, then `append` (MCP requests are capped at 2 MB) |
 | `sd_delete`, `sd_mkdir` (`parents`), `sd_move` (`from`, `to`) | As the REST calls |
 | `ftp_status` | Same as `GET /api/ftp` |
 | `ftp_configure` | `enabled`, `read_only`, `pasv_min`, `pasv_max`, `idle_timeout_s` |
@@ -440,6 +459,8 @@ sizeable lives in the 8 MB PSRAM:
   write flash or NVS: the two HTTP transfer workers, the FTP listener and its two session
   tasks (created once at boot), the SD probe and `sys_info`. Tasks that write NVS (display,
   Wi-Fi manager, the httpd task that saves settings) keep internal stacks.
+- **Wi-Fi RX:** 128 dynamic RX buffers (PSRAM). With 64, two uploads at once (two 64 KB TCP
+  windows) ran out of them: two 1.5 MB HTTP uploads took 25-35 s each instead of about 3 s.
 - **Internal only when needed:** a 16 KB DMA bounce buffer for the SD card, allocated while a
   file is open and freed when the last one closes; 16 Wi-Fi static RX buffers with an RX
   block-ack window of 16 (ESP-IDF's minimum with PSRAM; it asks for static buffers >= the
@@ -562,3 +583,8 @@ when the table has no `ota_0` partition.
 - **Version label**: the firmware version is `git describe` of the tree it was built from,
   recomputed on every build (`tools/fw_version.py`); it used to stay at the last CMake
   configure.
+- **MCP: 2 MB request limit, 3 MB in flight**: 413 with a JSON-RPC error naming the limit,
+  503 "device memory busy, retry" when the 3 MB budget is used; requests over 32 KB are
+  received in an HTTP worker and run in a new `mcp` task (web app stays responsive); refused
+  bodies are drained so clients see the reply; 128 Wi-Fi dynamic RX buffers (two concurrent
+  uploads no longer stall).

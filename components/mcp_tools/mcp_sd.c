@@ -318,7 +318,7 @@ static const mcp_tool_t SD_TOOLS[] = {
     { "sd_write",
       "Writes a file. data is text or base64 (encoding). mode overwrite (default; creates the file), "
       "create (fails if it exists) or append. Large files: send chunks of up to ~512 KB of base64, the "
-      "first with mode=overwrite and the rest with mode=append (requests are capped at 1 MB). Folders "
+      "first with mode=overwrite and the rest with mode=append (requests are capped at 2 MB). Folders "
       "must exist (sd_mkdir).",
       "{\"type\":\"object\",\"properties\":{" PATH_PROP ","
       "\"data\":{\"type\":\"string\"},"
