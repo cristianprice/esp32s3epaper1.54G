@@ -232,7 +232,7 @@ in this ESP-IDF build, and the firmware never formats a card.
 
 | Folder | Used by |
 |---|---|
-| `/images` | screen images (Phase 8) |
+| `/images` | screen images: uploads from the web app and MCP, drawings (`draw-<time>.png`) |
 | `/recordings` | audio recordings (Phase 9) |
 | `/snmp` | simulated SNMP datasets (`.snmprec`, `.walk`) (Phase 11) |
 | `/http` | simulated HTTP(S) profiles (Phase 12) |
@@ -253,7 +253,9 @@ timestamp, for ENTITY-MIB later. Free space is counted in the background after e
 
 **Busy files:** `sd_file_lock()` marks a file in use (a recording, the image on screen):
 delete, rename and overwrite (REST, MCP, FTP) are refused (409, FTP `550 File busy`) until it
-is unlocked.
+is unlocked. Locks are also compared in 8.3 form, so a FAT short alias of the same file
+(`/images/MISSIN~1.PNG` for `/images/missing_test_image.png`) is refused too; before this,
+`DELE` of the alias deleted a locked file.
 
 **Transfers:** up- and downloads run in two worker tasks (esp_http_server async requests)
 with 32 KB transfer buffers in PSRAM, so they have no size limit and do not hold the web
@@ -296,7 +298,7 @@ it on a trusted network only.
 - **Paths:** the same rules as REST/MCP (`sd_service`); `CWD ..` works inside the card, a path
   that would leave it gets `553 Invalid path`.
 - **Read-only mode** refuses `STOR`, `APPE`, `DELE`, `MKD`, `RMD` and `RNFR` with `550`.
-- **Busy files** (`sd_file_lock()`, used by the recorder and the screen later) answer
+- **Busy files** (`sd_file_lock()`: the image on the screen, the recorder later) answer
   `550 File busy` to `DELE`, `RNFR`, `STOR` and `APPE`.
 - **Settings** in NVS (namespace `ftp`): enabled (default on), read-only, passive range, idle
   timeout. Change them in the web app (SD card tab, Services), with `POST /api/ftp` or MCP
@@ -369,8 +371,68 @@ The panel is powered only during a refresh and keeps its picture without power.
     `AP <ip>` in soft-AP mode, or `no wifi`;
   - right: battery glyph (4-level fill) and the battery % in 10 % steps, or a plug glyph
     and `USB` on external power.
-- **Image area** (200x190): for now a placeholder with the device name, board name,
-  firmware version and a yellow "no image set" box. The image pipeline comes later.
+- **Image area** (200x190): the current image (below), or a placeholder with the device
+  name, board name, firmware version and a yellow "no image set" box.
+
+**Screen images** (components `image_codec` and `display_svc`):
+
+- **Sources:** a file on the SD card; an upload from the web app; base64 data from MCP. Uploads
+  and MCP data are decoded first and saved to `/images/` only if they decode.
+- **Decoders:** JPEG with Espressif's `esp_new_jpeg` (baseline only; a progressive JPEG gets
+  "progressive JPEG not supported; re-encode as baseline"); PNG with Espressif's `libpng`
+  (`CONFIG_LIBPNG_PREFER_PSRAM`), row by row: palette, grey, 16-bit, and alpha composited
+  over white; interlaced PNGs need the whole picture in memory and are limited to 1 MP (not
+  tested); BMP with own code: 24/32-bit and 1/4/8-bit palette, uncompressed, bottom-up or
+  top-down (RLE and OS/2 BMPs are refused).
+- **Pipeline:** decode, then crop to the used part (fill), box-filter by whole factors, scale
+  bilinearly to the target, rotate (0/90/180/270 clockwise), letterbox in white (fit), dither
+  (Floyd-Steinberg or nearest colour) to black, white, yellow `(230,200,0)` and red
+  `(190,30,30)` (`IMG_PAL_*` in `image_codec.h`; tune them to the panel), pack to 2 bits per
+  pixel. A big JPEG is decoded at 1/2, 1/4 or 1/8 by the decoder itself, so a 12 MP photo is
+  decoded at 504x376 and never needs full-size RGB in memory.
+- **Limits:** JPEG files and uploaded bodies up to 4 MB (the JPEG decoder needs the whole
+  file in PSRAM; some 12 MP camera files are bigger: re-save them smaller or upload through
+  the web app, which scales them first); a JPEG of at most 50 MP, a PNG or BMP of at most 16 MP
+  (every pixel is processed: an 8 MP PNG takes 6.9 s), 20,000 px per side; a decoded JPEG up
+  to 2 MB of RGB. PNG and BMP files on the card stream from it, so their file size does not
+  matter.
+- **Preview:** the device renders the whole screen (toolbar + image) as a 2-bit palette PNG
+  in the panel colours (`GET /api/display/preview`, MCP `display_get_image`); `dry_run` renders
+  a candidate the same way without touching the panel. After the refresh, the preview of the
+  shown image matched its dry run pixel for pixel (12 test images).
+- **State:** the current image (path, rotate, fit, dither; or a colour) is saved in NVS. At
+  boot it is decoded again from the card (8 s after start, after Wi-Fi's start-up; the panel
+  waits) and the frame hash decides: an unchanged screen is not redrawn. A file missing at
+  boot gives the placeholder with a red "image missing" note and the file name.
+- **Busy lock:** the file on screen is locked: deleting, renaming or overwriting it over REST,
+  MCP or FTP gets 409 / `550 File busy` until another image is chosen.
+- **Where the work runs:** decoding, dithering, drawing, PNG encoding and the SD writes of
+  uploads run in the `disp_img` task (16 KB stack in PSRAM: it never writes flash or NVS; the
+  display task saves the settings), one job at a time; callers wait for it. Raw uploads
+  arrive in an HTTP transfer worker; MCP requests over 32 KB in the `mcp` task.
+- **Memory:** every buffer is in PSRAM (the file, the decoded picture, the intermediate image,
+  rows, dither errors, PNG output). `esp_new_jpeg` asks for its working buffers in internal RAM
+  first (`jpeg_calloc_inner`); the linker redirects those calls to PSRAM-first versions
+  (`-Wl,--wrap`), and its colour conversion and IDCT (6 KB of IRAM, which on the S3 is taken
+  from the internal heap) run from flash (`image_codec/linker.lf`). Neither changed the decode
+  time measurably (12 MP: 2080 ms before, 2066 ms after; 320x240: 222 / 215 ms).
+
+Measured (dry runs from the SD card, `GET /api/display` `last_job`; the internal minimum is
+sampled every 2 ms during the job; the job includes the PNG preview encode, about 20 ms):
+
+| Image | Decoded at | Decode + dither | Job | PSRAM peak | Internal free (lowest) |
+|---|---|---|---|---|---|
+| JPEG 4000x3000 (12 MP, 1.6 MB) | 504x376 (1/8) | 2066 ms | 2086 ms | 2.4 MB | 156 KB |
+| JPEG 2400x1800 (1 MB, sent as 1.37 MB of MCP base64, fill) | 600x456 (1/4) | 1126 ms | 3.9 s for the whole MCP call | PSRAM free stayed above 3.4 MB during the call | 173 KB |
+| JPEG 320x240 | 320x240 | 215 ms | 235 ms | 0.5 MB | 156 KB |
+| PNG 3264x2448 (8 MP, streamed row by row) | full | 6872 ms | 6892 ms | 219 KB | 155 KB |
+| PNG 400x300 RGB / RGBA 300x300 | full | 237 / 298 ms | 257 / 317 ms | 177 / 352 KB | 150 KB |
+| BMP 400x300 24-bit / 8-bit | full | 274 / 241 ms | 293 / 260 ms | 128 KB | 150 KB |
+
+The internal heap is not used by the pipeline itself; the dip during these jobs is
+sd_service's 16 KB internal DMA buffer while the file is open. Global minimum since boot
+after all the Phase 8 tests (uploads, 1.4 MB MCP requests, 12 applies with refreshes, FTP):
+122,604 B (173 KB free at rest).
 
 **Status screen** (full screen): device name, Wi-Fi state (station SSID, or `AP <ssid>`),
 IP, the web (`http://<ip>:8080/`), MCP (`http://<ip>:8080/mcp`), FTP and SNMP addresses,
@@ -457,7 +519,7 @@ sizeable lives in the 8 MB PSRAM:
   and any `malloc()` of 4 KB or more (`CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=4096`).
 - **PSRAM task stacks** (`CONFIG_SPIRAM_ALLOW_STACK_EXTERNAL_MEMORY`) for tasks that never
   write flash or NVS: the two HTTP transfer workers, the FTP listener and its two session
-  tasks (created once at boot), the SD probe and `sys_info`. Tasks that write NVS (display,
+  tasks (created once at boot), the SD probe, `sys_info` and the image task `disp_img`. Tasks that write NVS (display,
   Wi-Fi manager, the httpd task that saves settings) keep internal stacks.
 - **Wi-Fi RX:** 128 dynamic RX buffers (PSRAM). With 64, two uploads at once (two 64 KB TCP
   windows) ran out of them: two 1.5 MB HTTP uploads took 25-35 s each instead of about 3 s.
@@ -521,7 +583,7 @@ when the table has no `ota_0` partition.
 | `ftp_server` | Passive-mode FTP on 21 over `sd_service`, 2 sessions, NVS settings, read-only mode |
 | `power` | Power-off sequence, deep sleep and wake on PWR, reset reason and wake cause |
 | `image_codec` | JPEG (`espressif/esp_new_jpeg`), PNG (`espressif/libpng`) and BMP decoding, crop/scale/rotate, Floyd-Steinberg or nearest colour to the 4-colour palette, 2bpp packing, PNG encoder for 2bpp frames |
-| `display_svc` | Display task, toolbar, placeholder, status screen, redraw policy, preview render |
+| `display_svc` | Display task, toolbar, image area (current image from the card, colour or placeholder; NVS; busy lock), status screen, redraw policy, image task (decode, preview, draw, clear) |
 | `sensors` | SHTC3 driver, 10 s sampling cache, 24 h PSRAM history, NVS calibration |
 | `wifi_manager` | Ported from `esp32_mcp`: station or open soft-AP (exclusive), NVS config, 20 s fallback, retry from the fallback, scan |
 | `net_services` | Hostname (NVS), mDNS, SNTP, PCF85063 RTC driver, Wi-Fi state to the display |
@@ -593,3 +655,7 @@ when the table has no `ota_0` partition.
   (`libpng`, PSRAM), BMP; crop, box filter, bilinear, rotation, letterbox, Floyd-Steinberg /
   nearest colour to the 4-colour palette, 2bpp; PNG encoder; JPEG working buffers and code
   moved out of internal RAM.
+- **Phase 8: display image + preview + busy lock**: `display_svc` image area (file, colour or
+  placeholder, saved in NVS, decoded again at boot without a redraw if unchanged, "image
+  missing" note), image task with PSRAM stack, dry-run and screen previews as PNG, drawing,
+  clear, busy lock on the shown file; `sd_service` locks also match 8.3 aliases.

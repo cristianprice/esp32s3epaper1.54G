@@ -222,6 +222,72 @@ static esp_err_t ff_path(const char *vpath, char *out, size_t len, char *norm)
 }
 
 // ---- busy locks ----
+//
+// FATFS accepts a file's 8.3 alias ("/images/MISSIN~1.PNG") as well as its long name
+// ("/images/missing_test_image.png"), and reports the 8.3 name when the alias was used, so
+// the long name cannot be recovered from an alias. Locks are therefore also compared in their
+// 8.3 form, which is the same whichever names a path uses: each existing component becomes
+// its stored short name. s_lock_short (PSRAM) keeps that form for each lock ("" when the card
+// was not mounted at lock time).
+
+static char (*s_lock_short)[SD_VPATH_MAX];
+static int s_lock_count;                    // guarded by s_lock_mux
+
+// 8.3 form of the normalised path v into out (SD_VPATH_MAX); false when the card is not
+// mounted. Components that do not exist are kept as given. Takes LOCK.
+static bool short_path(const char *v, char *out)
+{
+    if (s_mtx == NULL) {
+        return false;
+    }
+    LOCK();
+    if (s_card == NULL || s_gone || s_shutdown) {
+        UNLOCK();
+        return false;
+    }
+    if (strcmp(v, "/") == 0) {
+        UNLOCK();
+        strcpy(out, "/");
+        return true;
+    }
+    FILINFO *fi = heap_caps_malloc(sizeof *fi + SD_ABS_MAX, MALLOC_CAP_SPIRAM);
+    if (fi == NULL) {
+        UNLOCK();
+        return false;
+    }
+    char *ff = (char *)(fi + 1);
+    size_t ol = 0;
+    bool ok = true;
+    out[0] = '\0';
+    for (const char *c = v; *c == '/';) {
+        const char *e = strchr(c + 1, '/');
+        const size_t n = e ? (size_t)(e - c - 1) : strlen(c + 1);
+        // The prefix as given: any mix of long and short names resolves.
+        snprintf(ff, SD_ABS_MAX, "%s%.*s", s_drv, (int)(c + 1 + n - v), v);
+        const char *name = c + 1;
+        size_t nl = n;
+        if (f_stat(ff, fi) == FR_OK) {
+            // Long name used: altname is the 8.3 name. 8.3 name used: fname is.
+            name = fi->altname[0] ? fi->altname : fi->fname;
+            nl = strlen(name);
+        }
+        if (ol + 1 + nl >= SD_VPATH_MAX) {
+            ok = false;
+            break;
+        }
+        out[ol++] = '/';
+        memcpy(out + ol, name, nl);
+        ol += nl;
+        out[ol] = '\0';
+        if (e == NULL) {
+            break;
+        }
+        c = e;
+    }
+    heap_caps_free(fi);
+    UNLOCK();
+    return ok;
+}
 
 static bool lock_matches(const char *locked, const char *v)
 {
@@ -232,16 +298,27 @@ static bool lock_matches(const char *locked, const char *v)
     return strncasecmp(locked, v, n) == 0 && (locked[n] == '\0' || locked[n] == '/');
 }
 
+static bool any_locks(void)
+{
+    portENTER_CRITICAL(&s_lock_mux);
+    const bool any = s_lock_count > 0;
+    portEXIT_CRITICAL(&s_lock_mux);
+    return any;
+}
+
 bool sd_file_busy(const char *vpath, const char **owner)
 {
-    char v[SD_VPATH_MAX];
-    if (normalize(vpath, v, sizeof v, false) != ESP_OK) {
+    char v[SD_VPATH_MAX], sv[SD_VPATH_MAX];
+    if (!any_locks() || normalize(vpath, v, sizeof v, false) != ESP_OK) {
         return false;
     }
+    const bool have_s = s_lock_short != NULL && short_path(v, sv);
     bool busy = false;
     portENTER_CRITICAL(&s_lock_mux);
     for (int i = 0; i < SD_LOCKS_MAX && !busy; i++) {
-        if (s_locks[i].path[0] && lock_matches(s_locks[i].path, v)) {
+        if (s_locks[i].path[0] &&
+            (lock_matches(s_locks[i].path, v) ||
+             (have_s && s_lock_short[i][0] && lock_matches(s_lock_short[i], sv)))) {
             busy = true;
             if (owner) {
                 *owner = s_locks[i].owner;
@@ -254,11 +331,12 @@ bool sd_file_busy(const char *vpath, const char **owner)
 
 esp_err_t sd_file_lock(const char *vpath, const char *owner)
 {
-    char v[SD_VPATH_MAX];
+    char v[SD_VPATH_MAX], sv[SD_VPATH_MAX];
     esp_err_t err = normalize(vpath, v, sizeof v, false);
     if (err != ESP_OK || strcmp(v, "/") == 0) {
         return ESP_ERR_INVALID_ARG;
     }
+    const bool have_s = s_lock_short != NULL && short_path(v, sv);
     err = ESP_ERR_NO_MEM;
     portENTER_CRITICAL(&s_lock_mux);
     int free_slot = -1;
@@ -267,7 +345,8 @@ esp_err_t sd_file_lock(const char *vpath, const char *owner)
             if (free_slot < 0) {
                 free_slot = i;
             }
-        } else if (strcasecmp(s_locks[i].path, v) == 0) {
+        } else if (strcasecmp(s_locks[i].path, v) == 0 ||
+                   (have_s && s_lock_short[i][0] && strcasecmp(s_lock_short[i], sv) == 0)) {
             err = ESP_ERR_INVALID_STATE;
             free_slot = -1;
             break;
@@ -276,6 +355,10 @@ esp_err_t sd_file_lock(const char *vpath, const char *owner)
     if (free_slot >= 0) {
         strcpy(s_locks[free_slot].path, v);
         s_locks[free_slot].owner = owner ? owner : "?";
+        if (s_lock_short) {
+            strcpy(s_lock_short[free_slot], have_s ? sv : "");
+        }
+        s_lock_count++;
         err = ESP_OK;
     }
     portEXIT_CRITICAL(&s_lock_mux);
@@ -284,14 +367,18 @@ esp_err_t sd_file_lock(const char *vpath, const char *owner)
 
 void sd_file_unlock(const char *vpath)
 {
-    char v[SD_VPATH_MAX];
+    char v[SD_VPATH_MAX], sv[SD_VPATH_MAX];
     if (normalize(vpath, v, sizeof v, false) != ESP_OK) {
         return;
     }
+    const bool have_s = s_lock_short != NULL && short_path(v, sv);
     portENTER_CRITICAL(&s_lock_mux);
     for (int i = 0; i < SD_LOCKS_MAX; i++) {
-        if (strcasecmp(s_locks[i].path, v) == 0) {
+        if (s_locks[i].path[0] &&
+            (strcasecmp(s_locks[i].path, v) == 0 ||
+             (have_s && s_lock_short[i][0] && strcasecmp(s_lock_short[i], sv) == 0))) {
             s_locks[i].path[0] = '\0';
+            s_lock_count--;
         }
     }
     portEXIT_CRITICAL(&s_lock_mux);
@@ -636,6 +723,7 @@ esp_err_t sd_service_start(void)
         return ESP_OK;
     }
     s_mtx = xSemaphoreCreateRecursiveMutex();
+    s_lock_short = heap_caps_calloc(SD_LOCKS_MAX, SD_VPATH_MAX, MALLOC_CAP_SPIRAM);
     s_bounce_mtx = xSemaphoreCreateMutex();
     if (s_mtx == NULL || s_bounce_mtx == NULL) {
         return ESP_ERR_NO_MEM;
