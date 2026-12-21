@@ -1,14 +1,17 @@
 /* Shared layout primitives (AGENT_BRIEF web UI and card layout rules). Defined here because
-   this branch's app.css does not have them yet (main's af7bc8b has --ctl-h/.stack/.actions,
-   the masonry class is still to come). Drop this block once app.css has them. */
+   this branch's app.css does not have them yet (main has them since af7bc8b/20ffb3a). Drop
+   this block, except "columns: 3" for the audio tab, once app.css has them. */
 :root { --ctl-h: 36px; }
 .stack { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 .stack > .row { margin-top: 0; }
 .actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; align-items: center; }
-.masonry { grid-column: 1 / -1; columns: 3; column-gap: 16px; }
-.masonry > .card { break-inside: avoid; margin-bottom: 16px; }
-@media (max-width: 900px) { .masonry { columns: 2; } }
-@media (max-width: 560px) { .masonry { columns: 1; } }
+/* Card masonry as in main's 20ffb3a app.css (main > * columns), scoped to this tab. After the
+   merge only the "columns: 3" line is still needed; the rest duplicates app.css. */
+main[data-tab=audio] { display: block; max-width: 1180px; columns: 3; column-gap: 16px; }
+main[data-tab=audio] > * { break-inside: avoid; width: 100%; margin: 0 0 16px; min-width: 0; }
+main[data-tab=audio] > .wide { column-span: all; }
+@media (max-width: 900px) { main[data-tab=audio] { columns: 2; } }
+@media (max-width: 560px) { main[data-tab=audio] { columns: 1; } }
 
 /* Audio tab */
 .au button, .au select, .au input[type=number] { height: var(--ctl-h); }

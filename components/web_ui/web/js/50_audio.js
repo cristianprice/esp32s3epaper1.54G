@@ -165,9 +165,9 @@ class AuPlayer {
 App.tab({
   id: "audio", title: "Audio", order: 50,
   render(view) {
-    // Cards stack in CSS columns (masonry); the recordings list spans the whole width below.
-    const cols = el("div", { class: "masonry" });
-    view.append(cols);
+    // Cards flow in CSS columns (masonry, main[data-tab=audio] in the CSS); the recordings
+    // list is a wide card spanning every column below them.
+    view.dataset.tab = "audio";
     let st = null, prevMode = "", live = null, alertsShown = false, volDragging = false, volTimer = 0;
 
     // ---- recorder ----
@@ -198,7 +198,7 @@ App.tab({
       recBtn.disabled = false;
       poll();
     });
-    cols.append(el("section", { class: "card au" }, el("h2", {}, "Recorder", el("small", {}, "/sdcard/recordings")),
+    view.append(el("section", { class: "card au" }, el("h2", {}, "Recorder", el("small", {}, "/sdcard/recordings")),
       el("div", { class: "stack" },
         el("div", { class: "row" },
           el("label", {}, "Rate", rateSel),
@@ -231,7 +231,7 @@ App.tab({
       clearTimeout(volTimer);
       volTimer = setTimeout(() => auApi("/api/audio/volume", { volume: Number(vol.value) }).catch(e => App.toast(e.message)), 200);
     });
-    cols.append(el("section", { class: "card au" }, el("h2", {}, "Now playing"),
+    view.append(el("section", { class: "card au" }, el("h2", {}, "Now playing"),
       el("div", { class: "stack" },
         el("div", { class: "row au-status" }, npPath, npTime),
         npProg.node,
@@ -243,7 +243,7 @@ App.tab({
     const liveInfo = el("div", { class: "muted" }, "Hear the microphone in this browser (about 0.3 s behind).");
     const liveMeter = auMeter();
     liveBtn.addEventListener("click", () => (live ? stopLive() : startLive(false)));
-    cols.append(el("section", { class: "card au" }, el("h2", {}, "Live listen", el("small", {}, "16 kHz mono")),
+    view.append(el("section", { class: "card au" }, el("h2", {}, "Live listen", el("small", {}, "16 kHz mono")),
       el("div", { class: "stack" }, liveInfo, liveMeter.node, el("div", { class: "actions" }, liveBtn))));
 
     // ---- alerts ----
@@ -272,7 +272,7 @@ App.tab({
       lvl.value = a.beep_level_db;
       lvlVal.textContent = a.beep_level_db + " dB";
     }
-    cols.append(el("section", { class: "card au" }, el("h2", {}, "Alert beeps"),
+    view.append(el("section", { class: "card au" }, el("h2", {}, "Alert beeps"),
       el("div", { class: "stack" }, alertBox,
         el("label", {}, "Beep level (relative to the volume)", el("div", { class: "row au-vol" }, lvl, lvlVal)),
         el("label", {}, "Test pattern", el("div", { class: "row" }, patSel, testBtn)),
@@ -416,12 +416,23 @@ App.tab({
       prevMode = s.mode;
       showLive();
     }
+    // One request at a time: a slow device must not pile up connections (it has 7 sockets).
+    let polling = false;
     async function poll() {
+      polling = true;
       try { show(await auApi("/api/audio")); } catch (e) { recInfo.textContent = e.message; }
+      polling = false;
     }
 
-    this._leave = () => { stopLive(); player.pause(); player.removeAttribute("src"); clearTimeout(volTimer); };
-    App.every(200, poll);
+    this._leave = () => {
+      stopLive();
+      player.pause();
+      player.removeAttribute("src");
+      player.load();                       // drops the stream (it holds one of the device's 2 transfer workers)
+      clearTimeout(volTimer);
+      delete view.dataset.tab;
+    };
+    App.every(200, () => { if (!polling) poll(); });
     loadList();
   },
   leave() { if (this._leave) this._leave(); this._leave = null; },
