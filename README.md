@@ -17,7 +17,8 @@ PlatformIO + ESP-IDF 5.5 firmware for the
 | Wi-Fi: station or open soft-AP, 20 s fallback, periodic retry, BOOT reset | works |
 | mDNS `simstation-154g.local` (`_http._tcp`, `_mcp._tcp` on 8080) | works |
 | Time: PCF85063 RTC at boot, SNTP (`pool.ntp.org`), RTC set from SNTP | works |
-| Web, MCP, SD, FTP, image pipeline, audio, SNMP, simulation | not yet |
+| HTTP server on 8080, embedded web app (Status, Wi-Fi tabs; others placeholders) | works |
+| MCP, SD, FTP, image pipeline, audio, SNMP, simulation | not yet |
 
 ## Build, flash, monitor
 
@@ -26,13 +27,21 @@ PlatformIO + ESP-IDF 5.5 firmware for the
     pio device monitor           # serial log, 115200
 
 After editing `sdkconfig.defaults`, delete `sdkconfig.esp32s3epaper154g` so the defaults apply.
+
+**Web app build:** the page lives in `components/web_ui/web/` (`index.html`, `app.css`,
+`js/*.js`, one file per tab). `tools/build_web.py` inlines CSS and JS into one page, gzips it
+and writes the byte array `components/web_ui/web_assets.c` (git-ignored). PlatformIO runs it
+before every build (`extra_scripts = pre:tools/build_web.py`), rewriting the file only when
+the content changes. With plain ESP-IDF run `python tools/build_web.py` after editing the web
+files. A generated C array is used instead of `EMBED_FILES` because PlatformIO's ESP-IDF
+builder does not regenerate embedded-file objects when the data file changes.
 After a partition-table change, run `pio run -t erase` once before uploading.
 
 ## Ports and URLs
 
 | Port | Service | State |
 |---|---|---|
-| TCP 8080 | Web app `/`, REST `/api/*`, MCP `/mcp` | not yet |
+| TCP 8080 | Web app `/`, REST `/api/*` | works (MCP `/mcp` not yet) |
 | TCP 80 / 443 | Simulated HTTP / HTTPS site | not yet |
 | TCP 21 | FTP (SD card) | not yet |
 | UDP 161 | SNMP v2c/v3 | not yet |
@@ -65,6 +74,23 @@ netif when an interface *starts* and removes it when it stops, so lwIP's `netif-
 on every mode switch (seen on the device: soft-AP index 2, then station index 3). The SNMP
 `ifIndex` will therefore be mapped by interface (1 = station `wlan0`, 2 = soft-AP `ap0`),
 never by the lwIP number.
+
+## Web app
+
+Open `http://simstation-154g.local:8080/` (or `http://<ip>:8080/`; in soft-AP mode
+`http://192.168.4.1:8080/`). A single page (about 8 KB gzipped) that works at phone width:
+
+- **Status:** temperature and humidity with age, a 1 h / 6 h / 24 h chart (inline SVG, one
+  point per minute, history starts at boot), calibration offsets; device, chip, firmware,
+  uptime and UTC time; network; power; memory; display state, "toggle status screen" and
+  reboot.
+- **Wi-Fi:** current connection, scan (click a network to fill its name), connect (saved or
+  until reboot), forget, hostname.
+- **SD card, Screen, Audio, Simulation, SNMP:** placeholders; later phases add them.
+
+The server (`http_server`) listens on 8080 with control port 32780 (other httpd instances
+will use other control ports), wildcard URI matching and room for 112 routes. Each service
+registers its own routes with `http_server_register()`. Unknown paths get a JSON 404.
 
 ## Time
 
@@ -163,6 +189,8 @@ when the table has no `ota_0` partition.
 | `sensors` | SHTC3 driver, 10 s sampling cache, 24 h PSRAM history, NVS calibration |
 | `wifi_manager` | Ported from `esp32_mcp`: station or open soft-AP (exclusive), NVS config, 20 s fallback, retry from the fallback, scan |
 | `net_services` | Hostname (NVS), mDNS, SNTP, PCF85063 RTC driver, Wi-Fi state to the display |
+| `http_server` | esp_http_server on 8080, route registration API, JSON/body/query helpers, PSRAM cJSON |
+| `web_ui` | The embedded web app (`web/`, bundled by `tools/build_web.py`) served at `/` |
 | `src/main.c` | Start-up: NVS, board, services, buttons |
 
 ## Changes
@@ -184,3 +212,5 @@ when the table has no `ota_0` partition.
   after a lost link); `net_services` with hostname, mDNS, SNTP and the PCF85063 RTC; display
   holds automatic redraws while Wi-Fi settles and shows the status screen in soft-AP mode;
   BOOT held 5 s after power-on forgets Wi-Fi.
+- **Phase 4**: `http_server` on 8080 with a route registration API; `web_ui` single-page app
+  (Status and Wi-Fi tabs, placeholders for the rest), gzipped at build time.
