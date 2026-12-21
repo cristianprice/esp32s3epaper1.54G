@@ -5,11 +5,21 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_psram.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "net_services.h"
 #include "nvs_flash.h"
 #include "sensors.h"
 #include "sys_info.h"
+#include "wifi_manager.h"
 
 static const char *TAG = "main";
+
+#define WIFI_SETTLE_MS     25000  // longest wait for STA-with-IP or the fallback AP
+#define BOOT_RESET_HOLD_MS 5000   // BOOT held this long forgets Wi-Fi ...
+#define BOOT_RESET_WINDOW  30000  // ... when the hold starts within this time after boot
+#define BOOT_POLL_MS       100
 
 static void nvs_init(void)
 {
@@ -33,6 +43,50 @@ static void on_button(gpio_num_t button, board_btn_event_t event)
     }
 }
 
+// GPIO0 (BOOT) is a strapping pin: held through a reset it starts the ROM download mode, so
+// "held at power-on" means pressed right after the board starts. A hold of 5 s that starts
+// within the first 30 s after boot forgets the saved network and starts the soft-AP.
+static void boot_reset_poll(void *arg)
+{
+    static int held_ms;
+    esp_timer_handle_t self = *(esp_timer_handle_t *)arg;
+    const int64_t now_ms = esp_timer_get_time() / 1000;
+
+    if (board_button_held(BOARD_BTN_BOOT)) {
+        held_ms += BOOT_POLL_MS;
+        if (held_ms >= BOOT_RESET_HOLD_MS) {
+            ESP_LOGW(TAG, "BOOT held %d s: forgetting Wi-Fi, starting the soft-AP", BOOT_RESET_HOLD_MS / 1000);
+            wifi_manager_forget(0);
+            esp_timer_stop(self);
+        }
+    } else {
+        held_ms = 0;
+        if (now_ms > BOOT_RESET_WINDOW) {
+            esp_timer_stop(self);
+        }
+    }
+}
+
+static void boot_reset_watch(void)
+{
+    static esp_timer_handle_t t;
+    const esp_timer_create_args_t args = { .callback = boot_reset_poll, .arg = &t, .name = "boot_reset" };
+    if (esp_timer_create(&args, &t) == ESP_OK) {
+        esp_timer_start_periodic(t, BOOT_POLL_MS * 1000);
+    }
+}
+
+// BOOT already held when the app starts (pressed during the bootloader): wait up to 5 s.
+static bool boot_held_at_start(void)
+{
+    int ms = 0;
+    while (board_button_held(BOARD_BTN_BOOT) && ms < BOOT_RESET_HOLD_MS) {
+        vTaskDelay(pdMS_TO_TICKS(BOOT_POLL_MS));
+        ms += BOOT_POLL_MS;
+    }
+    return ms >= BOOT_RESET_HOLD_MS;
+}
+
 void app_main(void)
 {
     board_power_init();
@@ -48,6 +102,9 @@ void app_main(void)
 
     ESP_ERROR_CHECK(sys_info_start());
     ESP_ERROR_CHECK(display_svc_start());
+    // One refresh per boot: wait for the final Wi-Fi state before the first automatic redraw.
+    display_svc_hold_for_network(WIFI_SETTLE_MS);
+
     esp_err_t err = board_i2c_init();
     if (err == ESP_OK) {
         err = sensors_start();
@@ -55,7 +112,17 @@ void app_main(void)
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "sensors not started: %s", esp_err_to_name(err));
     }
+
+    ESP_ERROR_CHECK(net_services_init());
+    const bool force_ap = boot_held_at_start();
+    ESP_ERROR_CHECK(wifi_manager_start(force_ap, net_services_on_wifi, NULL));
+    err = net_services_start();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "network services: %s", esp_err_to_name(err));
+    }
+
     ESP_ERROR_CHECK(board_buttons_start(on_button));
+    boot_reset_watch();
 
     ESP_LOGI(TAG, "started; internal free %u min %u, PSRAM free %u",
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),

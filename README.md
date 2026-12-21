@@ -14,7 +14,10 @@ PlatformIO + ESP-IDF 5.5 firmware for the
 | Display service: toolbar, placeholder image area, status screen, redraw policy | works |
 | PWR button: short press toggles the status screen | works |
 | SHTC3 temperature/humidity: 10 s sampling, 24 h history, calibration offsets | works (log only; web/MCP/SNMP later) |
-| Wi-Fi, web, MCP, SD, FTP, image pipeline, audio, SNMP, simulation | not yet |
+| Wi-Fi: station or open soft-AP, 20 s fallback, periodic retry, BOOT reset | works |
+| mDNS `simstation-154g.local` (`_http._tcp`, `_mcp._tcp` on 8080) | works |
+| Time: PCF85063 RTC at boot, SNTP (`pool.ntp.org`), RTC set from SNTP | works |
+| Web, MCP, SD, FTP, image pipeline, audio, SNMP, simulation | not yet |
 
 ## Build, flash, monitor
 
@@ -24,6 +27,51 @@ PlatformIO + ESP-IDF 5.5 firmware for the
 
 After editing `sdkconfig.defaults`, delete `sdkconfig.esp32s3epaper154g` so the defaults apply.
 After a partition-table change, run `pio run -t erase` once before uploading.
+
+## Ports and URLs
+
+| Port | Service | State |
+|---|---|---|
+| TCP 8080 | Web app `/`, REST `/api/*`, MCP `/mcp` | not yet |
+| TCP 80 / 443 | Simulated HTTP / HTTPS site | not yet |
+| TCP 21 | FTP (SD card) | not yet |
+| UDP 161 | SNMP v2c/v3 | not yet |
+| UDP 5353 | mDNS: `simstation-154g.local` | works |
+
+## Wi-Fi
+
+**First boot:** with no saved network the device starts an **open** soft-AP (no password)
+named `SimStation-154G-XXXX`, where `XXXX` is the last 4 hex digits of the station MAC
+(for example `SimStation-154G-7438`). It is at `192.168.4.1`; the e-paper shows the status
+screen with the SSID and addresses. Anyone in range can join it: use it on a trusted site.
+
+**Station:** a saved network is joined at boot. Without an IP after 20 s the device falls back
+to the open soft-AP for this boot (the saved network is kept). While in that fallback, and only
+while nobody is connected to the soft-AP, the station is retried every 5 minutes (the AP is
+down for up to 20 s during each try). A station link that drops after it was up gets the same
+20 s fallback.
+
+**Forget Wi-Fi with the BOOT button:** press and hold BOOT for 5 s within the first 30 s after
+power-on (or reset). The saved network is erased and the soft-AP starts. BOOT is a strapping
+pin, so it must be pressed *after* the board has started: held through a reset it starts the
+ROM download mode instead.
+
+**Hostname:** `simstation-154g` by default (DHCP hostname and mDNS `simstation-154g.local`),
+stored in NVS. mDNS also advertises `_http._tcp` and `_mcp._tcp` on port 8080.
+
+**Interfaces:** both network interfaces (station `WIFI_STA_DEF`, soft-AP `WIFI_AP_DEF`) are
+created at boot and never destroyed, although only one runs at a time. ESP-IDF adds the lwIP
+netif when an interface *starts* and removes it when it stops, so lwIP's `netif->num` grows
+on every mode switch (seen on the device: soft-AP index 2, then station index 3). The SNMP
+`ifIndex` will therefore be mapped by interface (1 = station `wlan0`, 2 = soft-AP `ap0`),
+never by the lwIP number.
+
+## Time
+
+The system clock runs in UTC. At boot it is set from the PCF85063 RTC (I2C 0x51) when the
+RTC's oscillator-stop flag is clear. Once the station has an IP, SNTP (`pool.ntp.org`, hourly)
+takes over, and every sync is written back to the RTC, so the time survives power cycles
+without network.
 
 ## The display
 
@@ -40,13 +88,18 @@ The panel is powered only during a refresh and keeps its picture without power.
 - **Image area** (200x190): for now a placeholder with the device name, board name,
   firmware version and a yellow "no image set" box. The image pipeline comes later.
 
-**Status screen** (full screen): device name, Wi-Fi state (SSID and IP when connected),
-the web, MCP, FTP and SNMP addresses, power source / battery, firmware version. Without
-Wi-Fi it says `Wi-Fi: not connected`.
+**Status screen** (full screen): device name, Wi-Fi state (station SSID, or `AP <ssid>`),
+IP, the web (`http://<ip>:8080/`), MCP (`http://<ip>:8080/mcp`), FTP and SNMP addresses,
+the mDNS hostname (`simstation-154g.local`), "Open network, no password" in soft-AP mode,
+power source / battery, firmware version. Without Wi-Fi it says `Wi-Fi: not connected`.
 
 **When it redraws:** only when the rendered screen differs from what the panel shows. A hash
 of the shown frame is kept in NVS, so a reboot with nothing changed does not redraw.
 
+- Wi-Fi settling: after boot, and whenever the station starts connecting, automatic redraws
+  wait until Wi-Fi reaches a final state (station with an IP, or the soft-AP), at most 25 s.
+  A boot or a reconnect therefore costs one refresh, not "no wifi" followed by the address.
+- Entering soft-AP mode switches to the status screen (automatic, same timing rules).
 - First boot (no hash in NVS): the status screen, 15 s after boot.
 - Toolbar changes (IP, Wi-Fi up/down, battery crossing a 10 % step with 2 % hysteresis,
   checked every 5 min, USB plugged/unplugged): not sooner than 15 s after boot and 60 s after
@@ -60,7 +113,7 @@ of the shown frame is kept in NVS, so a reboot with nothing changed does not red
 |---|---|
 | PWR (GPIO18), short press | Toggle status screen / image screen |
 | PWR, long press | Nothing (logged). The firmware never releases the battery latch (GPIO17) |
-| BOOT (GPIO0) | Nothing yet (later: held at power-on resets Wi-Fi) |
+| BOOT (GPIO0), held 5 s within 30 s of power-on | Forget the saved network, start the soft-AP |
 
 A button held while the board starts (PWR used to power on) is ignored until released.
 
@@ -108,6 +161,8 @@ when the table has no `ota_0` partition.
 | `sys_info` | Battery cache (mV, %, USB), periodic heap log |
 | `display_svc` | Display task, toolbar, placeholder, status screen, redraw policy, preview render |
 | `sensors` | SHTC3 driver, 10 s sampling cache, 24 h PSRAM history, NVS calibration |
+| `wifi_manager` | Ported from `esp32_mcp`: station or open soft-AP (exclusive), NVS config, 20 s fallback, retry from the fallback, scan |
+| `net_services` | Hostname (NVS), mDNS, SNTP, PCF85063 RTC driver, Wi-Fi state to the display |
 | `src/main.c` | Start-up: NVS, board, services, buttons |
 
 ## Changes
@@ -124,3 +179,8 @@ when the table has no `ota_0` partition.
   unavailable after 3 misses, 1-minute averages for 24 h in PSRAM, calibration offsets in
   NVS, ID register. Display: the stored frame hash is cleared before each refresh, so an
   error or reset mid-refresh leads to a redraw instead of a stale "already shown".
+- **Phase 3**: `wifi_manager` ported from `esp32_mcp` (P4/esp_hosted removed, open soft-AP
+  `SimStation-154G-XXXX`, both netifs created at boot, retry from the fallback, fallback also
+  after a lost link); `net_services` with hostname, mDNS, SNTP and the PCF85063 RTC; display
+  holds automatic redraws while Wi-Fi settles and shows the status screen in soft-AP mode;
+  BOOT held 5 s after power-on forgets Wi-Fi.

@@ -36,6 +36,7 @@ static QueueHandle_t s_wake;              // depth 1, latest wins
 static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
 static display_state_t s_state;           // guarded by s_mux
 static bool s_user_pending, s_force_pending;
+static int64_t s_hold_until_us;           // guarded by s_mux; 0 = no network hold
 
 static uint8_t *s_frame;                  // composed screen, PSRAM
 static uint8_t *s_image;                  // image layer (rows TOOLBAR_H..199 used), PSRAM
@@ -59,11 +60,28 @@ static void wake(bool user, bool force)
 void display_svc_set_network(const display_net_t *net)
 {
     portENTER_CRITICAL(&s_mux);
+    const bool enter_ap = net->mode == DISPLAY_NET_AP && s_state.net.mode != DISPLAY_NET_AP;
     s_state.net = *net;
     s_state.net.ssid[sizeof s_state.net.ssid - 1] = '\0';
     s_state.net.ip[sizeof s_state.net.ip - 1] = '\0';
+    s_state.net.host[sizeof s_state.net.host - 1] = '\0';
+    if (net->mode != DISPLAY_NET_NONE) {
+        s_hold_until_us = 0;
+    }
+    if (enter_ap) {
+        // PLAN 5: the status screen (SSID, URLs) is shown while in soft-AP mode. This is an
+        // automatic change, so it still follows the redraw policy.
+        s_state.screen = DISPLAY_SCREEN_STATUS;
+    }
     portEXIT_CRITICAL(&s_mux);
     wake(false, false);
+}
+
+void display_svc_hold_for_network(uint32_t max_ms)
+{
+    portENTER_CRITICAL(&s_mux);
+    s_hold_until_us = esp_timer_get_time() + (int64_t)max_ms * 1000;
+    portEXIT_CRITICAL(&s_mux);
 }
 
 void display_svc_show_status(bool on)
@@ -213,6 +231,15 @@ static void render_status(uint8_t *fb, const model_t *m)
         gfx_text(fb, 2, y, "SNMP", &Font12, EPD_RED, GFX_TRANSPARENT);
         gfx_text(fb, 34, y + 2, s, &Font8, EPD_BLACK, GFX_TRANSPARENT);
         y += 14;
+        if (m->net.host[0]) {
+            snprintf(s, sizeof s, "%.32s.local", m->net.host);
+            gfx_text(fb, 2, y, "Host", &Font12, EPD_RED, GFX_TRANSPARENT);
+            gfx_text(fb, 34, y + 2, s, &Font8, EPD_BLACK, GFX_TRANSPARENT);
+            y += 14;
+        }
+        if (m->net.mode == DISPLAY_NET_AP) {
+            gfx_text(fb, 2, y, "Open network, no password", &Font8, EPD_BLACK, GFX_TRANSPARENT);
+        }
     }
 
     if (m->usb) {
@@ -344,7 +371,9 @@ static void display_task(void *arg)
 
         model_t m;
         bool user, force;
+        int64_t hold_until;
         portENTER_CRITICAL(&s_mux);
+        hold_until = s_hold_until_us;
         s_state.battery_pct = batt_pct;
         s_state.usb = usb;
         m = (model_t){ .screen = s_state.screen, .net = s_state.net, .batt_pct = batt_pct, .usb = usb };
@@ -365,6 +394,9 @@ static void display_task(void *arg)
             int64_t ready = BOOT_SETTLE_US;
             if (last_refresh != 0 && last_refresh + MIN_INTERVAL_US > ready) {
                 ready = last_refresh + MIN_INTERVAL_US;
+            }
+            if (hold_until > ready) {
+                ready = hold_until;  // Wi-Fi still connecting after boot
             }
             if (now < ready || !b.valid) {
                 const int64_t ms = b.valid ? (ready - now) / 1000 + 1 : 1000;
