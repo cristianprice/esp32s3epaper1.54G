@@ -275,6 +275,23 @@ static esp_err_t t_sd_move(const cJSON *args, mcp_result_t *res)
     return ESP_OK;
 }
 
+static esp_err_t t_ftp_status(const cJSON *args, mcp_result_t *res)
+{
+    (void)args;
+    mcp_result_json(res, api_ftp_json());
+    return ESP_OK;
+}
+
+static esp_err_t t_ftp_configure(const cJSON *args, mcp_result_t *res)
+{
+    char msg[160];
+    if (api_ftp_configure(args, msg, sizeof msg) != ESP_OK) {
+        return mcp_result_error(res, "%s", msg);
+    }
+    mcp_result_json(res, api_ftp_json());
+    return ESP_OK;
+}
+
 #define PATH_PROP "\"path\":{\"type\":\"string\",\"description\":\"path on the card, e.g. /images/cat.png\"}"
 
 static const mcp_tool_t SD_TOOLS[] = {
@@ -319,11 +336,25 @@ static const mcp_tool_t SD_TOOLS[] = {
       "{\"type\":\"object\",\"properties\":{\"from\":{\"type\":\"string\"},\"to\":{\"type\":\"string\"}},"
       "\"required\":[\"from\",\"to\"]}",
       t_sd_move },
+    { "ftp_status",
+      "FTP server (port 21, plain FTP, passive mode, no authentication, rooted at the SD card): enabled, "
+      "read-only, passive port range, idle timeout, URL, open sessions with their current transfer, and "
+      "byte/file counters.",
+      "{\"type\":\"object\",\"properties\":{}}", t_ftp_status },
+    { "ftp_configure",
+      "Changes FTP settings (saved; applied at once; disabling closes open sessions). Pass only what changes.",
+      "{\"type\":\"object\",\"properties\":{"
+      "\"enabled\":{\"type\":\"boolean\"},"
+      "\"read_only\":{\"type\":\"boolean\",\"description\":\"refuse STOR, APPE, DELE, MKD, RMD, RNFR\"},"
+      "\"pasv_min\":{\"type\":\"integer\",\"minimum\":1024,\"maximum\":65535},"
+      "\"pasv_max\":{\"type\":\"integer\",\"minimum\":1024,\"maximum\":65535},"
+      "\"idle_timeout_s\":{\"type\":\"integer\",\"minimum\":30,\"maximum\":3600}}}",
+      t_ftp_configure },
 };
 
 esp_err_t mcp_tools_register_sd(void)
 {
     esp_err_t err = mcp_tools_register_array(SD_TOOLS, sizeof SD_TOOLS / sizeof SD_TOOLS[0]);
-    ESP_LOGI(TAG, "%u SD tools registered (%s)", (unsigned)(sizeof SD_TOOLS / sizeof SD_TOOLS[0]), esp_err_to_name(err));
+    ESP_LOGI(TAG, "%u SD and FTP tools registered (%s)", (unsigned)(sizeof SD_TOOLS / sizeof SD_TOOLS[0]), esp_err_to_name(err));
     return err;
 }

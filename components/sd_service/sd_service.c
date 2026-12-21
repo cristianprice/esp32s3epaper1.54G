@@ -9,6 +9,7 @@
 #include "driver/sdmmc_host.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_memory_utils.h"
 #include "esp_timer.h"
 #include "esp_vfs_fat.h"
 #include "ff.h"
@@ -22,6 +23,16 @@ static const char *TAG = "sd";
 #define PROBE_MOUNTED_MS   2000
 #define PROBE_UNMOUNTED_MS 3000
 #define LISTENERS_MAX      4
+// Transfer buffers and FIL objects: PSRAM (default, PSRAM-first rule) or internal DMA RAM.
+// The SDMMC driver bounces non-DMA-capable buffers through its own small internal buffer.
+#ifndef SD_XFER_BUF_INTERNAL
+#define SD_XFER_BUF_INTERNAL 0
+#endif
+#if SD_XFER_BUF_INTERNAL
+#define XFER_CAPS (MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA)
+#else
+#define XFER_CAPS (MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
+#endif
 
 struct sd_file {
     FIL fil;
@@ -38,7 +49,10 @@ static struct { sd_event_cb_t cb; void *arg; } s_listeners[LISTENERS_MAX];
 static struct { char path[SD_VPATH_MAX]; const char *owner; } s_locks[SD_LOCKS_MAX];
 static portMUX_TYPE s_lock_mux = portMUX_INITIALIZER_UNLOCKED;
 static TaskHandle_t s_probe_task;
-static bool s_held_unmounted;             // unmounted on request: no auto-mount until the card is swapped
+static bool s_held_unmounted;
+#define BOUNCE_LEN (16 * 1024)
+static uint8_t *s_bounce;                 // internal DMA bounce for PSRAM transfer buffers
+static SemaphoreHandle_t s_bounce_mtx;             // unmounted on request: no auto-mount until the card is swapped
 
 #define LOCK()   xSemaphoreTakeRecursive(s_mtx, portMAX_DELAY)
 #define UNLOCK() xSemaphoreGiveRecursive(s_mtx)
@@ -608,7 +622,9 @@ esp_err_t sd_service_start(void)
         return ESP_OK;
     }
     s_mtx = xSemaphoreCreateRecursiveMutex();
-    if (s_mtx == NULL) {
+    s_bounce_mtx = xSemaphoreCreateMutex();
+    s_bounce = heap_caps_aligned_alloc(64, BOUNCE_LEN, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+    if (s_mtx == NULL || s_bounce_mtx == NULL) {
         return ESP_ERR_NO_MEM;
     }
     LOCK();
@@ -682,9 +698,9 @@ esp_err_t sd_list(const char *vpath, sd_list_cb_t cb, void *arg)
         UNLOCK();
         return err;
     }
-    FF_DIR *dir = heap_caps_malloc(sizeof(FF_DIR), MALLOC_CAP_INTERNAL);
-    FILINFO *fi = heap_caps_malloc(sizeof(FILINFO), MALLOC_CAP_INTERNAL);
-    sd_entry_t *e = heap_caps_malloc(sizeof(sd_entry_t), MALLOC_CAP_INTERNAL);
+    FF_DIR *dir = heap_caps_malloc(sizeof(FF_DIR), MALLOC_CAP_SPIRAM);
+    FILINFO *fi = heap_caps_malloc(sizeof(FILINFO), MALLOC_CAP_SPIRAM);
+    sd_entry_t *e = heap_caps_malloc(sizeof(sd_entry_t), MALLOC_CAP_SPIRAM);
     if (dir == NULL || fi == NULL || e == NULL) {
         err = ESP_ERR_NO_MEM;
     } else {
@@ -826,8 +842,8 @@ esp_err_t sd_open(const char *vpath, sd_open_mode_t mode, sd_file_t **out)
     }
     sd_file_t *f = NULL;
     if (err == ESP_OK) {
-        // FIL holds a 512 B sector buffer the SDMMC DMA uses: internal RAM.
-        f = heap_caps_calloc(1, sizeof *f, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+        // FIL holds a 512 B sector buffer for partial-sector I/O.
+        f = heap_caps_aligned_calloc(64, 1, sizeof *f, XFER_CAPS);
         err = f ? ESP_OK : ESP_ERR_NO_MEM;
     }
     if (err == ESP_OK) {
@@ -849,36 +865,84 @@ esp_err_t sd_open(const char *vpath, sd_open_mode_t mode, sd_file_t **out)
     return err;
 }
 
+static bool io_failed(FRESULT fr, esp_err_t *err)
+{
+    if (fr != FR_OK && err) {
+        *err = fr_err(fr);
+    }
+    return fr != FR_OK;
+}
+
+// PSRAM buffers go through the shared internal DMA bounce buffer in BOUNCE_LEN pieces: one
+// card command per piece, as fast as an internal buffer (the SDMMC driver's own bounce path
+// splits into 8 KB commands and halves the write speed). Internal buffers go straight through.
+static bool needs_bounce(const void *buf)
+{
+    return s_bounce != NULL && !esp_ptr_internal(buf);
+}
+
 ssize_t sd_read(sd_file_t *f, void *buf, size_t len, esp_err_t *err)
 {
-    UINT br = 0;
-    FRESULT fr = s_gone ? FR_NOT_READY : f_read(&f->fil, buf, len, &br);
-    if (fr != FR_OK) {
-        if (err) {
-            *err = fr_err(fr);
-        }
+    if (s_gone) {
+        io_failed(FR_NOT_READY, err);
         return -1;
     }
-    return (ssize_t)br;
+    UINT br = 0;
+    if (!needs_bounce(buf)) {
+        return io_failed(f_read(&f->fil, buf, len, &br), err) ? -1 : (ssize_t)br;
+    }
+    size_t done = 0;
+    while (done < len) {
+        const size_t n = len - done < BOUNCE_LEN ? len - done : BOUNCE_LEN;
+        xSemaphoreTake(s_bounce_mtx, portMAX_DELAY);
+        FRESULT fr = f_read(&f->fil, s_bounce, n, &br);
+        if (fr == FR_OK) {
+            memcpy((uint8_t *)buf + done, s_bounce, br);
+        }
+        xSemaphoreGive(s_bounce_mtx);
+        if (io_failed(fr, err)) {
+            return -1;
+        }
+        done += br;
+        if (br < n) {
+            break;  // end of file
+        }
+    }
+    return (ssize_t)done;
 }
 
 ssize_t sd_write(sd_file_t *f, const void *buf, size_t len, esp_err_t *err)
 {
-    UINT bw = 0;
-    FRESULT fr = s_gone ? FR_NOT_READY : f_write(&f->fil, buf, len, &bw);
-    if (fr == FR_OK && bw < len) {
-        if (err) {
-            *err = ESP_ERR_INVALID_SIZE;  // FATFS reports a full volume as a short write
-        }
+    if (s_gone) {
+        io_failed(FR_NOT_READY, err);
         return -1;
     }
-    if (fr != FR_OK) {
-        if (err) {
-            *err = fr_err(fr);
+    size_t done = 0;
+    while (done < len) {
+        const bool bounce = needs_bounce(buf);
+        const size_t n = !bounce ? len - done : (len - done < BOUNCE_LEN ? len - done : BOUNCE_LEN);
+        UINT bw = 0;
+        FRESULT fr;
+        if (bounce) {
+            xSemaphoreTake(s_bounce_mtx, portMAX_DELAY);
+            memcpy(s_bounce, (const uint8_t *)buf + done, n);
+            fr = f_write(&f->fil, s_bounce, n, &bw);
+            xSemaphoreGive(s_bounce_mtx);
+        } else {
+            fr = f_write(&f->fil, (const uint8_t *)buf + done, n, &bw);
         }
-        return -1;
+        if (io_failed(fr, err)) {
+            return -1;
+        }
+        if (bw < n) {
+            if (err) {
+                *err = ESP_ERR_INVALID_SIZE;  // FATFS reports a full volume as a short write
+            }
+            return -1;
+        }
+        done += n;
     }
-    return (ssize_t)bw;
+    return (ssize_t)done;
 }
 
 esp_err_t sd_seek(sd_file_t *f, uint64_t offset)
@@ -923,7 +987,7 @@ esp_err_t sd_close(sd_file_t *f)
 void *sd_buf_alloc(size_t want, size_t *got)
 {
     for (size_t n = want; n >= 2048; n /= 2) {
-        void *b = heap_caps_malloc(n, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+        void *b = heap_caps_aligned_alloc(64, n, XFER_CAPS);  // cache-line aligned for DMA
         if (b) {
             *got = n;
             return b;

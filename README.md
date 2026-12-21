@@ -22,7 +22,8 @@ PlatformIO + ESP-IDF 5.5 firmware for the
 | SD card: mount at boot and on demand, insert/remove detection, REST (streamed, any size, Range), web file browser, MCP tools | works (physical insert/remove not tried yet) |
 | REST API: status, Wi-Fi, sensors (values, history, calibration), display, reboot | works |
 | MCP server `POST /mcp` (Streamable HTTP, stateless, tools only): system, Wi-Fi, sensor, display tools | works |
-| FTP, image pipeline, audio, SNMP, simulation | not yet |
+| FTP server on 21 (passive, 2 sessions, resume, read-only mode), Services card, REST and MCP | works (python ftplib and curl; FileZilla/WinSCP/Explorer not tried yet) |
+| Image pipeline, audio, SNMP, simulation | not yet |
 
 ## Build, flash, monitor
 
@@ -55,7 +56,7 @@ do not.
 |---|---|---|
 | TCP 8080 | Web app `/`, REST `/api/*`, MCP `/mcp` | works |
 | TCP 80 / 443 | Simulated HTTP / HTTPS site | not yet |
-| TCP 21 | FTP (SD card) | not yet |
+| TCP 21 (+ 50000-50009 passive data) | FTP (SD card) | works |
 | UDP 161 | SNMP v2c/v3 | not yet |
 | UDP 5353 | mDNS: `simstation-154g.local` | works |
 
@@ -100,6 +101,7 @@ Open `http://simstation-154g.local:8080/` (or `http://<ip>:8080/`; in soft-AP mo
 - **Wi-Fi:** current connection, scan (click a network to fill its name), connect (saved or
   until reboot), forget, hostname.
 - **SD card:** card info (type, file system, free space, serial, bus) with mount/unmount;
+  a Services card with the FTP switch, read-only switch, URL, sessions and counters;
   file browser with breadcrumbs, upload (button or drag and drop, one file at a time with a
   progress bar and rate), download, open in the browser, rename/move, delete, new folder.
 - **Screen, Audio, Simulation, SNMP:** placeholders; later phases add them.
@@ -135,6 +137,8 @@ JSON in and out; no authentication. Errors are `{"error": "..."}` with a 4xx/5xx
 | `POST /api/sd/mkdir` | `{"path": "/a/b", "parents": true}` |
 | `POST /api/sd/move` | `{"from": "/a.txt", "to": "/b/a.txt"}` (fails if `to` exists) |
 | `POST /api/sd/mount` | `{"mount": true}` mounts; `{"mount": false}` unmounts (409 while files are open) |
+| `GET /api/ftp` | FTP state: enabled, running, read-only, passive ports, idle timeout, URL, sessions, counters |
+| `POST /api/ftp` | Any of `{"enabled", "read_only", "pasv_min", "pasv_max", "idle_timeout_s"}` (saved, applied at once) |
 | `POST /api/power/off` | Power off (see Buttons). Optional `{"wake_after_s": n}`: on USB also wake after n s (for remote tests) |
 
 Examples:
@@ -184,6 +188,8 @@ client host cannot resolve `.local` names, use the IP shown on the e-paper.
 | `sd_read` | `path`, `offset`, `length` (at most 256 KB per call), `encoding` auto/text/base64; returns `data`, `size`, `eof` |
 | `sd_write` | `path`, `data`, `encoding` text/base64, `mode` overwrite/create/append. Large files: chunks of up to ~512 KB of base64, first `overwrite`, then `append` (MCP requests are capped at 1 MB) |
 | `sd_delete`, `sd_mkdir` (`parents`), `sd_move` (`from`, `to`) | As the REST calls |
+| `ftp_status` | Same as `GET /api/ftp` |
+| `ftp_configure` | `enabled`, `read_only`, `pasv_min`, `pasv_max`, `idle_timeout_s` |
 | `display_status` | Screen, toolbar contents, refresh state |
 | `display_show_status` | `on` (default true): status page or back to the image |
 
@@ -230,10 +236,18 @@ delete, rename and overwrite (REST, MCP, FTP) are refused (409, FTP `550 File bu
 is unlocked.
 
 **Transfers:** up- and downloads run in two worker tasks (esp_http_server async requests)
-with 16 KB internal DMA-capable buffers, so they have no size limit and do not hold the web
+with 32 KB transfer buffers in PSRAM, so they have no size limit and do not hold the web
 server: `/api/status` kept answering in 0.05-0.5 s during a 50 MB transfer. A third
 simultaneous transfer gets 503 with `Retry-After`. During a transfer Wi-Fi modem power save
 is off (`wifi_manager_perf_hold()`), and back on afterwards.
+
+**Memory:** transfer buffers, `FIL` objects and listing work areas are in PSRAM
+(`CONFIG_FATFS_ALLOC_PREFER_EXTRAM`). The SDMMC host cannot DMA from PSRAM, and the driver's
+own bounce path writes in 8 KB commands, which halved the card's write speed in tests; so
+`sd_service` copies PSRAM data through one shared 16 KB internal DMA buffer, one card
+command per 16 KB. End-to-end rates with PSRAM buffers matched internal buffers within the
+run-to-run spread of the Wi-Fi link (20 MB, two runs each: HTTP up 1.2-1.6 vs 1.3-1.5 MB/s,
+HTTP down 1.3-1.4 vs 1.2-1.4, FTP up 1.0-1.2 vs 1.0-1.2, FTP down 1.3-1.5 vs 1.3-1.4).
 
 **Measured** (device RSSI -50 dBm; the test host is itself on Wi-Fi through the same access
 point, so every byte crosses the air twice; the sha256 of the 50 MB file matched):
@@ -243,6 +257,67 @@ point, so every byte crosses the air twice; the sha256 of the 50 MB file matched
 | `curl -T` 50 MB upload (PUT) | 1.2-1.8 MB/s (the card write itself runs at about 1.9 MB/s) |
 | `curl` 50 MB download (GET) | 1.3 MB/s (the card reads about 4 MB/s; the network is the limit) |
 | MCP `sd_write` 1.5 MB in 384 KB base64 chunks, read back with `sd_read` | identical |
+
+## FTP
+
+Plain FTP on TCP 21 (component `ftp_server`), rooted at the SD card, **no authentication**:
+any user name and password are accepted (`anonymous` too). Everything is in clear text: use
+it on a trusted network only.
+
+- **Passive mode only** (`PASV`, `EPSV`), data ports 50000-50009 (configurable). The address
+  in the `227` reply is the one the client reached (station or soft-AP). `PORT`/`EPRT` get
+  `502`.
+- **Sessions:** at most 2; a third client gets `421 Too many connections`. Idle sessions are
+  closed after 300 s (configurable).
+- **Commands:** `USER PASS SYST FEAT OPTS PWD CWD CDUP TYPE MODE STRU PASV EPSV LIST NLST
+  MLSD MLST SIZE MDTM RETR STOR APPE REST DELE MKD RMD RNFR RNTO NOOP QUIT ABOR` (and `XPWD
+  XCWD XCUP XMKD XRMD ALLO STAT HELP`). `LIST` uses the Unix `ls -l` format; `MLSD`/`MLST`
+  and `MDTM` give UTC times. `REST` resumes both downloads and uploads.
+- **Paths:** the same rules as REST/MCP (`sd_service`); `CWD ..` works inside the card, a path
+  that would leave it gets `553 Invalid path`.
+- **Read-only mode** refuses `STOR`, `APPE`, `DELE`, `MKD`, `RMD` and `RNFR` with `550`.
+- **Busy files** (`sd_file_lock()`, used by the recorder and the screen later) answer
+  `550 File busy` to `DELE`, `RNFR`, `STOR` and `APPE`.
+- **Settings** in NVS (namespace `ftp`): enabled (default on), read-only, passive range, idle
+  timeout. Change them in the web app (SD card tab, Services), with `POST /api/ftp` or MCP
+  `ftp_configure`. Disabling closes the listener and the open sessions.
+- Memory: session state, listings and the 32 KB transfer buffers are in PSRAM (buffers only
+  while a transfer runs); the two session tasks are created once at boot with their stacks in
+  PSRAM (they never write flash or NVS). `TCP_NODELAY` on the control connection; Wi-Fi
+  power save off during transfers.
+
+Examples:
+
+    curl ftp://simstation-154g.local/                       # list the root
+    curl -T notes.txt ftp://simstation-154g.local/images/    # upload
+    curl -o rec.wav ftp://simstation-154g.local/recordings/rec.wav
+    curl -C - -o big.bin ftp://simstation-154g.local/big.bin # resume a download
+    curl -Q "-DELE /images/old.png" ftp://simstation-154g.local/
+
+In FileZilla or WinSCP use host `simstation-154g.local` (or the IP), port 21, plain FTP,
+passive mode, any user. Windows Explorer: `ftp://<ip>/`.
+
+**Measured** with python `ftplib` (100 MB file, sha256 compared; host on Wi-Fi through the
+same access point): `STOR` 1.2 MB/s, `RETR` 1.35 MB/s (curl, 20 MB: 1.9 and 1.2 MB/s).
+Two 100 MB downloads at once on two sessions (about 0.7 MB/s each) both completed with
+matching checksums; `/api/status` answered within 3 s meanwhile. Also tested: `REST`
+resume of `RETR` and `STOR`, `APPE`, rename, `MKD`/`RMD`, a third session refused, read-only
+mode, `PORT` refused, `..` escapes refused, `curl -C -` resume both ways.
+
+## Socket budget
+
+`CONFIG_LWIP_MAX_SOCKETS=32` (was 24), `CONFIG_LWIP_MAX_ACTIVE_TCP=24`. mDNS, SNTP and DNS use
+lwIP PCBs, not sockets.
+
+| User | Sockets |
+|---|---|
+| Web/REST/MCP on 8080: listener, control socket, 7 connections | 9 |
+| FTP: listener, 2 control, 2 passive listeners, 2 data | 7 |
+| **In use now** | **16** |
+| Planned: simulated HTTP on 80 (listener, control, 4 connections) | 6 |
+| Planned: simulated HTTPS on 443 (listener, control, 2 sessions) | 4 |
+| Planned: SNMP agent (UDP 161) and trap sender | 2 |
+| **Total planned** | **28 of 32** |
 
 ## Time
 
@@ -370,6 +445,7 @@ when the table has no `ota_0` partition.
 | `gfx` | Drawing on the 2bpp frame: pixels, lines, rectangles, text, 7x7 glyphs; fonts from Waveshare (ST BSD licence, header kept) |
 | `sys_info` | Battery cache (mV, %, USB), periodic heap log |
 | `sd_service` | SD card: mount, insert/remove probe, card info, path rules, file I/O, busy locks |
+| `ftp_server` | Passive-mode FTP on 21 over `sd_service`, 2 sessions, NVS settings, read-only mode |
 | `power` | Power-off sequence, deep sleep and wake on PWR, reset reason and wake cause |
 | `display_svc` | Display task, toolbar, placeholder, status screen, redraw policy, preview render |
 | `sensors` | SHTC3 driver, 10 s sampling cache, 24 h PSRAM history, NVS calibration |
@@ -419,6 +495,10 @@ when the table has no `ota_0` partition.
   async workers (Range, 100-continue, atomic replace); SD card tab; MCP `sd_*` tools; Wi-Fi
   power save off during transfers; lwIP 32 sockets and 64 KB TCP windows, larger Wi-Fi A-MPDU
   windows.
+- **Phase 7: FTP**: `ftp_server` (passive PASV/EPSV on 50000-50009, 2 sessions, Unix LIST,
+  MLSD/MLST, REST resume for RETR and STOR, APPE, rename, mkdir/rmdir, ABOR, idle timeout,
+  read-only mode, busy files, NVS settings); `GET/POST /api/ftp`; MCP `ftp_status`,
+  `ftp_configure`; Services card on the SD card tab; socket budget raised to 32.
 - **Version label**: the firmware version is `git describe` of the tree it was built from,
   recomputed on every build (`tools/fw_version.py`); it used to stay at the last CMake
   configure.

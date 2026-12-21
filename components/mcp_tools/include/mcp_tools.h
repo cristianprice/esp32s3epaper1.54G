@@ -25,7 +25,8 @@ esp_err_t mcp_tools_register_array(const mcp_tool_t *tools, size_t count);
 
 // Instructions text and the core tools listed above.
 esp_err_t mcp_tools_register_core(void);
-// sd_info, sd_list, sd_read, sd_write, sd_delete, sd_mkdir, sd_move (mcp_sd.c).
+// sd_info, sd_list, sd_read, sd_write, sd_delete, sd_mkdir, sd_move, ftp_status,
+// ftp_configure (mcp_sd.c).
 esp_err_t mcp_tools_register_sd(void);
 
 #ifdef __cplusplus

@@ -11,6 +11,7 @@
 #include <strings.h>
 #include <time.h>
 #include "device_api.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "http_server.h"
@@ -21,7 +22,7 @@
 static const char *TAG = "sd_api";
 
 #define QPATH_MAX       (SD_VPATH_MAX * 3 + 8)   // URL-encoded path
-#define XFER_BUF        (16 * 1024)
+#define XFER_BUF        (32 * 1024)   // PSRAM
 #define RECV_RETRIES    6                        // x recv_wait_timeout (10 s)
 #define TMP_SUFFIX      ".upload"
 
@@ -148,15 +149,15 @@ static esp_err_t sd_error(httpd_req_t *req, esp_err_t err, const char *what)
 // Path from ?path= (URL-decoded and normalised). On failure an error was sent.
 static bool query_path(httpd_req_t *req, const char *key, char *v)
 {
-    char *q = malloc(QPATH_MAX);
+    char *q = heap_caps_malloc(QPATH_MAX, MALLOC_CAP_SPIRAM);
     bool ok = q && http_query_str(req, key, q, QPATH_MAX);
     if (!ok) {
-        free(q);
+        heap_caps_free(q);
         http_send_error(req, "400 Bad Request", "query parameter '%s' required (path on the card, e.g. /images/a.png)", key);
         return false;
     }
     esp_err_t err = sd_path_normalize(q, v, SD_VPATH_MAX);
-    free(q);
+    heap_caps_free(q);
     if (err != ESP_OK) {
         http_send_error(req, "400 Bad Request", "invalid path: '..', '\\', ':' and control characters are not allowed");
         return false;
@@ -486,7 +487,7 @@ static esp_err_t get_sd(httpd_req_t *req)
 
 static esp_err_t get_list(httpd_req_t *req)
 {
-    char *q = malloc(QPATH_MAX);
+    char *q = heap_caps_malloc(QPATH_MAX, MALLOC_CAP_SPIRAM);
     if (q == NULL) {
         return http_send_error(req, "503 Service Unavailable", "out of memory");
     }
@@ -500,10 +501,10 @@ static esp_err_t get_list(httpd_req_t *req)
     esp_err_t err = api_sd_list_json(q, offset < 0 ? 0 : (int)offset, (int)limit, &out);
     if (err != ESP_OK) {
         http_send_error(req, api_sd_http_status(err), "%s: %s", q, sd_err_str(err));
-        free(q);
+        heap_caps_free(q);
         return ESP_OK;
     }
-    free(q);
+    heap_caps_free(q);
     return http_send_json(req, NULL, out);
 }
 

@@ -15,6 +15,7 @@
 #include "net_services.h"
 #include "power.h"
 #include "sd_service.h"
+#include "ftp_server.h"
 #include "nvs_flash.h"
 #include "sensors.h"
 #include "sys_info.h"
@@ -148,6 +149,10 @@ void app_main(void)
     ESP_ERROR_CHECK(mcp_tools_register_sd());
     ESP_ERROR_CHECK(mcp_server_register_http());
     ESP_ERROR_CHECK(http_server_start());
+    err = ftp_server_start();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "FTP server: %s", esp_err_to_name(err));
+    }
 
     ESP_ERROR_CHECK(board_buttons_start(on_button));
     boot_reset_watch();

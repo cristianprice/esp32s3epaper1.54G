@@ -39,8 +39,11 @@ CONFIG_ESP_WIFI_TX_BA_WIN=32
 CONFIG_ESP_WIFI_RX_BA_WIN=32
 CONFIG_HTTPD_WS_SUPPORT=y
 
-# SD card: long file names, buffer on the heap
+# SD card: long file names, buffer on the heap; FATFS work areas in PSRAM
 CONFIG_FATFS_LFN_HEAP=y
+CONFIG_FATFS_ALLOC_PREFER_EXTRAM=y
+# Task stacks in PSRAM for tasks that never write flash/NVS (FTP sessions)
+CONFIG_SPIRAM_ALLOW_STACK_EXTERNAL_MEMORY=y
 CONFIG_FATFS_MAX_LFN=255
 
 # SNTP: resync hourly (also forced on every station reconnect by net_services)

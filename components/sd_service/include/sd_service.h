@@ -135,8 +135,9 @@ void sd_reserve(sd_file_t *f, uint64_t size);
 esp_err_t sd_sync(sd_file_t *f);
 esp_err_t sd_close(sd_file_t *f);   // flushes; NULL is ignored
 
-// Transfer buffer for sd_read()/sd_write(): internal, DMA-capable (the SDMMC host cannot
-// DMA from PSRAM without bouncing). Tries `want` bytes, then smaller. Free with sd_buf_free().
+// Transfer buffer for sd_read()/sd_write(): PSRAM, cache-line aligned (the SDMMC driver
+// bounces it through a small internal DMA buffer). Tries `want` bytes, then smaller.
+// Free with sd_buf_free().
 void *sd_buf_alloc(size_t want, size_t *got);
 void sd_buf_free(void *buf);
 

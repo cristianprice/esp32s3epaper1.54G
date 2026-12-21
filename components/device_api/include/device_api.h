@@ -36,6 +36,7 @@ extern "C" {
 
 esp_err_t device_api_register_rest(void);   // also registers the SD routes
 esp_err_t device_api_register_sd_rest(void);
+esp_err_t device_api_register_ftp_rest(void);   // GET/POST /api/ftp
 
 cJSON *api_status_json(void);
 cJSON *api_time_json(void);
@@ -73,6 +74,11 @@ cJSON *api_sd_info_json(void);
 esp_err_t api_sd_list_json(const char *path, int offset, int limit, cJSON **out);
 // HTTP status line for an sd_service error.
 const char *api_sd_http_status(esp_err_t err);
+
+// ---- FTP (ftp_api.c) ----
+cJSON *api_ftp_json(void);
+// Applies the fields present in `in`: enabled, read_only, pasv_min, pasv_max, idle_timeout_s.
+esp_err_t api_ftp_configure(const cJSON *in, char *msg, size_t len);
 
 #ifdef __cplusplus
 }
