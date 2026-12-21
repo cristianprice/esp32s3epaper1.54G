@@ -68,15 +68,20 @@ static void audio_on_mcp_call(const char *tool)
 }
 
 // Wi-Fi listener: net_services (clock, display) first, then a beep when the station gets or
-// loses its address. Brief station probes from the fallback soft-AP are ignored.
+// loses its address. Brief station probes from the fallback soft-AP are ignored. The first
+// connection after boot is silent (it would beep at every power-up); reconnects still beep.
 static void on_wifi(const wifi_mgr_status_t *st, void *ctx)
 {
-    static bool s_up;
+    static bool s_up, s_was_up;
     net_services_on_wifi(st, ctx);
     const bool up = st->mode == WIFI_MGR_MODE_STA && st->sta_connected;
     if (!st->sta_probe && up != s_up) {
         s_up = up;
-        audio_svc_alert(up ? AUDIO_ALERT_WIFI_CONNECTED : AUDIO_ALERT_WIFI_LOST);
+        if (up && !s_was_up) {
+            s_was_up = true;
+        } else {
+            audio_svc_alert(up ? AUDIO_ALERT_WIFI_CONNECTED : AUDIO_ALERT_WIFI_LOST);
+        }
     }
 }
 

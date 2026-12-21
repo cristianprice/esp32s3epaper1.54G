@@ -25,7 +25,7 @@ PlatformIO + ESP-IDF 5.5 firmware for the
 | MCP server `POST /mcp` (Streamable HTTP, stateless, tools only): system, Wi-Fi, sensor, display tools | works |
 | FTP server on 21 (passive, 2 sessions, resume, read-only mode), Services card, REST and MCP | works (python ftplib and curl; FileZilla/WinSCP/Explorer not tried yet) |
 | HTTP(S) simulator on 80/443: profiles from `/sdcard/http`, routes, `www/` with gzip, live edits, TLS (profile pair or device certificate), REST and MCP | works |
-| Audio (ES8311): WAV recorder, WAV/MP3 player (SD or MCP base64), live listen over WebSocket, alert beeps; Audio tab, REST, MCP | integrated on `int/audio`, builds; not yet run on the board (see `docs/integration/int-audio.md`) |
+| Audio (ES8311): WAV recorder, WAV/MP3 player (SD or MCP base64), live listen over WebSocket, alert beeps; Audio tab, REST, MCP | implemented, merged and flashed; **not yet verified on the device** (no recording, playback, live-listen or alert test has run; see `docs/integration/int-audio.md`) |
 | SNMP agent, SNMP simulation | not yet |
 
 ## Build, flash, monitor
@@ -639,8 +639,15 @@ Records the on-board microphone to `/sdcard/recordings/rec-YYYYMMDD-HHMMSS.wav` 
 (`audio_play` with base64 `data`, optional `save_as`). Pause, resume, stop and volume (saved).
 Live listen in the browser over the WebSocket `/api/audio/live` (16 kHz PCM). Alert beeps for
 events, each switchable: MCP command (off by default), battery 20 % and 10 %, SD card inserted
-or removed, Wi-Fi connected or lost. Recording and playback exclude each other (`force`
-overrides). Recordings survive a power cut: the header is repaired at the next boot.
+or removed, Wi-Fi connected (not for the first connection after boot) or lost. Recording and
+playback exclude each other (`force` overrides). Recordings survive a power cut: the header is
+repaired at the next boot.
+
+**Status: implemented but not yet verified on the device.** The firmware builds and runs with
+audio started, but nothing has been recorded, played or heard on the board yet: microphone
+slot (`MIC_SLOT`), output level (`HW_OUT_VOL` 85), amplifier polarity, SD write speed while
+recording, live-listen latency, power-loss repair and the alert beeps are all untested.
+`audio_play` with base64 `data` is limited by the 2 MB MCP request to about 1.45 MB of audio.
 
 | Method and path | Body / result |
 |---|---|
@@ -923,3 +930,6 @@ when the table has no `ota_0` partition.
   listeners in `main.c`). Not yet run on the board.
 - **Phase 9: SD event listeners 4 -> 8**: `http_sim`, `audio_svc` and `main.c` (SD beeps) use 3
   slots; room for `snmp_sim` and later listeners.
+- **Phase 9: no Wi-Fi beep at boot**: the "Wi-Fi connected" alert skips the first connection
+  after boot (it beeped at every power-up); reconnects and "Wi-Fi lost" still beep. README
+  marks the audio features as implemented but not yet verified on the device.
