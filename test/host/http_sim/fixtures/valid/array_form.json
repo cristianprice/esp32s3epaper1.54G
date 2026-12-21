@@ -1,0 +1,14 @@
+[
+  {
+    "method": "GET",
+    "path": "/a"
+  },
+  {
+    "method": "HEAD",
+    "path": "/a"
+  },
+  {
+    "method": "*",
+    "path": "/*"
+  }
+]

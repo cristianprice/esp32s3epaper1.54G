@@ -1,0 +1,514 @@
+// Device side of the HTTP(S) simulator: the HTTP (80) and HTTPS (443) listeners.
+//
+// Each listener is its own esp_http_server instance (control ports 32781/32782; the 8080
+// server uses 32780) with one wildcard handler for every method. The handler only hands
+// the request to a small worker pool (esp_http_server async requests), so a delay_ms route
+// or a 50 MB download does not hold the listener task: other clients keep being served
+// until all HS_WORKERS are busy; further requests wait in a queue (HS_QUEUE), and get 503
+// when it is full. Workers drain the request body (size/time limited, never stored) and
+// run the portable hs_serve(), which streams the body from the SD card in 8 KB chunks.
+//
+// HTTPS identity (profile tls/ pair or device certificate) is resolved in a one-shot task
+// with an internal stack (mbedTLS key generation, NVS write); it waits for a valid clock.
+#include <stdatomic.h>
+#include <string.h>
+#include "esp_event.h"
+#include "esp_heap_caps.h"
+#include "esp_http_server.h"
+#include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
+#include "freertos/queue.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+#include "sdkconfig.h"
+#include "sd_service.h"
+#include "hs_core.h"
+#if CONFIG_ESP_HTTPS_SERVER_ENABLE
+#include "esp_https_server.h"
+#endif
+
+static const char *TAG = "http_sim";
+
+#define HS_WORKERS        3
+#define HS_WORKER_STACK   8192     // PSRAM; workers never write flash/NVS
+#define HS_QUEUE          8
+// esp_http_server uses 3 sockets of its own (listener, control send, control receive).
+#define HS_HTTP_SOCKETS   3        // 3 + 3 = 6 sockets
+#define HS_HTTPS_SOCKETS  2        // 2 TLS sessions + 3 = 5 sockets (budget said 4; see INTEGRATION.md)
+#define HS_HTTP_STACK     4096     // listener tasks (PSRAM): parsing only
+#define HS_HTTPS_STACK    10240    // TLS handshakes run in the listener task
+#define HS_TLS_TASK_STACK 8192     // internal: key generation + NVS
+#define HS_STOP_WAIT_MS   10000
+#define HS_INIT_STACK     6144     // internal, one-shot: first profile load + NVS read
+
+typedef struct {
+    const char *name;
+    bool tls;
+    httpd_handle_t h;
+    uint16_t port;
+    atomic_bool active;
+    atomic_int inflight;
+    char error[160];
+    hs_pem_pair_t pair;      // HTTPS: must outlive the server (parsed per handshake)
+    bool pending;            // HTTPS: identity task running
+} listener_t;
+
+typedef struct {
+    httpd_req_t *req;
+    listener_t *l;
+} job_t;
+
+static listener_t s_http = {.name = "HTTP"}, s_https = {.name = "HTTPS", .tls = true};
+static SemaphoreHandle_t s_lock;     // listener state
+static QueueHandle_t s_jobs;
+static atomic_int s_https_gen;
+static bool s_started;
+
+// ---- sink: httpd_send on the (async) request ----
+
+typedef struct {
+    httpd_req_t *req;
+    listener_t *l;
+    bool force;              // send even while the listener is stopping (refusals)
+} sink_ctx_t;
+
+static int sink_send(void *ctx, const void *data, size_t len)
+{
+    sink_ctx_t *c = ctx;
+    const char *p = data;
+    while (len) {
+        if (!c->force && !atomic_load(&c->l->active)) return -1;   // listener stopping
+        int n = httpd_send(c->req, p, len);
+        if (n <= 0) return -1;                               // error or send timeout
+        p += n;
+        len -= (size_t)n;
+    }
+    return 0;
+}
+
+static void sink_sleep(void *ctx, uint32_t ms)
+{
+    sink_ctx_t *c = ctx;
+    while (ms && atomic_load(&c->l->active)) {
+        uint32_t step = ms > 100 ? 100 : ms;
+        vTaskDelay(pdMS_TO_TICKS(step));
+        ms -= step;
+    }
+}
+
+// Reads and drops the request body: at most HS_REQ_BODY_MAX bytes in HS_REQ_BODY_TIME_MS.
+static bool drain_body(httpd_req_t *req, listener_t *l)
+{
+    char buf[256];
+    size_t left = req->content_len;
+    int64_t deadline = hs_now_ms() + HS_REQ_BODY_TIME_MS;
+    while (left) {
+        if (hs_now_ms() > deadline || !atomic_load(&l->active)) return false;
+        int n = httpd_req_recv(req, buf, left < sizeof(buf) ? left : sizeof(buf));
+        if (n == HTTPD_SOCK_ERR_TIMEOUT) continue;
+        if (n <= 0) return false;
+        left -= (size_t)n;
+    }
+    return true;
+}
+
+static void serve_job(const job_t *job)
+{
+    httpd_req_t *req = job->req;
+    sink_ctx_t ctx = {req, job->l, false};
+    hs_sink_t sink = {sink_send, sink_sleep, &ctx};
+    bool close = false;
+    if (req->content_len > HS_REQ_BODY_MAX) {
+        hs_serve_status(413, true, &sink);
+        close = true;
+    } else if (!drain_body(req, job->l)) {
+        close = true;                                    // client too slow or gone
+    } else {
+        char ae[160] = "";
+        bool has_ae = httpd_req_get_hdr_value_str(req, "Accept-Encoding", ae, sizeof(ae)) != ESP_ERR_NOT_FOUND;
+        hs_request_t r = {http_method_str((enum http_method)req->method), req->uri, has_ae ? ae : NULL};
+        hs_serve(&r, &sink, &close);
+    }
+    if (close) httpd_sess_trigger_close(req->handle, httpd_req_to_sockfd(req));
+    httpd_req_async_handler_complete(req);
+}
+
+static void worker_task(void *arg)
+{
+    (void)arg;
+    job_t job;
+    for (;;) {
+        if (xQueueReceive(s_jobs, &job, portMAX_DELAY) != pdTRUE) continue;
+        serve_job(&job);
+        atomic_fetch_sub(&job.l->inflight, 1);
+    }
+}
+
+static esp_err_t refuse(httpd_req_t *req, listener_t *l, int status)
+{
+    sink_ctx_t ctx = {req, l, true};
+    hs_sink_t sink = {sink_send, NULL, &ctx};
+    hs_serve_status(status, true, &sink);
+    return ESP_FAIL;   // closes the connection
+}
+
+static esp_err_t on_request(httpd_req_t *req)
+{
+    listener_t *l = req->user_ctx;
+    if (!atomic_load(&l->active)) return refuse(req, l, 503);
+    httpd_req_t *copy = NULL;
+    if (httpd_req_async_handler_begin(req, &copy) != ESP_OK) return refuse(req, l, 503);
+    job_t job = {copy, l};
+    atomic_fetch_add(&l->inflight, 1);
+    if (xQueueSend(s_jobs, &job, 0) != pdTRUE) {
+        atomic_fetch_sub(&l->inflight, 1);
+        sink_ctx_t ctx = {copy, l, true};
+        hs_sink_t sink = {sink_send, NULL, &ctx};
+        hs_serve_status(503, true, &sink);
+        httpd_sess_trigger_close(copy->handle, httpd_req_to_sockfd(copy));
+        httpd_req_async_handler_complete(copy);
+    }
+    return ESP_OK;
+}
+
+static void base_config(httpd_config_t *c, uint16_t port, uint16_t ctrl, uint16_t sockets, size_t stack)
+{
+    c->server_port = port;
+    c->ctrl_port = ctrl;
+    c->max_open_sockets = sockets;
+    c->max_uri_handlers = 1;
+    c->uri_match_fn = httpd_uri_match_wildcard;
+    c->lru_purge_enable = true;          // async (busy) sessions are never purged
+    c->recv_wait_timeout = 5;
+    c->send_wait_timeout = 5;
+    c->stack_size = stack;
+    c->task_caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+    c->task_priority = tskIDLE_PRIORITY + 4;
+}
+
+static esp_err_t register_handler(listener_t *l)
+{
+    const httpd_uri_t uri = {.uri = "/*", .method = HTTP_ANY, .handler = on_request, .user_ctx = l};
+    return httpd_register_uri_handler(l->h, &uri);
+}
+
+// ---- HTTP listener ----
+
+static int start_http(uint16_t port)
+{
+    httpd_config_t c = HTTPD_DEFAULT_CONFIG();
+    base_config(&c, port, HTTP_SIM_HTTP_CTRL_PORT, HS_HTTP_SOCKETS, HS_HTTP_STACK);
+    s_http.port = port;
+    esp_err_t e = httpd_start(&s_http.h, &c);
+    if (e == ESP_OK && (e = register_handler(&s_http)) != ESP_OK) {
+        httpd_stop(s_http.h);
+    }
+    if (e != ESP_OK) {
+        s_http.h = NULL;
+        snprintf(s_http.error, sizeof(s_http.error), "cannot listen on port %u: %s", port, esp_err_to_name(e));
+        ESP_LOGE(TAG, "HTTP: %s", s_http.error);
+        return HS_ERR_STATE;
+    }
+    s_http.error[0] = 0;
+    atomic_store(&s_http.active, true);
+    ESP_LOGI(TAG, "HTTP simulator on port %u", port);
+    return HS_OK;
+}
+
+static void stop_listener(listener_t *l)
+{
+    if (!l->h) return;
+    atomic_store(&l->active, false);     // workers abort their sends and sleeps
+    for (int t = 0; atomic_load(&l->inflight) > 0 && t < HS_STOP_WAIT_MS / 20; t++) vTaskDelay(pdMS_TO_TICKS(20));
+    if (atomic_load(&l->inflight) > 0) ESP_LOGW(TAG, "%s: stopping with %d requests in flight", l->name, atomic_load(&l->inflight));
+#if CONFIG_ESP_HTTPS_SERVER_ENABLE
+    if (l->tls) httpd_ssl_stop(l->h);
+    else
+#endif
+        httpd_stop(l->h);
+    l->h = NULL;
+    hs_pem_pair_free(&l->pair);
+    ESP_LOGI(TAG, "%s simulator on port %u stopped", l->name, l->port);
+}
+
+// ---- HTTPS listener ----
+
+#if CONFIG_ESP_HTTPS_SERVER_ENABLE
+static void tls_user_cb(esp_https_server_user_cb_arg_t *arg)
+{
+    if (arg->user_cb_state == HTTPD_SSL_USER_CB_SESS_CREATE) hs_count_tls(true);
+}
+
+static void on_https_event(void *arg, esp_event_base_t base, int32_t id, void *data)
+{
+    (void)arg; (void)base; (void)data;
+    if (id == HTTPS_SERVER_EVENT_ERROR) hs_count_tls(false);
+}
+#endif
+
+typedef struct {
+    int gen;
+    bool regenerate;
+} tls_job_t;
+
+static void https_task(void *arg)
+{
+    tls_job_t job = *(tls_job_t *)arg;
+    free(arg);
+    bool waiting_logged = false;
+    for (;;) {
+        if (atomic_load(&s_https_gen) != job.gen) break;          // superseded or stopped
+        char prof[HS_PROFILE_MAX + 1], base[HS_VPATH_MAX];
+        hs_active_profile(prof, sizeof(prof));
+        snprintf(base, sizeof(base), HS_HTTP_ROOT "/%s", prof);
+        hs_pem_pair_t pair = {0};
+        hs_tls_info_t info;
+        char err[160];
+        int e = hs_tls_identity(prof[0] ? base : NULL, job.regenerate, &pair, &info, err, sizeof(err));
+        hs_tls_set_info(&info);
+        if (e == HS_ERR_STATE) {
+            // No valid clock yet (NTP/RTC): retry until there is one.
+            xSemaphoreTake(s_lock, portMAX_DELAY);
+            snprintf(s_https.error, sizeof(s_https.error), "waiting for a valid system time to create the certificate");
+            xSemaphoreGive(s_lock);
+            if (!waiting_logged) ESP_LOGW(TAG, "HTTPS: %s", err);
+            waiting_logged = true;
+            vTaskDelay(pdMS_TO_TICKS(5000));
+            continue;
+        }
+        job.regenerate = false;
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        if (atomic_load(&s_https_gen) != job.gen) {
+            hs_pem_pair_free(&pair);
+        } else if (e != HS_OK) {
+            snprintf(s_https.error, sizeof(s_https.error), "%s", err);
+            ESP_LOGE(TAG, "HTTPS: %s", err);
+        } else {
+#if CONFIG_ESP_HTTPS_SERVER_ENABLE
+            httpd_ssl_config_t c = HTTPD_SSL_CONFIG_DEFAULT();
+            base_config(&c.httpd, s_https.port, HTTP_SIM_HTTPS_CTRL_PORT, HS_HTTPS_SOCKETS, HS_HTTPS_STACK);
+            c.port_secure = s_https.port;
+            c.servercert = (const uint8_t *)pair.cert;
+            c.servercert_len = pair.cert_len;
+            c.prvtkey_pem = (const uint8_t *)pair.key;
+            c.prvtkey_len = pair.key_len;
+            c.session_tickets = false;
+            c.user_cb = tls_user_cb;
+            c.tls_handshake_timeout_ms = 5000;
+            esp_err_t se = httpd_ssl_start(&s_https.h, &c);
+            if (se == ESP_OK && (se = register_handler(&s_https)) != ESP_OK) httpd_ssl_stop(s_https.h);
+            if (se != ESP_OK) {
+                s_https.h = NULL;
+                hs_pem_pair_free(&pair);
+                snprintf(s_https.error, sizeof(s_https.error), "cannot listen on port %u: %s", s_https.port,
+                         esp_err_to_name(se));
+                ESP_LOGE(TAG, "HTTPS: %s", s_https.error);
+            } else {
+                s_https.pair = pair;
+                snprintf(s_https.error, sizeof(s_https.error), "%s", info.error);
+                atomic_store(&s_https.active, true);
+                ESP_LOGI(TAG, "HTTPS simulator on port %u (%s certificate %s)", s_https.port, info.source, info.fingerprint);
+            }
+#else
+            hs_pem_pair_free(&pair);
+            snprintf(s_https.error, sizeof(s_https.error), "HTTPS is not built in (CONFIG_ESP_HTTPS_SERVER_ENABLE)");
+#endif
+        }
+        s_https.pending = false;
+        xSemaphoreGive(s_lock);
+        break;
+    }
+    ESP_LOGI(TAG, "HTTPS identity task done, stack left %u bytes", (unsigned)uxTaskGetStackHighWaterMark(NULL));
+    vTaskDelete(NULL);
+}
+
+// Caller holds s_lock. Starts the identity task, which starts the listener.
+static int start_https(uint16_t port, bool regenerate)
+{
+    tls_job_t *job = malloc(sizeof(*job));
+    if (!job) return HS_ERR_NO_MEM;
+    job->gen = atomic_fetch_add(&s_https_gen, 1) + 1;
+    job->regenerate = regenerate;
+    s_https.port = port;
+    s_https.pending = true;
+    s_https.error[0] = 0;
+    if (xTaskCreate(https_task, "hs_tls", HS_TLS_TASK_STACK, job, tskIDLE_PRIORITY + 3, NULL) != pdPASS) {
+        free(job);
+        s_https.pending = false;
+        snprintf(s_https.error, sizeof(s_https.error), "cannot start the HTTPS identity task (no memory)");
+        return HS_ERR_NO_MEM;
+    }
+    return HS_OK;
+}
+
+static void stop_https(void)
+{
+    atomic_fetch_add(&s_https_gen, 1);      // cancels a pending identity task
+    s_https.pending = false;
+    stop_listener(&s_https);
+}
+
+// ---- configuration ----
+
+static bool http_dir_exists(void)
+{
+    hs_stat_t st;
+    return hs_fs_stat(HS_HTTP_ROOT, &st) == HS_OK && st.is_dir;
+}
+
+// Caller holds s_lock.
+static int apply(const http_sim_config_t *old, const http_sim_config_t *c, char *err, size_t n)
+{
+    bool run = http_dir_exists();
+    bool http_on = s_http.h != NULL, https_on = s_https.h != NULL || s_https.pending;
+    bool want_http = run && c->http_enabled, want_https = run && c->https_enabled;
+    bool http_change = http_on != want_http || (want_http && s_http.port != c->http_port);
+    bool https_change = https_on != want_https || (want_https && s_https.port != c->https_port);
+    if (http_change) stop_listener(&s_http);
+    if (https_change) stop_https();
+    int e = HS_OK;
+    if (http_change && want_http && (e = start_http(c->http_port)) != HS_OK) {
+        snprintf(err, n, "HTTP: %s", s_http.error);
+        if (old && old->http_enabled && old->http_port != c->http_port) start_http(old->http_port);   // roll back
+    }
+    if (e == HS_OK && https_change && want_https) e = start_https(c->https_port, false);
+    if (e != HS_OK && err[0] == 0) snprintf(err, n, "HTTPS: %s", s_https.error);
+    return e;
+}
+
+static int op_apply_config(const http_sim_config_t *old, const http_sim_config_t *c, char *err, size_t n)
+{
+    if (err && n) err[0] = 0;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    int e = apply(old, c, err, n);
+    xSemaphoreGive(s_lock);
+    return e;
+}
+
+static void op_profile_changed(void)
+{
+    // The profile may bring its own tls/ pair: restart HTTPS with the new identity.
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (s_https.h || s_https.pending) {
+        uint16_t port = s_https.port;
+        stop_https();
+        start_https(port, false);
+    }
+    xSemaphoreGive(s_lock);
+}
+
+static int op_tls_regenerate(char *err, size_t n)
+{
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    uint16_t port = s_https.port;
+    bool running = s_https.h || s_https.pending;
+    int e = HS_OK;
+    if (running) {
+        stop_https();
+        e = start_https(port, true);
+    } else {
+        snprintf(err, n, "HTTPS is not running: enable it to create the certificate");
+        e = HS_ERR_STATE;
+    }
+    xSemaphoreGive(s_lock);
+    return e;
+}
+
+static void listener_json(const listener_t *l, cJSON *o)
+{
+    cJSON_AddBoolToObject(o, "running", l->h != NULL);
+    cJSON_AddNumberToObject(o, "port", l->port);
+    cJSON_AddNumberToObject(o, "in_flight", atomic_load(&l->inflight));
+    if (l->tls) cJSON_AddBoolToObject(o, "starting", l->pending);
+    if (l->error[0]) cJSON_AddStringToObject(o, "error", l->error);
+}
+
+static void op_listener_status(cJSON *http, cJSON *https)
+{
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    listener_json(&s_http, http);
+    listener_json(&s_https, https);
+    xSemaphoreGive(s_lock);
+}
+
+static void on_sd_event(sd_event_t ev, void *arg)
+{
+    (void)arg;
+    if (ev != SD_EVENT_INSERTED) return;      // on removal the listeners answer 503
+    http_sim_config_t c;
+    http_sim_get_config(&c);
+    char err[160] = "";
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    apply(&c, &c, err, sizeof(err));
+    xSemaphoreGive(s_lock);
+}
+
+typedef struct {
+    const http_sim_init_t *init;
+    TaskHandle_t caller;
+    int result;
+} init_job_t;
+
+static void init_task(void *arg)
+{
+    init_job_t *job = arg;
+    job->result = hs_core_init(job->init);
+    ESP_LOGI(TAG, "core init done, stack left %u bytes", (unsigned)uxTaskGetStackHighWaterMark(NULL));
+    xTaskNotifyGive(job->caller);
+    vTaskDelete(NULL);
+}
+
+int http_sim_start(const http_sim_init_t *init)
+{
+    if (s_started) return HS_OK;
+    s_lock = xSemaphoreCreateMutex();
+    s_jobs = xQueueCreate(HS_QUEUE, sizeof(job_t));
+    if (!s_lock || !s_jobs) return HS_ERR_NO_MEM;
+    for (int i = 0; i < HS_WORKERS; i++) {
+        char name[12];
+        snprintf(name, sizeof(name), "hs_wk%d", i);
+        if (xTaskCreatePinnedToCoreWithCaps(worker_task, name, HS_WORKER_STACK, NULL, tskIDLE_PRIORITY + 4, NULL,
+                                            tskNO_AFFINITY, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+            ESP_LOGE(TAG, "cannot create worker %d", i);
+            return HS_ERR_NO_MEM;
+        }
+    }
+    // The first profile load (parse + validate routes.json, NVS read) needs ~3.5 KB of stack:
+    // run it in a short-lived internal-stack task so the caller (main task) can stay small.
+    init_job_t job = {init, xTaskGetCurrentTaskHandle(), HS_ERR_NO_MEM};
+    if (xTaskCreate(init_task, "hs_init", HS_INIT_STACK, &job, tskIDLE_PRIORITY + 5, NULL) != pdPASS) return HS_ERR_NO_MEM;
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    int e = job.result;
+    if (e != HS_OK) return e;
+    static const hs_device_ops_t ops = {
+        .apply_config = op_apply_config,
+        .profile_changed = op_profile_changed,
+        .listener_status = op_listener_status,
+        .tls_regenerate = op_tls_regenerate,
+    };
+    hs_core_set_device_ops(&ops);
+#if CONFIG_ESP_HTTPS_SERVER_ENABLE
+    esp_event_handler_register(ESP_HTTPS_SERVER_EVENT, HTTPS_SERVER_EVENT_ERROR, on_https_event, NULL);
+#endif
+    sd_service_on_event(on_sd_event, NULL);
+    s_started = true;
+    http_sim_config_t c;
+    http_sim_get_config(&c);
+    char err[160] = "";
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (!http_dir_exists()) ESP_LOGI(TAG, "no " HS_HTTP_ROOT " folder on the SD card: listeners wait for it");
+    e = apply(NULL, &c, err, sizeof(err));
+    xSemaphoreGive(s_lock);
+    if (e != HS_OK) ESP_LOGE(TAG, "%s", err);
+    return e;
+}
+
+void http_sim_stop(void)
+{
+    if (!s_started) return;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    stop_listener(&s_http);
+    stop_https();
+    xSemaphoreGive(s_lock);
+}
