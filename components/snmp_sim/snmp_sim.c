@@ -54,6 +54,7 @@ typedef struct {
     bool     storage;
     volatile bool stop, worker_running;
     uint32_t last_poll;
+    volatile bool rescan_req; /* poll()/storage back with the worker running: rescan there */
 } sim_g_t;
 
 static sim_g_t *G;
@@ -535,7 +536,7 @@ static void rescan_locked(void)
         ssp_mutex_lock(d->lock, UINT32_MAX);
         sim_index_t *dead = NULL;
         size_t fb = 0;
-        if (!d->busy) {
+        if (!d->busy && !d->hold) { /* held: an upload replaces the file */
             d->present = false;
             dead = drop_dataset(d, &fb);
         }
@@ -554,7 +555,9 @@ static void worker(void *arg)
         ssp_event_wait(G->ev, 500);
         if (G->stop) break;
         uint32_t now = ssp_now_ms();
-        if (G->cfg.watch_interval_ms && G->storage && now - G->last_poll >= G->cfg.watch_interval_ms) {
+        if (G->storage && (G->rescan_req ||
+                           (G->cfg.watch_interval_ms && now - G->last_poll >= G->cfg.watch_interval_ms))) {
+            G->rescan_req = false;
             G->last_poll = now;
             rescan();
         }
@@ -667,7 +670,14 @@ void snmp_sim_set_storage_available(bool available)
     if (!G) return;
     G->storage = available;
     if (available) {
-        rescan();
+        /* With the worker, the directory scan (about 3 KB of stack) runs there, not in the
+         * caller (an SD event or a writer's task). */
+        if (G->cfg.background) {
+            G->rescan_req = true;
+            ssp_event_signal(G->ev);
+        } else {
+            rescan();
+        }
         return;
     }
     for (int i = 0; i < SNMP_SIM_MAX_DATASETS; i++) {
@@ -732,9 +742,13 @@ void snmp_sim_file_end_write(const char *path)
 void snmp_sim_poll(void)
 {
     if (!G || !G->storage) return;
-    rescan();
-    if (!G->cfg.background) run_all_pending();
-    else ssp_event_signal(G->ev);
+    if (!G->cfg.background) {
+        rescan();
+        run_all_pending();
+        return;
+    }
+    G->rescan_req = true;   /* the worker rescans: callers (upload hooks) have small stacks */
+    ssp_event_signal(G->ev);
 }
 
 /* ---------------- lookups ---------------- */
