@@ -13,6 +13,7 @@ PlatformIO + ESP-IDF 5.5 firmware for the
 | `gfx`: text (Waveshare fonts), lines, rectangles, 7x7 glyphs | works |
 | Display service: toolbar, placeholder image area, status screen, redraw policy | works |
 | PWR button: short press toggles the status screen | works |
+| SHTC3 temperature/humidity: 10 s sampling, 24 h history, calibration offsets | works (log only; web/MCP/SNMP later) |
 | Wi-Fi, web, MCP, SD, FTP, image pipeline, audio, SNMP, simulation | not yet |
 
 ## Build, flash, monitor
@@ -71,6 +72,21 @@ Serial/JTAG port sees a host, VBAT stays at or above 4.15 V without falling, or 
 more than 20 mV in 5 min (charging). A USB charger without a host and a battery that is
 already full and not rising may be shown as battery.
 
+## Sensors (SHTC3)
+
+- Shared I2C master bus on GPIO47/48 (`board_i2c_bus()`), also for the RTC (0x51) and the
+  codec (0x18). At boot the log shows which of 0x70, 0x51 and 0x18 answer.
+- Every 10 s: wake, normal-mode measurement with CRC check, sleep. The latest value is
+  cached (0.01 °C, 0.01 %RH, timestamp, status); after 3 failed reads in a row it is
+  `unavailable`. Readers (`sensors_get`) never touch I2C.
+- One average per minute into a 24 h ring buffer (1440 points) in PSRAM, lost on reboot
+  (`sensors_history`). The log prints each minute's average.
+- Calibration offsets (`sensors_set_calibration`, ±20 °C / ±30 %RH) live in NVS and are
+  applied on read, also to past history. Default 0. The sensor sits next to the ESP32-S3, so
+  it reads a few degrees high (Waveshare's example subtracts a fixed 4 °C); set the offset
+  once against a reference thermometer.
+- The SHTC3 ID register is read at start (`sensors_shtc3_id()`, for ENTITY-MIB later).
+
 ## Flash layout
 
 | Partition | Offset | Size |
@@ -91,6 +107,7 @@ when the table has no `ota_0` partition.
 | `gfx` | Drawing on the 2bpp frame: pixels, lines, rectangles, text, 7x7 glyphs; fonts from Waveshare (ST BSD licence, header kept) |
 | `sys_info` | Battery cache (mV, %, USB), periodic heap log |
 | `display_svc` | Display task, toolbar, placeholder, status screen, redraw policy, preview render |
+| `sensors` | SHTC3 driver, 10 s sampling cache, 24 h PSRAM history, NVS calibration |
 | `src/main.c` | Start-up: NVS, board, services, buttons |
 
 ## Changes
@@ -103,3 +120,6 @@ when the table has no `ota_0` partition.
 - **Phase 1**: `gfx` with Waveshare fonts and glyphs; `sys_info` battery %; `display_svc`
   with toolbar, placeholder image area, status screen and redraw policy; PWR short press
   toggles the status screen.
+- **Phase 2**: `sensors` with the SHTC3 on the shared I2C bus: 10 s sampling cache,
+  unavailable after 3 misses, 1-minute averages for 24 h in PSRAM, calibration offsets in
+  NVS, ID register.

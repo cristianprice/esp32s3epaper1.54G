@@ -6,6 +6,7 @@
 #include "esp_log.h"
 #include "esp_psram.h"
 #include "nvs_flash.h"
+#include "sensors.h"
 #include "sys_info.h"
 
 static const char *TAG = "main";
@@ -47,6 +48,13 @@ void app_main(void)
 
     ESP_ERROR_CHECK(sys_info_start());
     ESP_ERROR_CHECK(display_svc_start());
+    esp_err_t err = board_i2c_init();
+    if (err == ESP_OK) {
+        err = sensors_start();
+    }
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "sensors not started: %s", esp_err_to_name(err));
+    }
     ESP_ERROR_CHECK(board_buttons_start(on_button));
 
     ESP_LOGI(TAG, "started; internal free %u min %u, PSRAM free %u",
