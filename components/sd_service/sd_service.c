@@ -38,7 +38,9 @@ static const char *TAG = "sd";
 struct sd_file {
     FIL fil;
     bool write;
+    char *hook_path;   // write hook covers this file: sd_write_end() at close (sd_hooks.c)
 };
+char *sd_hook_path_dup(const char *vpath);
 
 static SemaphoreHandle_t s_mtx;           // recursive: mount state, metadata ops
 static sdmmc_card_t *s_card;              // non-NULL while mounted
@@ -869,6 +871,7 @@ esp_err_t sd_mkdir(const char *vpath, bool parents)
 static esp_err_t unlink_checked(const char *vpath, int want)  // want: 0 file, 1 dir, -1 any
 {
     char p[SD_ABS_MAX], v[SD_VPATH_MAX];
+    const bool hook = sd_write_begin(vpath);
     LOCK();
     esp_err_t err = ff_path(vpath, p, sizeof p, v);
     if (err == ESP_OK && strcmp(v, "/") == 0) {
@@ -888,6 +891,9 @@ static esp_err_t unlink_checked(const char *vpath, int want)  // want: 0 file, 1
         err = fr_err(f_unlink(p));
     }
     UNLOCK();
+    if (hook) {
+        sd_write_end(vpath);
+    }
     return err;
 }
 
@@ -898,6 +904,7 @@ esp_err_t sd_delete(const char *vpath) { return unlink_checked(vpath, -1); }
 esp_err_t sd_rename(const char *from, const char *to)
 {
     char pf[SD_ABS_MAX], pt[SD_ABS_MAX], vf[SD_VPATH_MAX], vt[SD_VPATH_MAX];
+    const bool hook_from = sd_write_begin(from), hook_to = sd_write_begin(to);
     LOCK();
     esp_err_t err = ff_path(from, pf, sizeof pf, vf);
     if (err == ESP_OK) {
@@ -918,6 +925,12 @@ esp_err_t sd_rename(const char *from, const char *to)
         err = fr_err(f_rename(pf, pt));
     }
     UNLOCK();
+    if (hook_from) {
+        sd_write_end(from);
+    }
+    if (hook_to) {
+        sd_write_end(to);
+    }
     return err;
 }
 
@@ -935,6 +948,7 @@ esp_err_t sd_open(const char *vpath, sd_open_mode_t mode, sd_file_t **out)
     case SD_OPEN_WRITE_AT: fm = FA_WRITE | FA_OPEN_ALWAYS; break;
     default: return ESP_ERR_INVALID_ARG;
     }
+    const bool hook = mode != SD_OPEN_READ && sd_write_begin(vpath);
     LOCK();
     esp_err_t err = ff_path(vpath, p, sizeof p, v);
     if (err == ESP_OK && strcmp(v, "/") == 0) {
@@ -967,6 +981,12 @@ esp_err_t sd_open(const char *vpath, sd_open_mode_t mode, sd_file_t **out)
         heap_caps_free(f);
     }
     UNLOCK();
+    if (hook && err == ESP_OK) {
+        f->hook_path = sd_hook_path_dup(vpath);
+    }
+    if (hook && (err != ESP_OK || f->hook_path == NULL)) {
+        sd_write_end(vpath);
+    }
     return err;
 }
 
@@ -1090,7 +1110,12 @@ esp_err_t sd_close(sd_file_t *f)
         xSemaphoreGive(s_bounce_mtx);
     }
     UNLOCK();
+    char *hook_path = f->hook_path;
     heap_caps_free(f);
+    if (hook_path) {
+        sd_write_end(hook_path);
+        heap_caps_free(hook_path);
+    }
     return fr_err(fr);
 }
 

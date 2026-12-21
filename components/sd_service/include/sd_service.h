@@ -147,6 +147,17 @@ void sd_file_unlock(const char *vpath);
 // true if vpath is locked, or is a folder containing a locked file. *owner if not NULL.
 bool sd_file_busy(const char *vpath, const char **owner);
 
+// ---- write hooks (sd_hooks.c) ----
+// fn(abs_path, true) runs before and fn(abs_path, false) after every write-mode open..close,
+// delete and rename of a path under `prefix` (a folder such as "/snmp", case-insensitive),
+// in the caller's task, outside the card mutex. abs_path is "/sdcard/...". Up to 2 hooks.
+typedef void (*sd_write_hook_t)(const char *abs_path, bool begin, void *arg);
+esp_err_t sd_service_set_write_hook(const char *prefix, sd_write_hook_t fn, void *arg);
+// Brackets for a sequence of operations on one file (they nest per path, so the hooks see a
+// single begin/end). true if a hook covers the path; sd_write_end() must follow either way.
+bool sd_write_begin(const char *vpath);
+void sd_write_end(const char *vpath);
+
 #ifdef __cplusplus
 }
 #endif
