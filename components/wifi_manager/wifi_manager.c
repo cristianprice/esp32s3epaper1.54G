@@ -44,6 +44,25 @@
 
 static const char *TAG = "wifi_mgr";
 
+static portMUX_TYPE s_perf_mux = portMUX_INITIALIZER_UNLOCKED;
+static int s_perf_holds;
+
+void wifi_manager_perf_hold(bool on)
+{
+    portENTER_CRITICAL(&s_perf_mux);
+    const int before = s_perf_holds;
+    s_perf_holds += on ? 1 : -1;
+    if (s_perf_holds < 0) {
+        s_perf_holds = 0;
+    }
+    const int after = s_perf_holds;
+    portEXIT_CRITICAL(&s_perf_mux);
+    if ((before == 0) != (after == 0)) {
+        esp_err_t err = esp_wifi_set_ps(after ? WIFI_PS_NONE : WIFI_PS_MIN_MODEM);
+        ESP_LOGD(TAG, "power save %s: %s", after ? "off" : "on", esp_err_to_name(err));
+    }
+}
+
 #define STA_RETRY_FAST_MS    2000   /**< Delay between the first reconnect attempts. */
 #define STA_RETRY_FAST_COUNT 5      /**< Attempts at the fast rate before slowing down. */
 #define STA_RETRY_SLOW_MS    30000  /**< Later attempts: rare, as each one disturbs AP clients. */

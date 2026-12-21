@@ -14,6 +14,7 @@
 #include "mcp_tools.h"
 #include "net_services.h"
 #include "power.h"
+#include "sd_service.h"
 #include "nvs_flash.h"
 #include "sensors.h"
 #include "sys_info.h"
@@ -127,6 +128,11 @@ void app_main(void)
         ESP_LOGE(TAG, "sensors not started: %s", esp_err_to_name(err));
     }
 
+    err = sd_service_start();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "SD service: %s", esp_err_to_name(err));
+    }
+
     ESP_ERROR_CHECK(net_services_init());
     const bool force_ap = boot_held_at_start();
     ESP_ERROR_CHECK(wifi_manager_start(force_ap, net_services_on_wifi, NULL));
@@ -139,6 +145,7 @@ void app_main(void)
     ESP_ERROR_CHECK(device_api_register_rest());
     ESP_ERROR_CHECK(web_ui_register());
     ESP_ERROR_CHECK(mcp_tools_register_core());
+    ESP_ERROR_CHECK(mcp_tools_register_sd());
     ESP_ERROR_CHECK(mcp_server_register_http());
     ESP_ERROR_CHECK(http_server_start());
 

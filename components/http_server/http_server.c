@@ -9,6 +9,8 @@
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include "freertos/queue.h"
+#include "freertos/task.h"
 
 static const char *TAG = "http";
 
@@ -252,6 +254,87 @@ bool http_query_int(httpd_req_t *req, const char *key, long *out)
     return true;
 }
 
+// ---- async workers ----
+
+typedef struct {
+    httpd_req_t *req;
+    http_async_fn_t fn;
+} async_job_t;
+
+static QueueHandle_t s_async_q;
+static SemaphoreHandle_t s_async_free;   // counts idle workers
+
+static void async_worker(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        async_job_t job;
+        if (xQueueReceive(s_async_q, &job, portMAX_DELAY) != pdTRUE) {
+            continue;
+        }
+        esp_err_t err = job.fn(job.req);
+        if (err != ESP_OK) {
+            httpd_sess_trigger_close(job.req->handle, httpd_req_to_sockfd(job.req));
+        }
+        httpd_req_async_handler_complete(job.req);
+        xSemaphoreGive(s_async_free);
+    }
+}
+
+static esp_err_t async_init(void)
+{
+    s_async_q = xQueueCreate(HTTP_ASYNC_WORKERS, sizeof(async_job_t));
+    s_async_free = xSemaphoreCreateCounting(HTTP_ASYNC_WORKERS, HTTP_ASYNC_WORKERS);
+    if (s_async_q == NULL || s_async_free == NULL) {
+        return ESP_ERR_NO_MEM;
+    }
+    for (int i = 0; i < HTTP_ASYNC_WORKERS; i++) {
+        char name[12];
+        snprintf(name, sizeof name, "http_io%d", i);
+        if (xTaskCreate(async_worker, name, HTTP_ASYNC_STACK, NULL, 5, NULL) != pdPASS) {
+            return ESP_ERR_NO_MEM;
+        }
+    }
+    return ESP_OK;
+}
+
+int http_async_busy(void)
+{
+    return s_async_free ? HTTP_ASYNC_WORKERS - (int)uxSemaphoreGetCount(s_async_free) : 0;
+}
+
+esp_err_t http_run_async(httpd_req_t *req, http_async_fn_t fn)
+{
+    if (s_async_q == NULL || xSemaphoreTake(s_async_free, 0) != pdTRUE) {
+        httpd_resp_set_hdr(req, "Retry-After", "5");
+        return http_send_error(req, "503 Service Unavailable", "%d file transfers already running; retry later",
+                               HTTP_ASYNC_WORKERS);
+    }
+    async_job_t job = { .fn = fn };
+    if (httpd_req_async_handler_begin(req, &job.req) != ESP_OK) {
+        xSemaphoreGive(s_async_free);
+        return http_send_error(req, "503 Service Unavailable", "out of memory");
+    }
+    xQueueSend(s_async_q, &job, portMAX_DELAY);  // a free worker exists, so this never blocks long
+    return ESP_OK;
+}
+
+esp_err_t http_send_raw(httpd_req_t *req, const char *buf, size_t len)
+{
+    while (len > 0) {
+        int n = httpd_send(req, buf, len);
+        if (n == HTTPD_SOCK_ERR_TIMEOUT) {
+            continue;
+        }
+        if (n <= 0) {
+            return ESP_FAIL;
+        }
+        buf += n;
+        len -= (size_t)n;
+    }
+    return ESP_OK;
+}
+
 // ---- server ----
 
 static esp_err_t not_found(httpd_req_t *req, httpd_err_code_t code)
@@ -273,13 +356,18 @@ esp_err_t http_server_start(void)
     cfg.ctrl_port = HTTP_SERVER_CTRL_PORT;
     cfg.stack_size = HTTP_SERVER_STACK;
     cfg.max_uri_handlers = HTTP_SERVER_MAX_ROUTES + 1;
-    cfg.max_open_sockets = 6;
+    cfg.max_open_sockets = HTTP_MAX_SOCKETS;
     cfg.lru_purge_enable = true;
     cfg.recv_wait_timeout = 10;
     cfg.send_wait_timeout = 10;
     cfg.uri_match_fn = httpd_uri_match_wildcard;
 
-    esp_err_t err = httpd_start(&s_server, &cfg);
+    esp_err_t err = async_init();
+    if (err != ESP_OK) {
+        unlock();
+        return err;
+    }
+    err = httpd_start(&s_server, &cfg);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "httpd_start on %d failed: %s", cfg.server_port, esp_err_to_name(err));
         s_server = NULL;

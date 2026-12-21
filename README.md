@@ -18,10 +18,11 @@ PlatformIO + ESP-IDF 5.5 firmware for the
 | Wi-Fi: station or open soft-AP, 20 s fallback, periodic retry, BOOT reset | works |
 | mDNS `simstation-154g.local` (`_http._tcp`, `_mcp._tcp` on 8080) | works |
 | Time: Europe/Bucharest local time, PCF85063 RTC (UTC) at boot, SNTP on every reconnect and hourly, RTC set from SNTP | works |
-| HTTP server on 8080, embedded web app (Status, Wi-Fi tabs; others placeholders) | works |
+| HTTP server on 8080, embedded web app (Status, Wi-Fi, SD card tabs; others placeholders) | works |
+| SD card: mount at boot and on demand, insert/remove detection, REST (streamed, any size, Range), web file browser, MCP tools | works (physical insert/remove not tried yet) |
 | REST API: status, Wi-Fi, sensors (values, history, calibration), display, reboot | works |
 | MCP server `POST /mcp` (Streamable HTTP, stateless, tools only): system, Wi-Fi, sensor, display tools | works |
-| SD, FTP, image pipeline, audio, SNMP, simulation | not yet |
+| FTP, image pipeline, audio, SNMP, simulation | not yet |
 
 ## Build, flash, monitor
 
@@ -98,7 +99,10 @@ Open `http://simstation-154g.local:8080/` (or `http://<ip>:8080/`; in soft-AP mo
   reboot.
 - **Wi-Fi:** current connection, scan (click a network to fill its name), connect (saved or
   until reboot), forget, hostname.
-- **SD card, Screen, Audio, Simulation, SNMP:** placeholders; later phases add them.
+- **SD card:** card info (type, file system, free space, serial, bus) with mount/unmount;
+  file browser with breadcrumbs, upload (button or drag and drop, one file at a time with a
+  progress bar and rate), download, open in the browser, rename/move, delete, new folder.
+- **Screen, Audio, Simulation, SNMP:** placeholders; later phases add them.
 
 The server (`http_server`) listens on 8080 with control port 32780 (other httpd instances
 will use other control ports), wildcard URI matching and room for 112 routes. Each service
@@ -123,6 +127,14 @@ JSON in and out; no authentication. Errors are `{"error": "..."}` with a 4xx/5xx
 | `GET /api/display` | Screen, toolbar contents, refresh state |
 | `POST /api/display/status` | `{"on": true}` / `{"on": false}`; empty body toggles |
 | `POST /api/reboot` | Reboot after 1 s |
+| `GET /api/sd` | Card: mounted, type, file system, capacity, total/free/used bytes, CID (name, serial, date), bus |
+| `GET /api/sd/list?path=/images&offset=&limit=` | Folder entries `{name, dir, size, mtime, modified}` (limit 0 = all) |
+| `GET /api/sd/file?path=` | Download (streamed; `Content-Length`, `Range: bytes=` gives 206; `&download=1` adds `Content-Disposition`) |
+| `PUT /api/sd/file?path=` | Upload the raw body (any size, `Content-Length` required; `&overwrite=0` refuses an existing file). Written to `<path>.upload`, then renamed, so a failed upload never leaves a partial file under the real name. 201 with size and time |
+| `DELETE /api/sd/file?path=` | Delete a file or an empty folder |
+| `POST /api/sd/mkdir` | `{"path": "/a/b", "parents": true}` |
+| `POST /api/sd/move` | `{"from": "/a.txt", "to": "/b/a.txt"}` (fails if `to` exists) |
+| `POST /api/sd/mount` | `{"mount": true}` mounts; `{"mount": false}` unmounts (409 while files are open) |
 | `POST /api/power/off` | Power off (see Buttons). Optional `{"wake_after_s": n}`: on USB also wake after n s (for remote tests) |
 
 Examples:
@@ -131,6 +143,9 @@ Examples:
     curl "http://simstation-154g.local:8080/api/sensors/history?minutes=1440&points=120"
     curl -X POST -d '{"ssid":"MyNet","password":"secret123"}' http://192.168.4.1:8080/api/wifi
     curl -X POST -d '{"temp_offset_c":-3.2}' http://simstation-154g.local:8080/api/sensors/calibration
+    curl -T photo.jpg "http://simstation-154g.local:8080/api/sd/file?path=/images/photo.jpg"
+    curl -o rec.wav "http://simstation-154g.local:8080/api/sd/file?path=/recordings/rec.wav"
+    curl "http://simstation-154g.local:8080/api/sd/list?path=/images"
 
 The station password is never returned by any endpoint.
 
@@ -164,6 +179,11 @@ client host cannot resolve `.local` names, use the IP shown on the e-paper.
 | `sensor_read` | Temperature, humidity, age |
 | `sensor_history` | `minutes` (1..1440), `points` (2..120): `[age_min, temperature_c, humidity_pct]` |
 | `sensor_set_calibration` | `temp_offset_c`, `rh_offset_pct` |
+| `sd_info` | Card state, capacity, free space, CID |
+| `sd_list` | `path`, `offset`, `limit` (1..1000, default 200) |
+| `sd_read` | `path`, `offset`, `length` (at most 256 KB per call), `encoding` auto/text/base64; returns `data`, `size`, `eof` |
+| `sd_write` | `path`, `data`, `encoding` text/base64, `mode` overwrite/create/append. Large files: chunks of up to ~512 KB of base64, first `overwrite`, then `append` (MCP requests are capped at 1 MB) |
+| `sd_delete`, `sd_mkdir` (`parents`), `sd_move` (`from`, `to`) | As the REST calls |
 | `display_status` | Screen, toolbar contents, refresh state |
 | `display_show_status` | `on` (default true): status page or back to the image |
 
@@ -175,6 +195,54 @@ Quick test with curl:
 
 Tools live with their service: a component builds a `mcp_tool_t` array and registers it with
 `mcp_tools_register_array()` at boot; handlers call the same `device_api` functions as REST.
+
+## SD card
+
+TF slot on SDMMC 1-bit (CLK 39, CMD 41, D0 40) at 40 MHz, FATFS with long file names,
+mounted at `/sdcard` (component `sd_service`). FAT12/16/32 cards only: exFAT is not enabled
+in this ESP-IDF build, and the firmware never formats a card.
+
+**Layout:** created on every mount if missing:
+
+| Folder | Used by |
+|---|---|
+| `/images` | screen images (Phase 8) |
+| `/recordings` | audio recordings (Phase 9) |
+| `/snmp` | simulated SNMP datasets (`.snmprec`, `.walk`) (Phase 11) |
+| `/http` | simulated HTTP(S) profiles (Phase 12) |
+
+**Paths:** REST, MCP and FTP take paths relative to the card root (`/images/a.png`).
+Repeated slashes and `.` are folded; `..`, backslash, `:`, control characters and `*?"<>|`
+are rejected (400), so nothing outside `/sdcard` can be reached. Names ending in a dot or a
+space are refused (FAT would silently strip them).
+
+**Card in and out:** there is no card-detect pin. A mounted card is checked every 2 s
+(CMD13); a card that stops answering is reported removed and unmounted once its open files
+are closed. Without a card a mount is tried every 3 s, so a card inserted later is picked up.
+`POST /api/sd/mount {"mount": false}` (or Unmount in the web app) unmounts and keeps the card
+unmounted while it stays in the slot, so it can be pulled safely; the next card inserted is
+mounted automatically. Listeners (`sd_service_on_event()`) get insert/remove events with a
+timestamp, for ENTITY-MIB later. Free space is counted in the background after each mount
+(about 3 s on a 32 GB card) and kept current by FATFS afterwards.
+
+**Busy files:** `sd_file_lock()` marks a file in use (a recording, the image on screen):
+delete, rename and overwrite (REST, MCP, FTP) are refused (409, FTP `550 File busy`) until it
+is unlocked.
+
+**Transfers:** up- and downloads run in two worker tasks (esp_http_server async requests)
+with 16 KB internal DMA-capable buffers, so they have no size limit and do not hold the web
+server: `/api/status` kept answering in 0.05-0.5 s during a 50 MB transfer. A third
+simultaneous transfer gets 503 with `Retry-After`. During a transfer Wi-Fi modem power save
+is off (`wifi_manager_perf_hold()`), and back on afterwards.
+
+**Measured** (device RSSI -50 dBm; the test host is itself on Wi-Fi through the same access
+point, so every byte crosses the air twice; the sha256 of the 50 MB file matched):
+
+| Transfer | Rate |
+|---|---|
+| `curl -T` 50 MB upload (PUT) | 1.2-1.8 MB/s (the card write itself runs at about 1.9 MB/s) |
+| `curl` 50 MB download (GET) | 1.3 MB/s (the card reads about 4 MB/s; the network is the limit) |
+| MCP `sd_write` 1.5 MB in 384 KB base64 chunks, read back with `sd_read` | identical |
 
 ## Time
 
@@ -301,16 +369,17 @@ when the table has no `ota_0` partition.
 | `epd_1in54g` | 200x200 4-colour e-paper driver (from Waveshare's IDF example), power cycle per refresh |
 | `gfx` | Drawing on the 2bpp frame: pixels, lines, rectangles, text, 7x7 glyphs; fonts from Waveshare (ST BSD licence, header kept) |
 | `sys_info` | Battery cache (mV, %, USB), periodic heap log |
+| `sd_service` | SD card: mount, insert/remove probe, card info, path rules, file I/O, busy locks |
 | `power` | Power-off sequence, deep sleep and wake on PWR, reset reason and wake cause |
 | `display_svc` | Display task, toolbar, placeholder, status screen, redraw policy, preview render |
 | `sensors` | SHTC3 driver, 10 s sampling cache, 24 h PSRAM history, NVS calibration |
 | `wifi_manager` | Ported from `esp32_mcp`: station or open soft-AP (exclusive), NVS config, 20 s fallback, retry from the fallback, scan |
 | `net_services` | Hostname (NVS), mDNS, SNTP, PCF85063 RTC driver, Wi-Fi state to the display |
-| `http_server` | esp_http_server on 8080, route registration API, JSON/body/query helpers, PSRAM cJSON |
+| `http_server` | esp_http_server on 8080, route registration API, async workers for long transfers, JSON/body/query helpers, PSRAM cJSON |
 | `web_ui` | The embedded web app (`web/`, bundled by `tools/build_web.py`) served at `/` |
-| `device_api` | Service functions shared by REST and MCP (status, Wi-Fi, sensors, display, reboot) and the REST routes |
+| `device_api` | Service functions shared by REST and MCP (status, Wi-Fi, sensors, display, power, SD) and the REST routes |
 | `mcp_server` | Ported from `esp32_mcp`: JSON-RPC core, tool registry, result builders, PSRAM memory; `/mcp` on the 8080 server |
-| `mcp_tools` | Registration helper and the system, Wi-Fi, sensor and display tools |
+| `mcp_tools` | Registration helper and the system, Wi-Fi, sensor, display and SD tools |
 | `src/main.c` | Start-up: NVS, board, services, buttons |
 
 ## Changes
@@ -344,6 +413,12 @@ when the table has no `ota_0` partition.
   power-off page, battery latch release, deep sleep with PWR wake on USB), REST
   `POST /api/power/off`, MCP `power_off`, web Power card button; long press is now 3 s; the
   display restores the previous screen after a power cycle.
+- **Phase 6: SD card**: `sd_service` (mount at boot and on demand, CMD13 probe and auto-mount,
+  card info, path normalisation, FATFS file I/O, busy locks, insert/remove events, standard
+  folders, unmount in the shutdown hook); `/api/sd` REST with streamed up/downloads in two
+  async workers (Range, 100-continue, atomic replace); SD card tab; MCP `sd_*` tools; Wi-Fi
+  power save off during transfers; lwIP 32 sockets and 64 KB TCP windows, larger Wi-Fi A-MPDU
+  windows.
 - **Version label**: the firmware version is `git describe` of the tree it was built from,
   recomputed on every build (`tools/fw_version.py`); it used to stay at the last CMake
   configure.

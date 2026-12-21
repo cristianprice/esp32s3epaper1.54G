@@ -16,6 +16,9 @@
 //   GET  /api/display                display state
 //   POST /api/display/status         {"on": true|false} (omitted = toggle)
 //   POST /api/reboot
+//   GET /api/sd, GET /api/sd/list?path=&offset=&limit=, GET|PUT|DELETE /api/sd/file?path=,
+//   POST /api/sd/mkdir {path,parents}, POST /api/sd/move {from,to}, POST /api/sd/mount {mount}
+//                                    (sd_api.c; file transfers run in the async workers)
 //   POST /api/power/off              {"wake_after_s": n} optional (tests: timer wake on USB)
 #pragma once
 
@@ -31,7 +34,8 @@ extern "C" {
 
 #define API_APPLY_DELAY_MS 1000  // Wi-Fi changes and reboots wait so the reply leaves first
 
-esp_err_t device_api_register_rest(void);
+esp_err_t device_api_register_rest(void);   // also registers the SD routes
+esp_err_t device_api_register_sd_rest(void);
 
 cJSON *api_status_json(void);
 cJSON *api_time_json(void);
@@ -61,6 +65,14 @@ void api_reboot(uint32_t delay_ms);
 // Starts the power-off sequence (see power.h). wake_after_s 0 = wake only by PWR.
 esp_err_t api_power_off(const char *reason, uint32_t wake_after_s, char *msg, size_t len);
 cJSON *api_power_json(void);
+
+// ---- SD card (sd_api.c) ----
+cJSON *api_sd_info_json(void);
+// Directory listing {path, entries[{name,dir,size,mtime,modified}], total, offset, truncated};
+// limit 0 = all. Errors are sd_service codes (sd_err_str()).
+esp_err_t api_sd_list_json(const char *path, int offset, int limit, cJSON **out);
+// HTTP status line for an sd_service error.
+const char *api_sd_http_status(esp_err_t err);
 
 #ifdef __cplusplus
 }

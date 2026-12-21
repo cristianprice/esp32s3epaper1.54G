@@ -229,7 +229,7 @@ esp_err_t device_api_register_rest(void)
         { "/api/reboot", HTTP_POST, post_reboot },
         { "/api/power/off", HTTP_POST, post_power_off },
     };
-    esp_err_t first = ESP_OK;
+    esp_err_t first = device_api_register_sd_rest();
     for (size_t i = 0; i < sizeof routes / sizeof routes[0]; i++) {
         esp_err_t err = http_server_route(routes[i].uri, routes[i].method, routes[i].fn);
         if (first == ESP_OK) {

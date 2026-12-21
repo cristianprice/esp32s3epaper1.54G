@@ -2,8 +2,6 @@
 // them adds its own web/js/NN_<name>.js calling App.tab() with the same id, and removes the
 // line here.
 "use strict";
-laterTab("sd", "SD card", 30, ["File browser: list, upload, download, delete, mkdir, rename",
-  "Show an image on the screen", "FTP server switch, read-only mode and sessions"]);
 laterTab("screen", "Screen", 40, ["Upload or pick an image from the SD card",
   "Rotation, fit and dithering options with a preview", "Clear, status screen"]);
 laterTab("audio", "Audio", 50, ["Record with timer and level meter", "Recordings: play on the device or in the browser, download, delete",

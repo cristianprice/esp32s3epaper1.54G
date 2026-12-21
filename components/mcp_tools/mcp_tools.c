@@ -264,7 +264,8 @@ esp_err_t mcp_tools_register_core(void)
     mcp_server_set_instructions(
         "You control SimStation-154G, a Waveshare ESP32-S3-ePaper-1.54G board with a 200x200 "
         "4-colour e-paper (black, white, yellow, red; a refresh takes about 20 s), an SHTC3 "
-        "temperature/humidity sensor and a battery. Call device_info first. Tool calls run one at "
+        "temperature/humidity sensor, a battery and an SD card (sd_* tools; paths relative to the card "
+        "root). Call device_info first. Tool calls run one at "
         "a time. Wi-Fi changes apply 1 s after the reply and may move the device to a new "
         "address; it stays reachable as <hostname>.local (default simstation-154g.local) on port 8080.");
     esp_err_t err = mcp_tools_register_array(TOOLS, sizeof TOOLS / sizeof TOOLS[0]);

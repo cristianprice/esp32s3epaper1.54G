@@ -9,6 +9,11 @@
 // Handlers run one at a time in the server task (stack HTTP_SERVER_STACK). Bodies should be
 // received into PSRAM with http_recv_body()/http_recv_json().
 //
+// Long transfers (SD card up- and downloads) must not hold that task: such a handler calls
+// http_run_async(), which hands the request to one of HTTP_ASYNC_WORKERS worker tasks
+// (esp_http_server async requests) and returns at once, so the web app and MCP keep being
+// served on the other connections meanwhile. When every worker is busy the client gets 503.
+//
 // cJSON allocates from PSRAM (hooks installed by http_server_json_init(), called at start).
 #pragma once
 
@@ -27,6 +32,9 @@ extern "C" {
 #define HTTP_SERVER_MAX_ROUTES  112
 #define HTTP_SERVER_STACK       10240
 #define HTTP_JSON_MAX_BODY      (64 * 1024)
+#define HTTP_MAX_SOCKETS        7       // open connections on 8080
+#define HTTP_ASYNC_WORKERS      2
+#define HTTP_ASYNC_STACK        5120
 
 // Queues (before start) or installs a route. The struct is copied; `uri` must stay valid.
 esp_err_t http_server_register(const httpd_uri_t *route);
@@ -35,6 +43,18 @@ esp_err_t http_server_route(const char *uri, httpd_method_t method, esp_err_t (*
 
 esp_err_t http_server_start(void);
 httpd_handle_t http_server_handle(void);
+
+// Runs fn(req) in a worker task. Call it from a handler and return its result. fn returns
+// ESP_OK after sending a complete response, anything else to close the connection (for
+// example when a request body was not read to the end).
+typedef esp_err_t (*http_async_fn_t)(httpd_req_t *req);
+esp_err_t http_run_async(httpd_req_t *req, http_async_fn_t fn);
+// Busy workers right now (0..HTTP_ASYNC_WORKERS).
+int http_async_busy(void);
+
+// Sends raw bytes on the request's connection (all of them). For handlers that write their
+// own status line and headers (Content-Length, Range replies).
+esp_err_t http_send_raw(httpd_req_t *req, const char *buf, size_t len);
 
 // Installs the PSRAM-preferring cJSON allocator (idempotent).
 void http_server_json_init(void);

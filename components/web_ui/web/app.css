@@ -62,6 +62,23 @@ ul.nets li:hover { background: var(--bg); }
 .chart .h { stroke: var(--rh); fill: none; stroke-width: 2; }
 .legend { display: flex; gap: 14px; font-size: 12px; color: var(--muted); margin-top: 4px; }
 .legend i { display: inline-block; width: 12px; height: 3px; vertical-align: middle; margin-right: 4px; }
+.crumbs { font-size: 14px; margin-bottom: 4px; overflow-wrap: anywhere; }
+.crumbs a, .files a { color: var(--accent2); text-decoration: none; }
+.files a.dir { font-weight: 600; }
+table.ftable { width: 100%; border-collapse: collapse; font-size: 14px; margin-top: 10px; }
+.ftable th { text-align: left; color: var(--muted); font-weight: 400; font-size: 12px; border-bottom: 1px solid var(--line); padding: 4px; }
+.ftable td { padding: 5px 4px; border-bottom: 1px solid var(--line); vertical-align: middle; }
+.ftable td.name { overflow-wrap: anywhere; }
+.ftable .num { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.ftable .date { white-space: nowrap; color: var(--muted); font-size: 12px; }
+.acts { display: flex; gap: 4px; justify-content: flex-end; align-items: center; }
+.acts button, .acts a { padding: 2px 8px; font-size: 13px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--fg); }
+.meter { height: 6px; background: var(--line); border-radius: 3px; overflow: hidden; margin-top: 8px; }
+.meter i { display: block; height: 100%; background: var(--accent2); width: 0; }
+.uploads .up { margin-top: 8px; font-size: 13px; }
+.card.drop { outline: 2px dashed var(--accent2); }
+.switch { display: flex; align-items: center; gap: 6px; }
+@media (max-width: 520px) { .ftable .date { display: none; } }
 .later-box { border: 1px dashed var(--line); border-radius: 8px; padding: 12px; color: var(--muted); }
 .later-box ul { margin: 6px 0 0; padding-left: 18px; }
 .toast { position: fixed; left: 50%; bottom: 18px; transform: translateX(-50%); max-width: calc(100% - 32px);

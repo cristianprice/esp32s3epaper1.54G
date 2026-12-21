@@ -131,6 +131,14 @@ esp_err_t wifi_manager_forget(uint32_t delay_ms);
  */
 esp_err_t wifi_manager_scan(wifi_mgr_scan_cb_t cb, void *user_ctx);
 
+/**
+ * @brief Throughput hold for bulk transfers (SD up/downloads, FTP data). While at least one
+ * hold is active the station runs without modem power save (WIFI_PS_NONE): much lower
+ * latency and several times the TCP throughput, at the cost of more current. The default
+ * power save (WIFI_PS_MIN_MODEM) returns when the last hold is released. Calls must pair.
+ */
+void wifi_manager_perf_hold(bool on);
+
 const char *wifi_manager_mode_name(wifi_mgr_mode_t mode);
 const char *wifi_manager_auth_name(wifi_auth_mode_t auth);
 
