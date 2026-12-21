@@ -24,7 +24,8 @@ PlatformIO + ESP-IDF 5.5 firmware for the
 | REST API: status, Wi-Fi, sensors (values, history, calibration), display and images, reboot | works |
 | MCP server `POST /mcp` (Streamable HTTP, stateless, tools only): system, Wi-Fi, sensor, display tools | works |
 | FTP server on 21 (passive, 2 sessions, resume, read-only mode), Services card, REST and MCP | works (python ftplib and curl; FileZilla/WinSCP/Explorer not tried yet) |
-| Audio, SNMP, simulation | not yet |
+| SNMP agent (v2c/v3, read-only MIBs, traps on request), SNMP simulation from `/sdcard/snmp`, SNMP and Simulation tabs, REST, MCP | integrated, builds; device test pending (`docs/integration/int-snmp.md`) |
+| Audio | not yet |
 
 ## Build, flash, monitor
 
@@ -58,7 +59,7 @@ do not.
 | TCP 8080 | Web app `/`, REST `/api/*`, MCP `/mcp` | works |
 | TCP 80 / 443 | Simulated HTTP / HTTPS site | not yet |
 | TCP 21 (+ 50000-50009 passive data) | FTP (SD card) | works |
-| UDP 161 | SNMP v2c/v3 | not yet |
+| UDP 161 | SNMP v2c/v3: the board, and simulated agents selected by community / v3 user | integrated, device test pending |
 | UDP 5353 | mDNS: `simstation-154g.local` | works |
 
 ## Wi-Fi
@@ -118,7 +119,11 @@ Open `http://simstation-154g.local:8080/` (or `http://<ip>:8080/`; in soft-AP mo
   photos work and travel fast.
 - **Status:** the Display card has a thumbnail of the screen (click: Screen tab) and the current
   image.
-- **Audio, Simulation, SNMP:** placeholders; later phases add them.
+- **SNMP:** agent settings, system strings, ifAlias, entity aliases and asset IDs, v3 users
+  (passwords never shown), engine, send-trap form, counters (see "SNMP agent").
+- **Simulation, SNMP datasets:** dataset list with upload, enable/writable, parse messages,
+  re-index; OID browser with live edits, save and discard.
+- **Audio:** placeholder; a later phase adds it.
 
 The server (`http_server`) listens on 8080 with control port 32780 (other httpd instances
 will use other control ports), wildcard URI matching and room for 112 routes. Each service
@@ -352,6 +357,88 @@ Two 100 MB downloads at once on two sessions (about 0.7 MB/s each) both complete
 matching checksums; `/api/status` answered within 3 s meanwhile. Also tested: `REST`
 resume of `RETR` and `STOR`, `APPE`, rename, `MKD`/`RMD`, a third session refused, read-only
 mode, `PORT` refused, `..` escapes refused, `curl -C -` resume both ways.
+
+## SNMP agent (UDP 161)
+
+v2c (read community, default `public`) and v3 (USM: MD5/SHA-96, DES/AES-128, up to 8 users);
+v1 is off. The agent is read-only: `sysName`, `sysContact`, `sysLocation`, `ifAlias`,
+`entPhysicalAlias` and `entPhysicalAssetID` are set from the web app (SNMP tab), REST or MCP
+(`snmp_set_config`). MIBs: MIB-II (system, ip, icmp, tcp, udp, snmp), IF-MIB (`ifIndex` 1 =
+station `wlan0`, 2 = soft-AP `ap0`, 64-bit counters), ENTITY-MIB (the board's hardware; the SD
+card row only while a card is mounted), ENTITY-SENSOR-MIB (temperature, humidity, battery
+voltage, RSSI), and the private `EPAPER154G-MIB` (`docs/EPAPER154G-MIB.txt`, enterprise 99999,
+configurable). Traps and informs are sent only on request (`snmp_send_trap`,
+`POST /api/snmp/trap`). v3 passwords are write-only: only keys localized to the engine ID are
+stored; changing the engine ID flags users `needs_password`. `snmpEngineBoots` counts boots.
+
+```sh
+snmpwalk -v2c -c public simstation-154g.local system
+snmptable -v2c -c public -Ci simstation-154g.local IF-MIB::ifXTable
+snmptable -v2c -c public -Ci simstation-154g.local ENTITY-SENSOR-MIB::entPhySensorTable
+snmpwalk -v3 -l authPriv -u ops -a SHA -A <auth pass> -x AES -X <priv pass> simstation-154g.local .1.3.6.1.4.1.99999
+```
+
+| Method and path | Purpose |
+|---|---|
+| `GET /api/snmp` | `{"config", "counters", "engine"}` |
+| `POST /api/snmp` | Partial config: `versions` (`v2c`, `v3`), `community`, `enterprise_oid`, `engine_id` (hex, `""` = automatic), `sys_name`, `sys_contact`, `sys_location`, `interfaces[{if_index, alias}]`, `entities[{index, alias, asset_id}]` |
+| `GET /api/snmp/users` | v3 users: name, auth, priv, level, access, view, needs_password (never passwords) |
+| `POST /api/snmp/users` | Add `{"name","auth":"none\|md5\|sha","priv":"none\|des\|aes","auth_pass","priv_pass","access":"ro\|rw","view":"device\|<dataset>"}`; with `"update": true` change an existing user (omitted passwords keep the keys) |
+| `DELETE /api/snmp/users?name=` | Remove a user |
+| `GET /api/snmp/engine` | Engine ID, boots, engine time, max message size |
+| `POST /api/snmp/trap` | Send a trap or inform (same object as MCP `snmp_send_trap`); runs in an HTTP worker, so informs waiting for acks do not hold the web app |
+
+MCP: `snmp_get_config`, `snmp_set_config`, `snmp_list_users`, `snmp_add_user`,
+`snmp_update_user`, `snmp_remove_user`, `snmp_get_engine`, `snmp_send_trap`.
+
+```sh
+curl -d '{"name":"ops","auth":"sha","auth_pass":"authpass1","priv":"aes","priv_pass":"privpass1"}' \
+  http://simstation-154g.local:8080/api/snmp/users
+curl -d '{"oid":"linkUp","varbinds":["ifOperStatus.1"],"receivers":[{"host":"192.168.1.10","version":"v2c","inform":true}]}' \
+  http://simstation-154g.local:8080/api/snmp/trap
+```
+
+## SNMP simulation (`/sdcard/snmp`)
+
+Each file in `/sdcard/snmp/` is a simulated agent, named after the file:
+- `<name>.snmprec`: snmpsim format `OID|type|value`, with types 2, 4, 4x, 5, 6, 64, 65, 66, 67,
+  68 and 70; variation modules are served as static values;
+- `<name>.walk`: the output of `snmpwalk -v2c -c public -On <host> .1 > <name>.walk`;
+- optional `<name>.json`: `{"enabled": true, "writable": false, "live_uptime": true,
+  "description": "..."}`.
+
+Names are `[A-Za-z0-9._-]{1,32}`. A file named like the board's community is ignored
+(flagged). Query a dataset with its name as the community, or with a v3 user whose `view` is
+the dataset name. `sysUpTime.0` is the board's real uptime unless `live_uptime` is false.
+Files uploaded by FTP, the web (SD card tab or Simulation tab) or MCP `sd_write`/`sd_move` are
+picked up without a reboot: every writer of `/snmp` goes through `sd_service`, whose write
+hook holds the dataset during the write and re-indexes it after. With MCP, upload large files
+in chunks to `<name>.part`, then `sd_move` it to `<name>.snmprec`, so the dataset is indexed
+once.
+
+```sh
+snmpwalk -v2c -c core-switch -On simstation-154g.local .1
+snmptable -v2c -c core-switch simstation-154g.local IF-MIB::ifTable
+```
+
+| Method and path | Purpose |
+|---|---|
+| `GET /api/sim/snmp` | Datasets: name, file, format, state, oid_count, index_mode, warnings/errors, overlay_count, enabled, writable, flagged |
+| `GET /api/sim/snmp/{name}` | One dataset plus its first 50 parse messages (line, level, text) |
+| `GET /api/sim/snmp/{name}/walk?oid=&prefix=&max=&raw=` | Up to `max` (1..1000, default 100) OIDs after `oid`, limited to the `prefix` subtree; rows `{oid, type, value, edit_type, edited}`; page with `oid=<next>` while `more` |
+| `POST /api/sim/snmp/{name}/set` | `{"oid","type","value"}` live edit (overlay), type `i s x n o a c u t C` or a name |
+| `POST /api/sim/snmp/{name}/delete` | `{"oid"}` |
+| `POST /api/sim/snmp/{name}/save`, `.../discard`, `.../reindex` | Write the edits to the file, drop them, re-read the file |
+| `POST /api/sim/snmp/{name}/configure` | `{"enabled","writable","live_uptime","description"}` (writes the sidecar) |
+
+MCP: `snmp_sim_list`, `snmp_sim_info`, `snmp_sim_walk`, `snmp_sim_set`, `snmp_sim_delete`,
+`snmp_sim_save`, `snmp_sim_discard`, `snmp_sim_configure`.
+
+**Limits:** 3 MB of PSRAM for all indexes (about 27 B per OID, roughly 110k OIDs fully
+indexed; above that the index is sparse, slower, and needs a file sorted by OID); values up to
+1024 bytes, OIDs up to 64 sub-identifiers over SNMP (longer ones are skipped by GETNEXT);
+records up to 16 KB; up to 32 datasets; edits (web, MCP, SNMP SET on `writable` datasets) are
+kept in RAM until Save; only OIDs under `1.x` are reachable.
 
 ## Socket budget
 
@@ -619,6 +706,8 @@ when the table has no `ota_0` partition.
 | `device_api` | Service functions shared by REST and MCP (status, Wi-Fi, sensors, display and images, power, SD) and the REST routes |
 | `mcp_server` | Ported from `esp32_mcp`: JSON-RPC core, tool registry, result builders, PSRAM memory; `/mcp` on the 8080 server |
 | `mcp_tools` | Registration helper and the system, Wi-Fi, sensor, SD/FTP and display tools |
+| `snmp_agent` | lwIP SNMP app on UDP 161 (v2c/v3 USM), IF-MIB, ENTITY-MIB, ENTITY-SENSOR-MIB, private MIB, traps and informs, dataset leaf; JSON front end for REST/MCP |
+| `snmp_sim` | SNMP simulation core: `.snmprec`/`.walk` datasets on the card, PSRAM OID index, block cache, overlay edits, save/discard, change detection |
 | `src/main.c` | Start-up: NVS, board, services, buttons |
 
 ## Changes
@@ -694,3 +783,10 @@ when the table has no `ota_0` partition.
   browser) or pick from the card, rotate/fit/dither with a live device-rendered preview, apply,
   clear, status screen; screen thumbnail on the Status tab; "show on the e-paper" in the SD
   browser.
+- **Phases 10 and 11: SNMP agent and simulation wired in** (branch `int/snmp`): build-wide
+  `MIB2_STATS=1`, `CONFIG_LWIP_STATS`, `CONFIG_MBEDTLS_DES_C`; `snmp_agent` started from
+  `main.c` with the screen-image hook; `snmp_sim` on `/sdcard/snmp` as the agent's dataset
+  resolver, SD insert/remove events; `sd_service` write hooks (FTP, REST and MCP writers of
+  `/snmp` follow the simulator's upload protocol); REST `/api/snmp*` (trap sends in an async
+  worker) and `/api/sim/snmp*`; 16 MCP tools; SNMP tab and the SNMP section of the Simulation
+  tab; `build_web.py` bundles `web/css/*.css`.
