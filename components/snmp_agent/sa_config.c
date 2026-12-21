@@ -2,10 +2,22 @@
  * keys, ifAlias and entity aliases. Portable: storage goes through sa_kv_*. */
 #include <ctype.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "sa_internal.h"
 
-sa_state_t g_sa;
+static sa_state_t *s_state;
+
+sa_state_t *sa_state(void)
+{
+    if (!s_state) {
+        s_state = sa_calloc_big(1, sizeof(*s_state));
+        if (!s_state) {
+            abort();   /* about 5 KB at boot */
+        }
+    }
+    return s_state;
+}
 
 #define CFG_VER   0x53410001u   /* "SA" v1 */
 #define ALIAS_VER 0x53410101u

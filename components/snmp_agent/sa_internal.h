@@ -162,7 +162,9 @@ typedef struct {
     bool initialised;
 } sa_state_t;
 
-extern sa_state_t g_sa;
+/* The state lives in PSRAM on the device (allocated on first use, from snmp_agent_init). */
+sa_state_t *sa_state(void);
+#define g_sa (*sa_state())
 
 /* sa_config.c */
 void sa_config_defaults(sa_state_t *s, const sa_board_t *b);

@@ -136,3 +136,10 @@ void sa_port_mem(sa_mem_t *out);
 
 /* Network: resolve an IPv4 host name (dotted, DNS, mDNS .local). */
 bool sa_port_resolve(const char *host, uint32_t *ip_net_order);
+
+/* ---- device only (port_idf.c, used by sa_lwip.c) ---- */
+
+/* ifIndex of a lwIP netif: 1 station, 2 soft-AP, 0 anything else. Called in the tcpip thread. */
+int sa_port_netif_ifindex(const void *netif);
+/* Registers the netif add/remove hook and the sd_service listener (0 = ESP_OK). */
+int sa_port_start(void);
