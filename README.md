@@ -40,6 +40,13 @@ builder generates embedded-file sources only when they are missing, so a plain C
 SCons tracks by content is the safer way to get web edits into every build.
 After a partition-table change, run `pio run -t erase` once before uploading.
 
+**Firmware version label:** `tools/fw_version.py` (also a pre-script) writes
+`git describe --always --tags --dirty` to the git-ignored `version.txt`, which ESP-IDF uses as
+the app version, and forces a CMake reconfigure when it changes (PlatformIO would otherwise
+keep the version of the last configure). A build from a committed tree is labelled with the
+commit hash; uncommitted changes to tracked files add `-dirty`. Untracked or ignored files
+do not.
+
 ## Ports and URLs
 
 | Port | Service | State |
@@ -308,3 +315,6 @@ when the table has no `ota_0` partition.
 - **Time zone and NTP**: Europe/Bucharest local time (POSIX TZ in NVS, `/api/time`, MCP
   `time_configure`), RTC conversion made time-zone independent (UTC), SNTP resync on every
   station reconnect and hourly, RTC drift logged at each sync.
+- **Version label**: the firmware version is `git describe` of the tree it was built from,
+  recomputed on every build (`tools/fw_version.py`); it used to stay at the last CMake
+  configure.

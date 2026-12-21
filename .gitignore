@@ -6,3 +6,4 @@ managed_components/
 dependencies.lock
 PLAN.md
 components/web_ui/web_assets.c
+version.txt
