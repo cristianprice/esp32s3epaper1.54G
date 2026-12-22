@@ -1,0 +1,201 @@
+#!/usr/bin/env python3
+"""Device checks for the fix/core-hardening fixes (H1, H2, M4, M5, M6). Stdlib only.
+
+    python3 core_checks.py 192.168.1.222 [--slow]
+
+Each check prints PASS/FAIL. The device must answer /api/status after every check (no
+reboot: uptime keeps growing). --slow adds the 40 s slow-drip body check (M6).
+M1 (stalled readers) is a separate manual check, see docs/hardening/fixes-core.md.
+"""
+import ftplib
+import http.client
+import json
+import socket
+import sys
+import threading
+import time
+
+HOST = sys.argv[1] if len(sys.argv) > 1 else "192.168.1.222"
+PORT = 8080
+results = []
+
+
+def req(method, path, body=None, headers=None, timeout=60):
+    c = http.client.HTTPConnection(HOST, PORT, timeout=timeout)
+    h = {"Content-Type": "application/json"}
+    h.update(headers or {})
+    c.request(method, path, body=body, headers=h)
+    r = c.getresponse()
+    data = r.read()
+    c.close()
+    return r.status, data, dict(r.getheaders())
+
+
+def uptime():
+    st, data, _ = req("GET", "/api/status", timeout=10)
+    if st != 200:
+        return None
+    j = json.loads(data)
+    for k in ("uptime_s", "uptime"):
+        if k in j:
+            return j[k]
+    return j.get("system", {}).get("uptime_s")
+
+
+def check(name, ok, detail=""):
+    results.append(ok)
+    print(f"{'PASS' if ok else 'FAIL'} {name} {detail}")
+
+
+def alive(before):
+    try:
+        now = uptime()
+    except OSError as e:
+        return False, f"no answer: {e}"
+    if before is not None and now is not None and now < before:
+        return False, f"rebooted (uptime {before} -> {now})"
+    return True, f"uptime {now}"
+
+
+def h1():
+    u0 = uptime()
+    for n in (17, 400, 5000):
+        body = ("[" * n + "]" * n).encode()
+        st, data, _ = req("POST", "/api/display/clear", body)
+        check(f"H1 REST {n} nested '[' -> 400", st == 400, f"got {st} {data[:80]!r}")
+        mcp = b'{"jsonrpc":"2.0","id":1,"method":"ping","params":' + b"[" * n + b"]" * n + b"}"
+        st, data, _ = req("POST", "/mcp", mcp, {"Accept": "application/json, text/event-stream"})
+        code = None
+        try:
+            code = json.loads(data)["error"]["code"]
+        except Exception:
+            pass
+        check(f"H1 MCP {n} nested -> 400/-32600", st == 400 and code == -32600, f"got {st} {code}")
+    # 16 levels is still accepted by the parser (the route then rejects the content normally).
+    st, _, _ = req("POST", "/api/display/clear", ("[" * 16 + "]" * 16).encode())
+    check("H1 REST 16 nested -> 400 'must be a JSON object' (parsed)", st == 400, f"got {st}")
+    ok, d = alive(u0)
+    check("H1 device alive", ok, d)
+
+
+def h2(seconds=20):
+    """Polls /api/ftp every 50 ms while FTP clients connect and quit in a loop."""
+    u0 = uptime()
+    stop = time.time() + seconds
+    errors = []
+
+    def connector():
+        while time.time() < stop:
+            try:
+                f = ftplib.FTP()
+                f.connect(HOST, 21, timeout=5)
+                f.login("anonymous", "x")
+                f.quit()
+            except Exception as e:  # 421 when both slots are busy is fine
+                if "421" not in str(e):
+                    errors.append(str(e))
+
+    ts = [threading.Thread(target=connector) for _ in range(3)]
+    for t in ts:
+        t.start()
+    polls = bad = 0
+    while time.time() < stop:
+        try:
+            st, _, _ = req("GET", "/api/ftp", timeout=10)
+            polls += 1
+            bad += st != 200
+        except OSError as e:
+            bad += 1
+            errors.append(f"poll: {e}")
+            break
+        time.sleep(0.05)
+    for t in ts:
+        t.join()
+    check("H2 /api/ftp polled during FTP connects", bad == 0, f"{polls} polls, {bad} bad, {len(errors)} client errors")
+    ok, d = alive(u0)
+    check("H2 device alive", ok, d)
+
+
+def m4():
+    """A big MCP request runs in the mcp task; a small one meanwhile must not wait 20 s."""
+    # Any slow tool works; display_get_image renders a PNG (about 1 s). Pad the body above the
+    # inline limit (32 KB) so it goes to the mcp task.
+    pad = "x" * (40 * 1024)
+    big = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                      "params": {"name": "display_get_image", "arguments": {}, "_pad": pad}}).encode()
+    small = json.dumps({"jsonrpc": "2.0", "id": 2, "method": "ping"}).encode()
+    hdr = {"Accept": "application/json, text/event-stream"}
+    th = threading.Thread(target=lambda: req("POST", "/mcp", big, hdr))
+    th.start()
+    time.sleep(0.2)
+    t0 = time.time()
+    st, data, _ = req("POST", "/mcp", small, hdr)
+    dt = time.time() - t0
+    th.join()
+    code = None
+    try:
+        code = json.loads(data).get("error", {}).get("code")
+    except Exception:
+        pass
+    check("M4 inline MCP answers within ~2.5 s (200, or 503/-32000 when busy)",
+          dt < 2.5 and (st == 200 or (st == 503 and code == -32000)), f"{st} {code} in {dt:.2f} s")
+
+
+def m5():
+    """Several previews at once: every one answers 200 or 503 (+Retry-After), none hangs."""
+    out = []
+
+    def one():
+        t0 = time.time()
+        try:
+            st, _, h = req("GET", "/api/display/preview", timeout=90)
+            out.append((st, time.time() - t0, h.get("Retry-After")))
+        except OSError as e:
+            out.append((str(e), time.time() - t0, None))
+
+    ts = [threading.Thread(target=one) for _ in range(4)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    ok = all(s == 200 or (s == 503 and ra) for s, _, ra in out) and all(dt < 75 for _, dt, _ in out)
+    check("M5 concurrent previews: 200 or 503+Retry-After, bounded", ok,
+          ", ".join(f"{s}/{dt:.1f}s" for s, dt, _ in out))
+
+
+def m6():
+    """Slow-drip a 10-byte body one byte every 9 s. Before: the handler waited 90 s for it.
+    After: the body is abandoned after ~30 s; the server then answers (400 for the leftover
+    bytes) or closes. Meanwhile /api/status must keep answering."""
+    import select
+    s = socket.create_connection((HOST, PORT), timeout=60)
+    s.sendall(b"POST /api/display/clear HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+              b"Content-Length: 10\r\n\r\n")
+    t0 = time.time()
+    cut = False
+    for _ in range(9):
+        try:
+            s.sendall(b" ")
+        except OSError:
+            cut = True
+            break
+        if select.select([s], [], [], 9)[0]:  # an answer or a close before the body is complete
+            cut = True
+            break
+    s.close()
+    dt = time.time() - t0
+    check("M6 slow-drip body abandoned within ~45 s", cut and dt < 50, f"after {dt:.0f} s")
+
+
+if __name__ == "__main__":
+    print(f"device {HOST}: uptime {uptime()}")
+    h1()
+    h2()
+    m4()
+    m5()
+    if "--slow" in sys.argv:
+        m6()
+    ok, d = alive(None)
+    check("final: device alive", ok, d)
+    print(f"{sum(results)}/{len(results)} passed")
+    sys.exit(0 if all(results) else 1)
