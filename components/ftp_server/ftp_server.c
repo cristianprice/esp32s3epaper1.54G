@@ -1247,6 +1247,6 @@ esp_err_t ftp_server_start(void)
             return ESP_ERR_NO_MEM;
         }
     }
-    return xTaskCreatePinnedToCoreWithCaps(listener_task, "ftp", 3072, NULL, 4, &s_listener, tskNO_AFFINITY,
+    return xTaskCreatePinnedToCoreWithCaps(listener_task, "ftp", 4096, NULL, 4, &s_listener, tskNO_AFFINITY,
                                            MALLOC_CAP_SPIRAM) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM;
 }

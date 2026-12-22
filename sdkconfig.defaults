@@ -72,3 +72,6 @@ CONFIG_LIBPNG_PREFER_PSRAM=y
 
 # Simulated HTTPS on 443 (http_sim): esp_https_server + esp-tls server support
 CONFIG_ESP_HTTPS_SERVER_ENABLE=y
+
+# IPC tasks (ipc0/ipc1): 1280 left 532-620 B free in the soak; +512 B each (internal RAM)
+CONFIG_ESP_IPC_TASK_STACK_SIZE=1792

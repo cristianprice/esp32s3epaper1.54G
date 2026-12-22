@@ -162,6 +162,6 @@ static void sys_task(void *arg)
 esp_err_t sys_info_start(void)
 {
     // PSRAM stack: ADC reads and logging only, no flash or NVS writes.
-    return xTaskCreatePinnedToCoreWithCaps(sys_task, "sys_info", 3072, NULL, 2, NULL, tskNO_AFFINITY,
+    return xTaskCreatePinnedToCoreWithCaps(sys_task, "sys_info", 4096, NULL, 2, NULL, tskNO_AFFINITY,
                                            MALLOC_CAP_SPIRAM) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM;
 }
