@@ -949,8 +949,12 @@ sizeable lives in the 8 MB PSRAM:
   suite (v3 authPriv walks, v3 informs from the PSRAM `snmp_trap` stack, five datasets indexed
   and walked, live edits, FTP replaces): minimum 112.5 KB, largest block 88 KB, PSRAM free 6.9 MB.
   Stacks: `snmp_agent` (10 KB, PSRAM) 3.9 KB left at least, `snmp_sim` (6 KB, PSRAM) 2.1 KB.
-  Throughput with the interface-counter wrappers (50 MB, sha256): HTTP PUT 1192 / GET 1469 KB/s,
-  FTP STOR 1199 / RETR 1457 KB/s, within the link's spread. Quick soak with SNMP: 10 min, all jobs (REST, MCP, SD, FTP, HTTP/HTTPS, SNMP walks incl. v3 authPriv and a dataset, e-paper, audio, live listen) at once: 683 operations, 0 errors, no reboot, no leak trend; internal minimum since boot 95.5 KB, largest block down to 56 KB (it stays there after the run: fragmentation, open for phase 13).
+  Throughput after the SNMP merge (50 MB, sha256, three runs): downloads unchanged (HTTP GET
+  1431-1469, FTP RETR 1225-1457 KB/s), uploads about 10-13 % lower than before the merge (HTTP
+  PUT 1150-1192 against 1359, FTP STOR 1199-1258 against 1299-1389 KB/s). The cause is not
+  isolated (candidates: `CONFIG_LWIP_STATS` and the counter wrapper on the receive path).
+  A trap job whose `trap_sent` beep powers the codec leaves small long-lived internal
+  allocations behind: idle largest block 90 -> 80 KB after one trap (free memory returns). Quick soak with SNMP: 10 min, all jobs (REST, MCP, SD, FTP, HTTP/HTTPS, SNMP walks incl. v3 authPriv and a dataset, e-paper, audio, live listen) at once: 683 operations, 0 errors, no reboot, no leak trend; internal minimum since boot 95.5 KB, largest block down to 56 KB (it stays there after the run: fragmentation, open for phase 13).
 - `GET /api/sys/memory` lists the heaps (internal, DMA, PSRAM: free, minimum, largest block)
   and every task with its stack high-water mark and where its stack lives;
   `?print=1` also prints `heap_caps_print_heap_info()` to the serial log.
@@ -1225,8 +1229,9 @@ when the table has no `ota_0` partition.
   trap card's varbind rows (OID, live or literal, value, Remove) and receiver rows (host, port,
   version) no longer clip or overflow, and stack below 560 px with the button on its own line.
   Checked in Chrome at 1280 and 400 px on the SNMP, Simulation, SD card, Audio, Wi-Fi, Status and
-  Screen tabs: no clipped or overlapping action cells, no page-wide horizontal scroll, no console
-  errors (the HTTP routes table keeps its own horizontal scroll box below 700 px, as before).
+  Screen tabs, also with the views opened by clicks (add user and password forms, a v3
+  receiver, a trap result list, 100 OID browser rows, the HTTP route editor): no clipped or
+  overlapping action cells, no page-wide horizontal scroll, no console errors (the HTTP routes table keeps its own horizontal scroll box below 700 px, as before).
 - **Phases 10 and 11: merged into main and verified on the device** (`int/snmp` at `ac7e296`,
   with the audit and security fixes; patched lwIP `snmp_msg.c` built, `sa_lwip_request_check`
   linked): `13_malformed.py` and `01`-`12` all pass (see the SNMP sections). Fixes from the
@@ -1238,5 +1243,6 @@ when the table has no `ota_0` partition.
   recording's system group, 201 for PUT, a `wait` that waited for snmptrapd).
 - **Socket check (Connection: close on 8080)**: 1000 short requests at 45-56 per second (the
   device closes first, so each leaves a TIME_WAIT PCB for 2 x 60 s), during a dataset walk: 0
-  errors, p99 155-350 ms. lwIP reuses the oldest TIME_WAIT PCB when the 24 TCP PCBs are taken,
-  so TIME_WAIT does not block new connections; `TCP_MSL` stays at 60 s.
+  errors, p99 155-350 ms, internal heap flat. Far more connections than the 24 TCP PCBs within
+  one TIME_WAIT period still succeeded, so TIME_WAIT did not block new connections (the count
+  of TIME_WAIT PCBs is not visible in `/api/sys/memory`); `TCP_MSL` stays at 60 s.
