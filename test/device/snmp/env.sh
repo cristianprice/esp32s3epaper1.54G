@@ -13,7 +13,7 @@ MIBROOT=${MIBROOT:-$HOME/workspace/snmp_mibs_files/MIBS}
 if [ -d "$MIBROOT" ]; then
     MIBDIRS="$(ls -d "$MIBROOT"/* | tr '\n' ':')$REPO/docs"
     export MIBDIRS
-    export MIBS=+IF-MIB:ENTITY-MIB:ENTITY-SENSOR-MIB:EPAPER154G-MIB:SNMP-FRAMEWORK-MIB:SNMP-USM-MIB
+    export MIBS=+IF-MIB:ENTITY-MIB:ENTITY-SENSOR-MIB:EPAPER154G-MIB:SNMP-FRAMEWORK-MIB  # SNMP-USM-MIB is not in snmp_mibs_files: use .1.3.6.1.6.3.15.1.2.2
 fi
 export SNMP_PERSISTENT_DIR=${SNMP_PERSISTENT_DIR:-/tmp/snmp_dev_test_persist}
 mkdir -p "$SNMP_PERSISTENT_DIR"

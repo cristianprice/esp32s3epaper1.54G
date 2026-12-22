@@ -21,7 +21,8 @@ add '{"name":"md5aes","auth":"md5","priv":"aes","auth_pass":"md5pass123","priv_p
 
 users=$(api GET /api/snmp/users)
 info "users: $users"
-if printf '%s' "$users" | grep -q 'pass'; then fail "GET /api/snmp/users leaks a password field"; else pass "no password in GET /api/snmp/users"; fi
+# needs_password is a flag, not a secret: look for *_pass keys and the passwords themselves
+if printf '%s' "$users" | grep -qE '"(auth_|priv_)?pass(word|phrase)?"[[:space:]]*:|[a-z0-9]+pass123'; then fail "GET /api/snmp/users leaks a password field"; else pass "no password in GET /api/snmp/users"; fi
 contains "shades is authPriv" "$users" '"name":"shades","auth":"sha","priv":"des","level":"authPriv"'
 
 out=$(api POST /api/snmp/users '{"name":"short","auth":"sha","auth_pass":"1234"}')

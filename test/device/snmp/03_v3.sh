@@ -34,7 +34,7 @@ info "engine: $eng"
 b1=$(snmpget $O -Oqv -v3 -l authNoPriv -u md5user -a MD5 -A md5pass123 "$D" SNMP-FRAMEWORK-MIB::snmpEngineBoots.0 2>&1)
 eid=$(snmpget $O -Oqv -v3 -l authNoPriv -u md5user -a MD5 -A md5pass123 "$D" SNMP-FRAMEWORK-MIB::snmpEngineID.0 2>&1)
 info "snmpEngineBoots=$b1 snmpEngineID=$eid (automatic: 80 01 86 9F 03 <STA MAC>)"
-out=$(w -v3 -l authNoPriv -u md5user -a MD5 -A md5pass123 "$D" SNMP-USM-MIB::usmUserTable)
+out=$(w -v3 -l authNoPriv -u md5user -a MD5 -A md5pass123 "$D" .1.3.6.1.6.3.15.1.2.2)  # usmUserTable (no SNMP-USM-MIB file)
 contains "usmUserTable lists md5aes" "$out" 'md5aes\|"md5aes"\|6d 64 35 61 65 73'
 
 if [ "${REBOOT:-0}" = 1 ]; then
