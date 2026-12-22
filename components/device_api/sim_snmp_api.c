@@ -471,7 +471,7 @@ static const char *jstr(const cJSON *o, const char *key)
     return cJSON_IsString(s) ? s->valuestring : NULL;
 }
 
-static esp_err_t post_dataset(httpd_req_t *req)
+static esp_err_t post_dataset_run(httpd_req_t *req)
 {
     char name[SNMP_SIM_NAME_MAX + 1], action[16], msg[MSG_LEN] = "";
     if (!split_uri(req->uri, name, action, sizeof action) || action[0] == '\0') {
@@ -515,6 +515,23 @@ static esp_err_t post_dataset(httpd_req_t *req)
         }
     }
     return send_sim(req, err, o, msg);
+}
+
+// A save rewrites the dataset file, syncs it and re-indexes it (seconds for a big dataset, and
+// it may first wait for a running re-index): it runs in an http_server async worker, never in
+// the 8080 server task (audit M11). SD only, so the worker's PSRAM stack is fine. The other
+// actions only touch RAM or queue work.
+static esp_err_t post_dataset(httpd_req_t *req)
+{
+    char name[SNMP_SIM_NAME_MAX + 1], action[16];
+    if (split_uri(req->uri, name, action, sizeof action) && strcmp(action, "save") == 0) {
+        esp_err_t err = http_try_async(req, post_dataset_run);
+        if (err == ESP_ERR_NOT_FINISHED || err == ESP_ERR_NO_MEM) {
+            return http_send_error(req, "503 Service Unavailable", "every HTTP worker is busy (file transfers); retry");
+        }
+        return err;
+    }
+    return post_dataset_run(req);
 }
 
 esp_err_t device_api_register_sim_snmp_rest(void)
