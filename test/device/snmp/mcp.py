@@ -6,6 +6,8 @@ the password is never printed."""
 import json
 import os
 import sys
+import time
+import urllib.error
 import urllib.request
 
 dev, tool, args = sys.argv[1], sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else "{}"
@@ -18,8 +20,24 @@ msg = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": too
 req = urllib.request.Request("http://%s:8080/mcp" % dev, json.dumps(msg).encode(),
                              {"Content-Type": "application/json", "Accept": "application/json"})
 timeout = float(os.environ.get("MCP_TIMEOUT", "120"))
-with urllib.request.urlopen(req, timeout=timeout) as r:
-    body = json.loads(r.read().decode())
+# 503 = device busy (another MCP request holds the run lock > 2 s, or all workers busy):
+# retry after Retry-After, up to 3 times. Other failures print a JSON error on stdout, so the
+# callers' FAIL lines show the cause instead of an empty string.
+for attempt in range(4):
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            body = json.loads(r.read().decode())
+        break
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode(errors="replace")[:300]
+        if e.code == 503 and attempt < 3:
+            time.sleep(float(e.headers.get("Retry-After") or 2))
+            continue
+        print(json.dumps({"http_error": e.code, "body": detail}))
+        sys.exit(1)
+    except (urllib.error.URLError, OSError) as e:
+        print(json.dumps({"transport_error": repr(e)}))
+        sys.exit(1)
 if "error" in body:
     print(json.dumps(body["error"]))
     sys.exit(1)
