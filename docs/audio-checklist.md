@@ -1,4 +1,7 @@
-# Audio checklist (end of project, needs your ears)
+# Audio checklist
+
+> **Verified on the device, including by ear (user, 2026-12-22).** The defaults below
+> (`HW_OUT_VOL`, `MIC_SLOT`, amplifier polarity, volume 70, mic gain 30) stay as they are.
 
 Everything below targets the board at `192.168.1.222` (or `simstation-154g.local`). Web
 actions are on the **Audio** tab of `http://192.168.1.222:8080/`. The curl lines use:
