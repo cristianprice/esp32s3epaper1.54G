@@ -25,9 +25,13 @@ static const char *TAG = "ftp";
 #define LINE_MAX_LEN     1100      // a 255-character UTF-8 name can take 1020 bytes
 #define XFER_BUF         (32 * 1024)   // PSRAM
 #define DATA_ACCEPT_S    15
-#define DATA_TIMEOUT_S   30        // SO_SNDTIMEO/SO_RCVTIMEO of the data and control sockets
-#ifndef FTP_SEND_STALL_TIMEOUTS
-#define FTP_SEND_STALL_TIMEOUTS 1  // send_all gives up after this many DATA_TIMEOUT_S stalls in a row
+#define DATA_TIMEOUT_S   30        // SO_RCVTIMEO of the data socket
+#define SEND_SLICE_S     5         // SO_SNDTIMEO of the data and control sockets (send_all re-checks progress)
+#ifndef FTP_STALL_WINDOW_S
+#define FTP_STALL_WINDOW_S 30      // send_all gives up after this long with < FTP_STALL_MIN_BYTES sent
+#endif
+#ifndef FTP_STALL_MIN_BYTES
+#define FTP_STALL_MIN_BYTES 4096
 #endif
 #define SESSION_STACK    6144
 #define LISTING_MAX      (2 * 1024 * 1024)
@@ -178,27 +182,34 @@ void ftp_server_get_status(ftp_status_t *out)
 
 // ---- control channel ----
 
-// Both sockets have SO_SNDTIMEO = DATA_TIMEOUT_S, so each EAGAIN is a 30 s stall: a peer that
-// stays connected but stops reading is dropped after FTP_SEND_STALL_TIMEOUTS of them (the
-// transfer fails with 426; on the control socket the session ends at its next read).
+// Both sockets have SO_SNDTIMEO = SEND_SLICE_S, so a blocked send() returns every few seconds
+// (with a partial count or EAGAIN). Progress is measured over time, not per send(): the clock
+// restarts only once FTP_STALL_MIN_BYTES more have gone out, and a peer that stays connected
+// but sends fewer within FTP_STALL_WINDOW_S is dropped (the transfer fails with 426; on the
+// control socket the session ends at its next read). Partial writes that only fill the
+// socket buffer therefore no longer restart a full window.
 static bool send_all(int fd, const char *p, size_t n)
 {
-    int timeouts = 0;
+    int64_t mark_us = esp_timer_get_time();
+    size_t since_mark = 0;
     while (n > 0) {
-        int w = send(fd, p, n, 0);
-        if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && ++timeouts < FTP_SEND_STALL_TIMEOUTS) {
-            continue;
-        }
-        if (w <= 0) {
-            if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-                ESP_LOGW(TAG, "send on %d: peer stopped reading for %d s, giving up", fd,
-                         FTP_SEND_STALL_TIMEOUTS * DATA_TIMEOUT_S);
-            }
+        const int w = send(fd, p, n, 0);
+        if (w > 0) {
+            p += w;
+            n -= (size_t)w;
+            since_mark += (size_t)w;
+        } else if (w == 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) {
             return false;
         }
-        timeouts = 0;
-        p += w;
-        n -= (size_t)w;
+        const int64_t now = esp_timer_get_time();
+        if (since_mark >= FTP_STALL_MIN_BYTES) {
+            mark_us = now;
+            since_mark = 0;
+        } else if (n > 0 && now - mark_us >= FTP_STALL_WINDOW_S * 1000000LL) {
+            ESP_LOGW(TAG, "send on %d: under %d B sent in %d s, peer stopped reading, giving up", fd,
+                     FTP_STALL_MIN_BYTES, FTP_STALL_WINDOW_S);
+            return false;
+        }
     }
     return true;
 }
@@ -392,9 +403,10 @@ static int accept_data(session_t *s)
     }
     close_pasv(s);  // one transfer per PASV/EPSV
     if (fd >= 0) {
-        struct timeval to = { .tv_sec = DATA_TIMEOUT_S };
-        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &to, sizeof to);
-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &to, sizeof to);
+        struct timeval sto = { .tv_sec = SEND_SLICE_S };
+        struct timeval rto = { .tv_sec = DATA_TIMEOUT_S };
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &sto, sizeof sto);
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rto, sizeof rto);
     }
     return fd;
 }
@@ -1148,7 +1160,7 @@ static void accept_client(int lfd)
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
     struct timeval to = { .tv_sec = 1 };
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &to, sizeof to);
-    struct timeval sto = { .tv_sec = DATA_TIMEOUT_S };
+    struct timeval sto = { .tv_sec = SEND_SLICE_S };
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &sto, sizeof sto);
     portENTER_CRITICAL(&s_mux);
     s_sess[slot] = s;

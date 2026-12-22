@@ -81,8 +81,10 @@ The fix:
   - It returns `ESP_FAIL`. `get_file_async` passes that on, and the worker closes the socket.
   - Log: `peer stopped reading (30 s without progress), dropping it`.
 - **FTP**, `ftp_server.c:184` (`send_all`):
-  - The data and control sockets already have `SO_SNDTIMEO` = 30 s, so each `EAGAIN` already
-    means 30 s stalled. `FTP_SEND_STALL_TIMEOUTS` = 1 therefore gives up after one stall (30 s).
+  - (Superseded 2026-12-22, see the M1 note under "Verified on the device".) Now: the data
+    and control sockets have `SO_SNDTIMEO` = 5 s, and `send_all` gives up when fewer than
+    `FTP_STALL_MIN_BYTES` (4 KB) went out in `FTP_STALL_WINDOW_S` (30 s), measured across
+    partial sends.
   - RETR/LIST end with `426`.
   - A failed control reply `shutdown()`s the control socket (`:221`), so the session ends at its
     next read.
@@ -249,7 +251,11 @@ Left:
   sockets were closed by the device. FTP `RETR` with an unread data socket: `426` after
   **61 s**, not 30 s: the first `send()` makes partial progress before its 30 s
   `SO_SNDTIMEO` expires, which resets the stall counter, and the next one times out with no
-  progress. Bounded, so left as is.
+  progress. **Fixed 2026-12-22:** progress is now counted per 30 s window (under 4 KB sent in
+  30 s ends the transfer; `SO_SNDTIMEO` 5 s so the check runs often). `426` after **30.3 s**
+  for a client whose small receive buffer is set before connecting, and 40.7 s for
+  `m1_stall.py`, which sets `SO_RCVBUF` after connecting, so the host keeps accepting data
+  for about 10 s first (real progress; the abort comes 30 s after it stops). Was 60.7 s.
 - Memory, idle after boot: internal free 174.7 KB (150.7 KB before), minimum since boot
   127.4 KB (103.5 KB), largest block 96.3 KB (73.7 KB).
 - Throughput, 50 MB with sha256 check, before (f986343) / after: HTTP PUT 1359 / 1363 KB/s,
