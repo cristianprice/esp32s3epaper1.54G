@@ -921,7 +921,9 @@ static bool build_trap(const snmp_agent_trap_t *req, trap_t *t, char *err, size_
         ERR("dataset: invalid name '%s'", req->dataset);
         return false;
     }
-    sa_req_lock();   /* live values are read like a request would read them */
+    /* No sa_req_lock() around the loop (audit M12): a dataset lookup can wait up to 2 s for a
+     * first index, and 30 of them would stall the SNMP agent task for a minute. Real-agent
+     * reads take it per object (snmp_agent_read_oid), snmp_sim has its own locks. */
     bool ok = true;
     for (size_t i = 0; i < req->nvb && ok; i++) {
         const snmp_agent_trap_vb_t *s = &req->vbs[i];
@@ -944,7 +946,6 @@ static bool build_trap(const snmp_agent_trap_t *req, trap_t *t, char *err, size_
             ok = false;
         }
     }
-    sa_req_unlock();
     return ok;
 }
 
