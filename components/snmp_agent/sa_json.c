@@ -875,6 +875,9 @@ esp_err_t snmp_agent_json_trap_submit(const cJSON *args, int wait_ms, cJSON **ou
     } else if (j) {
         *out = job_json(j);
         e = *out ? ESP_OK : ESP_ERR_NO_MEM;
+        if (!*out && err && n) {
+            snprintf(err, n, "out of memory for the answer; job %u was queued: poll it", (unsigned)id);
+        }
     } else {
         msgf(err, n, "trap job result no longer available");
         e = ESP_ERR_NOT_FOUND;

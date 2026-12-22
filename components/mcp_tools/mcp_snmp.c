@@ -117,8 +117,7 @@ static esp_err_t t_send_trap(const cJSON *args, mcp_result_t *res)
     if (e != ESP_OK) {
         return mcp_result_error(res, "%s", err[0] ? err : esp_err_to_name(e));
     }
-    mcp_result_json(res, o);
-    return ESP_OK;
+    return json_or_oom(res, o);   // never an empty result (mcp_result_json ignores NULL)
 }
 
 static esp_err_t t_trap_status(const cJSON *args, mcp_result_t *res)
@@ -133,8 +132,7 @@ static esp_err_t t_trap_status(const cJSON *args, mcp_result_t *res)
     if (e != ESP_OK) {
         return mcp_result_error(res, "%s", e == ESP_ERR_INVALID_ARG ? "job (from snmp_send_trap) required" : "out of memory");
     }
-    mcp_result_json(res, o);
-    return ESP_OK;
+    return json_or_oom(res, o);
 }
 
 // ---- simulation ----
@@ -146,7 +144,7 @@ static esp_err_t sim_done(mcp_result_t *res, int err, const char *name, const ch
     }
     char m2[MSG_LEN];
     cJSON *o = NULL;
-    if (api_sim_snmp_info_json(name, &o, m2, sizeof m2) != 0) {
+    if (api_sim_snmp_info_json(name, &o, m2, sizeof m2) != 0 || o == NULL) {
         mcp_result_text(res, "done");
         return ESP_OK;
     }
@@ -180,8 +178,7 @@ static esp_err_t t_sim_info(const cJSON *args, mcp_result_t *res)
     if (api_sim_snmp_info_json(name, &o, msg, sizeof msg) != 0) {
         return mcp_result_error(res, "%s", msg);
     }
-    mcp_result_json(res, o);
-    return ESP_OK;
+    return json_or_oom(res, o);
 }
 
 static esp_err_t t_sim_walk(const cJSON *args, mcp_result_t *res)
@@ -198,8 +195,7 @@ static esp_err_t t_sim_walk(const cJSON *args, mcp_result_t *res)
     if (err != 0) {
         return mcp_result_error(res, "%s", msg);
     }
-    mcp_result_json(res, o);
-    return ESP_OK;
+    return json_or_oom(res, o);
 }
 
 static esp_err_t t_sim_set(const cJSON *args, mcp_result_t *res)

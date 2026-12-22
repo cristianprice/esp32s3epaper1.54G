@@ -1025,6 +1025,74 @@ static void test_trap_jobs(void)
     sa_fake.fake_clock = true;
 }
 
+/* The "empty MCP answer" of an 08_traps run: REST and MCP answer from what submit/status give
+ * back, and mcp_result_json() ignores NULL. Contract: ESP_OK always comes with a result, any
+ * error with a message (submit) and no result. Checked with every cJSON allocation failing
+ * in turn, from the first one on, while jobs finish within and after the wait. */
+static int s_cj_left = -1;   /* allocations left before cJSON fails; -1 = never */
+
+static void *cj_fail_malloc(size_t n)
+{
+    if (s_cj_left == 0) {
+        return NULL;
+    }
+    if (s_cj_left > 0) {
+        s_cj_left--;
+    }
+    return malloc(n);
+}
+
+static void test_trap_answer_contract(void)
+{
+    boot();
+    sa_fake.fake_clock = false;
+    sa_fake.wifi = (sa_wifi_t){ .mode = SA_WIFI_STA, .sta_connected = true };
+    sa_poll_once();
+    listener_t *l = listener_start(1);
+    char req[512], err[160];
+    snprintf(req, sizeof(req), "{\"oid\":\"coldStart\",\"varbinds\":[\"sysName.0\"],"
+             "\"receivers\":[{\"host\":\"127.0.0.1\",\"port\":%d,\"version\":\"v2c\",\"inform\":true},"
+             "{\"host\":\"127.0.0.1\",\"port\":%d}]}", l->port, l->port);
+    cJSON *in = cJSON_Parse(req);
+    cJSON_Hooks h = { cj_fail_malloc, free };
+    int ok = 0, failed = 0;
+    for (int k = 0; k < 60; k++) {
+        for (int wait = 0; wait <= 2000; wait += 2000) {
+            cJSON *out = NULL;
+            err[0] = 0;
+            cJSON_InitHooks(&h);
+            s_cj_left = k;
+            esp_err_t e = snmp_agent_json_trap_submit(in, wait, &out, err, sizeof(err));
+            s_cj_left = -1;
+            cJSON_InitHooks(NULL);
+            CHECK((e == ESP_OK) == (out != NULL));
+            CHECK(e == ESP_OK || err[0] != 0);
+            uint32_t id = out ? (uint32_t)jnum(out, "job") : 0;
+            ok += e == ESP_OK;
+            failed += e != ESP_OK;
+            cJSON_Delete(out);
+            if (id) {
+                cJSON *st = NULL;
+                cJSON_InitHooks(&h);
+                s_cj_left = k;
+                esp_err_t e2 = snmp_agent_json_trap_status(id, &st);
+                s_cj_left = -1;
+                cJSON_InitHooks(NULL);
+                CHECK((e2 == ESP_OK) == (st != NULL));
+                cJSON_Delete(st);
+                cJSON_Delete(wait_job(id, 3000));
+            } else {
+                usleep(20000);   /* let a job queued before the answer failed finish */
+            }
+        }
+    }
+    printf("  trap answer contract: %d answers with a result, %d errors with a message\n", ok, failed);
+    CHECK(ok > 0 && failed > 0);
+    cJSON_Delete(in);
+    listener_stop(l);
+    sa_fake.fake_clock = true;
+}
+
 /* ------------------------------------------------------------------ JSON front end */
 
 static void test_json(void)
@@ -1334,6 +1402,7 @@ int main(int argc, char **argv)
     test_json();
     test_traps_local();
     test_trap_jobs();
+    test_trap_answer_contract();
     printf("%d checks, %d failed\n", s_checks, s_fail);
     return s_fail ? 1 : 0;
 }
