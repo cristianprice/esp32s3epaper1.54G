@@ -956,8 +956,18 @@ sizeable lives in the 8 MB PSRAM:
   Stacks: `snmp_agent` (10 KB, PSRAM) 3.9 KB left at least, `snmp_sim` (6 KB, PSRAM) 2.1 KB.
   Throughput after the SNMP merge (50 MB, sha256, three runs): downloads unchanged (HTTP GET
   1431-1469, FTP RETR 1225-1457 KB/s), uploads about 10-13 % lower than before the merge (HTTP
-  PUT 1150-1192 against 1359, FTP STOR 1199-1258 against 1299-1389 KB/s). The cause is not
-  isolated (candidates: `CONFIG_LWIP_STATS` and the counter wrapper on the receive path).
+  PUT 1150-1192 against 1359, FTP STOR 1199-1258 against 1299-1389 KB/s). Phase 13 bisected it
+  with interleaved runs (each round flashes every build in turn; 30 MB HTTP PUT + FTP STOR, 2 runs
+  per flash; the Wi-Fi link alone varies by +-10 % between runs, so only same-round comparisons
+  count). With every lwIP statistics group on (`CONFIG_LWIP_STATS`), uploads were 8 % below the
+  pre-SNMP firmware (mean 1194 against 1295 KB/s, 8 runs each); with the unused groups off and
+  the counter wrapper removed 1 % below (1279); the SNMP tasks alone off, stats on: 5 % below
+  (1231). The SNMP MIBs read only lwIP's `mib2` group, so the other groups (link, etharp, ip,
+  icmp, igmp, udp, tcp, sys, ip6, nd6, mld6) are now off build-wide (root `CMakeLists.txt`;
+  `lwip_stats` shrinks from 532 to 192 bytes of PSRAM `.bss`, MIB-II counters unchanged). The
+  receive-path counter wrapper costs nothing measurable and stays (6 runs each, same rounds:
+  pre-SNMP 1313, now 1251, now without the wrapper 1254 KB/s mean of PUT and STOR; PUT 1234
+  against 1333, STOR 1268 against 1293).
   A trap job whose `trap_sent` beep powers the codec leaves small long-lived internal
   allocations behind: idle largest block 90 -> 80 KB after one trap (free memory returns). Quick soak with SNMP: 10 min, all jobs (REST, MCP, SD, FTP, HTTP/HTTPS, SNMP walks incl. v3 authPriv and a dataset, e-paper, audio, live listen) at once: 683 operations, 0 errors, no reboot, no leak trend; internal minimum since boot 95.5 KB, largest block down to 56 KB (it stays there after the run: fragmentation, open for phase 13).
 - `GET /api/sys/memory` lists the heaps (internal, DMA, PSRAM: free, minimum, largest block)
@@ -1263,3 +1273,9 @@ when the table has no `ota_0` partition.
     512 KB budget for all dataset edits;
   - the SNMP MCP tools never return an empty tool result (the empty answer seen in an
     `08_traps` run was a TCP connect timeout: the request never reached the device).
+- **Phase 13: unused lwIP statistics groups off (upload regression)**: `CONFIG_LWIP_STATS`
+  (needed for MIB2_STATS) enabled every lwIP statistics group, each an increment in PSRAM per
+  packet; only the `mib2` group is read by the SNMP MIBs, so the others are disabled build-wide
+  (`LINK_STATS=0`, `TCP_STATS=0`, ... in the root `CMakeLists.txt`; clean build). Interleaved
+  upload runs: 8 % below the pre-SNMP firmware before, about 5 % (PUT) and 2 % (STOR) below
+  after, within the link's run-to-run spread; see Memory.
