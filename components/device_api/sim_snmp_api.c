@@ -12,6 +12,8 @@
 #define MSG_LEN      192
 #define WALK_DEFAULT 100
 #define WALK_MAX     1000
+#define WALK_RAW_MAX 200                  // rows with "raw" (up to 16 KB of record text each)
+#define WALK_BYTES   (256 * 1024)         // about this much JSON per page, then more: true (audit M9)
 #define TEXT_MAX     (SNMP_SIM_VALUE_MAX * 3 + 16)   // octets as "0A 1B ..."
 #define OID_TEXT_MAX (SNMP_SIM_OID_MAX * 11 + 2)
 
@@ -143,6 +145,8 @@ typedef struct {
     size_t prefix_len;
     bool raw;
     bool left_prefix;       // stopped at the end of the subtree
+    bool full;              // stopped at WALK_BYTES
+    size_t bytes;           // estimated JSON size of the rows so far
     uint32_t count;
     char *text;             // TEXT_MAX
     char *oid_text;         // OID_TEXT_MAX
@@ -191,6 +195,7 @@ static void add_row(walk_ctx_t *c, const uint32_t *oid, size_t oid_len, const sn
     cJSON_AddItemToArray(c->arr, r);
     memcpy(c->last, c->oid_text, OID_TEXT_MAX);
     c->count++;
+    c->bytes += strlen(c->oid_text) + strlen(c->text) + (c->raw && raw ? raw_len : 0) + 96;
 }
 
 static bool under(const uint32_t *oid, size_t len, const uint32_t *prefix, size_t plen)
@@ -206,6 +211,10 @@ static bool walk_cb(void *ctx, const uint32_t *oid, size_t oid_len, const snmp_s
         c->left_prefix = true;
         return false;
     }
+    if (c->bytes >= WALK_BYTES) {   // the page is big enough: the client continues from "next"
+        c->full = true;
+        return false;
+    }
     add_row(c, oid, oid_len, val, raw, raw_len);
     return true;
 }
@@ -219,6 +228,9 @@ int api_sim_snmp_walk_json(const char *name, const char *oid, const char *prefix
     }
     if (max > WALK_MAX) {
         max = WALK_MAX;
+    }
+    if (raw && max > WALK_RAW_MAX) {
+        max = WALK_RAW_MAX;
     }
     uint32_t *start = ps_alloc(2 * SNMP_SIM_OID_MAX * sizeof(uint32_t));
     snmp_sim_value_t *val = ps_alloc(sizeof *val);
@@ -268,7 +280,7 @@ int api_sim_snmp_walk_json(const char *name, const char *oid, const char *prefix
     cJSON_AddStringToObject(o, "name", name);
     cJSON_AddItemToObject(o, "oids", c.arr);
     cJSON_AddNumberToObject(o, "count", c.count);
-    const bool more = !c.left_prefix && c.count >= (uint32_t)max;
+    const bool more = !c.left_prefix && (c.full || c.count >= (uint32_t)max);
     cJSON_AddBoolToObject(o, "more", more);
     if (c.count) {
         cJSON_AddStringToObject(o, "next", c.last);   // pass as ?oid= for the next page
