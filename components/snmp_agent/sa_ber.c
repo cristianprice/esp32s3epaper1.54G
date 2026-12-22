@@ -1,4 +1,5 @@
 /* Minimal BER encoder/decoder and OID helpers (ported from esp32SnmpEmulator ber.c). */
+#include <errno.h>
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -8,7 +9,10 @@
 
 bool sa_oid_parse(const char *str, sa_oid_t *out)
 {
-    return sa_oid_parse_suffix(str, out) && out->len >= 2;
+    /* X.690: first arc 0..2, second arc 0..39 under 0 and 1 (else the first BER sub-identifier
+     * 40 * a + b is ambiguous or overflows) */
+    return sa_oid_parse_suffix(str, out) && out->len >= 2 && out->v[0] <= 2 && (out->v[0] == 2 || out->v[1] <= 39) &&
+           out->v[1] <= 0xFFFFFFFFu - 80;
 }
 
 bool sa_oid_parse_suffix(const char *str, sa_oid_t *out)
@@ -20,8 +24,9 @@ bool sa_oid_parse_suffix(const char *str, sa_oid_t *out)
     while (*p) {
         if (*p < '0' || *p > '9') return false;
         char *end;
-        unsigned long v = strtoul(p, &end, 10);
-        if (end == p || v > 0xFFFFFFFFUL) return false;
+        errno = 0;
+        unsigned long long v = strtoull(p, &end, 10);   /* 64-bit: a 32-bit unsigned long saturates */
+        if (end == p || errno == ERANGE || v > 0xFFFFFFFFULL) return false;
         if (!sa_oid_append(out, (uint32_t)v)) return false;
         p = end;
         if (*p == '.') {

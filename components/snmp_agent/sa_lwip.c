@@ -706,10 +706,11 @@ bool snmp_agent_read_oid(const uint32_t *oid, size_t len, snmp_agent_value_t *ou
     apply_config();
     if (snmp_get_node_instance_from_oid(oid, (u8_t)len, &ni) == SNMP_ERR_NOERROR) {
         if ((ni.access & SNMP_NODE_INSTANCE_ACCESS_READ) && ni.get_value) {
-            s16_t l = ni.get_value(&ni, out->v.bytes);
-            if (l >= 0) {
+            s16_t l = ni.get_value(&ni, out->v.bytes);   /* writes at most SNMP_MAX_VALUE_SIZE (static assert) */
+            u16_t vl = (u16_t)(l & ~SNMP_GET_VALUE_RAW_DATA);
+            if (l >= 0 && vl <= SNMP_MAX_VALUE_SIZE) {
                 out->type = ni.asn1_type;
-                out->len = (uint16_t)(l & ~SNMP_GET_VALUE_RAW_DATA);
+                out->len = vl;
                 ok = true;
             }
         }

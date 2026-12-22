@@ -244,7 +244,9 @@ static void put_val(sa_ber_w_t *w, const sa_val_t *v)
         sa_ber_put_null(w, ASN_NULL);
         break;
     default:
-        sa_ber_put_str(w, v->type, v->v.bytes, v->len);
+        /* a dataset or MIB read never sets len past the buffer, but the encoder must not
+         * trust it (review H4: values read into fixed buffers are bounded at the reader) */
+        sa_ber_put_str(w, v->type, v->v.bytes, v->len > SNMP_AGENT_VALUE_MAX ? SNMP_AGENT_VALUE_MAX : v->len);
         break;
     }
 }
