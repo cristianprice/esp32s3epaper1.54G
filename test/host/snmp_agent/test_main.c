@@ -11,6 +11,7 @@
 #include "sa_ber.h"
 #include "sa_internal.h"
 #include "snmp_agent_json.h"
+#include "snmp_frames.h"
 
 static int s_fail, s_checks;
 
@@ -1139,11 +1140,187 @@ static void test_json(void)
     cJSON_Delete(in);
 }
 
+/* ------------------------------------------------------------------ security: pre-parse, user limits */
+
+static bool peek_frame(const fr_buf_t *f, sa_peek_t *pk) { return sa_peek(f->b, f->n, pk); }
+
+static void v3_frame(fr_buf_t *f, const char *user, size_t ulen, size_t auth, size_t priv, size_t eid_len, int gd_extra)
+{
+    static const char eid[40] = "\x80\x00\x01\x86\x9f\x03\x11\x22\x33\x44\x55" "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    fr_v3_t a = { eid, eid_len, user, ulen, auth, priv, 0, 0x07, gd_extra };
+    fr_v3(f, &a);
+}
+
+/* Malformed-packet corpus through the receive task's pre-parse (review H1, C1). */
+static void test_peek(void)
+{
+    fr_buf_t f;
+    sa_peek_t pk;
+    /* accepted: what net-snmp sends (short, 0x82 and leading-zero 0x84 lengths, as lwIP does) */
+    for (int form = 0; form <= 4; form += 2) {
+        fr_len_form = form;
+        fr_v2c(&f, 1, "public", 6);
+        CHECK(peek_frame(&f, &pk) && pk.ver == SA_PEEK_V2C && !strcmp(pk.name, "public"));
+        v3_frame(&f, "simuser", 7, 12, 8, 11, 0);
+        CHECK(peek_frame(&f, &pk) && pk.ver == SA_PEEK_V3 && !strcmp(pk.name, "simuser"));
+        v3_frame(&f, "", 0, 0, 0, 0, 0);   /* discovery: empty engine ID and user */
+        CHECK(peek_frame(&f, &pk) && pk.ver == SA_PEEK_V3 && pk.name[0] == 0);
+    }
+    fr_len_form = 0;
+    v3_frame(&f, "abcdefghijklmnopqrstuvwxyz01234", 31, 12, 8, 32, 0);   /* every field at its maximum */
+    CHECK(peek_frame(&f, &pk) && strlen(pk.name) == 31);
+    static const char c32[] = "abcdefghijklmnopqrstuvwxyz012345";
+    fr_v2c(&f, 1, c32, 32);
+    CHECK(peek_frame(&f, &pk) && !strcmp(pk.name, c32));
+
+    /* rejected: oversize fields (C1 and the other fixed-size fields of lwIP's request) */
+    v3_frame(&f, "u", 1, 13, 0, 11, 0);
+    CHECK(!peek_frame(&f, &pk));
+    v3_frame(&f, "u", 1, 1000, 0, 11, 0);
+    CHECK(!peek_frame(&f, &pk));
+    v3_frame(&f, "u", 1, 0, 9, 11, 0);
+    CHECK(!peek_frame(&f, &pk));
+    v3_frame(&f, "u", 1, 0, 0, 33, 0);
+    CHECK(!peek_frame(&f, &pk));
+    v3_frame(&f, "abcdefghijklmnopqrstuvwxyz012345", 32, 0, 0, 11, 0);
+    CHECK(!peek_frame(&f, &pk));
+    fr_v2c(&f, 1, "abcdefghijklmnopqrstuvwxyz0123456", 33);
+    CHECK(!peek_frame(&f, &pk));
+    /* rejected: names with a NUL (lwIP's strcmp would see a prefix), empty community */
+    fr_v2c(&f, 1, "pub\0lic", 7);
+    CHECK(!peek_frame(&f, &pk));
+    fr_v2c(&f, 1, "", 0);
+    CHECK(!peek_frame(&f, &pk));
+    v3_frame(&f, "ali\0ce", 6, 0, 0, 11, 0);
+    CHECK(!peek_frame(&f, &pk));
+    /* the old sentinel community is just an unknown community now (no special meaning) */
+    fr_v2c(&f, 1, "\x01", 1);
+    CHECK(peek_frame(&f, &pk) && !strcmp(pk.name, "\x01") && !sa_validate_name(pk.name, SNMP_AGENT_NAME_MAX));
+    /* rejected: versions this agent does not serve (v1 = 0, 2, 4) */
+    fr_v2c(&f, 0, "public", 6);
+    CHECK(!peek_frame(&f, &pk) && pk.ver == -2);
+    fr_v2c(&f, 2, "public", 6);
+    CHECK(!peek_frame(&f, &pk) && pk.ver == -2);
+    /* rejected: msgGlobalData whose declared length does not end where its fields end (the
+     * decoy-USM-block trick: lwIP reads it field by field and ignores that length) */
+    v3_frame(&f, "simuser", 7, 12, 0, 11, 3);
+    CHECK(!peek_frame(&f, &pk));
+    /* rejected: encodings lwIP refuses or reads differently */
+    static const uint8_t indefinite[] = { 0x30, 0x80, 0x02, 0x01, 0x01, 0x04, 0x01, 'p', 0x00, 0x00 };
+    CHECK(!sa_peek(indefinite, sizeof(indefinite), &pk));
+    static const uint8_t ext_tag[] = { 0x3f, 0x05, 0x02, 0x01, 0x01, 0x04, 0x00 };
+    CHECK(!sa_peek(ext_tag, sizeof(ext_tag), &pk));
+    static const uint8_t len_ffff[] = { 0x30, 0x82, 0xff, 0xff, 0x02, 0x01, 0x01 };
+    CHECK(!sa_peek(len_ffff, sizeof(len_ffff), &pk));
+    static const uint8_t int5[] = { 0x30, 0x0a, 0x02, 0x05, 0x00, 0x00, 0x00, 0x00, 0x01, 0x04, 0x01, 'p' };
+    CHECK(!sa_peek(int5, sizeof(int5), &pk));
+    /* rejected: trailing bytes, every truncation, and a length longer than the datagram */
+    fr_v2c(&f, 1, "public", 6);
+    fr_buf_t g = f;
+    g.b[g.n++] = 0;
+    CHECK(!peek_frame(&g, &pk));
+    for (size_t n = 0; n < f.n; n++) {
+        CHECK(!sa_peek(f.b, n, &pk));
+    }
+    g = f;
+    g.b[1] = (uint8_t)(g.b[1] + 1);
+    CHECK(!peek_frame(&g, &pk));
+    CHECK(!sa_peek(NULL, 0, &pk));
+    /* random garbage and mutations never crash (ASan) */
+    for (int it = 0; it < 50000; it++) {
+        uint8_t b[256];
+        size_t n = (size_t)(random() % sizeof(b));
+        if (it & 1) {
+            memcpy(b, f.b, f.n);
+            n = f.n;
+            b[random() % n] = (uint8_t)random();
+        } else {
+            for (size_t i = 0; i < n; i++) {
+                b[i] = (uint8_t)random();
+            }
+        }
+        uint8_t *heap = malloc(n ? n : 1);   /* exact size: ASan sees any over-read */
+        memcpy(heap, b, n);
+        sa_peek(heap, n, &pk);
+        free(heap);
+    }
+}
+
+/* review H6: engine ID + user name <= 30 bytes (lwIP's usmUserTable index array) */
+static void test_user_limits(void)
+{
+    boot();
+    char msg[160];
+    sa_lock();
+    uint8_t elen = g_sa.eid_len;
+    sa_unlock();
+    CHECK_EQ(elen, 11);
+    snmp_agent_user_t u = { .view = "device" };
+    strcpy(u.name, "abcdefghijklmnopqrs");   /* 19: fits with 11 */
+    CHECK_EQ(snmp_agent_add_user(&u, NULL, NULL, msg, sizeof(msg)), ESP_OK);
+    strcpy(u.name, "abcdefghijklmnopqrst");  /* 20: too long */
+    CHECK_EQ(snmp_agent_add_user(&u, NULL, NULL, msg, sizeof(msg)), ESP_ERR_INVALID_ARG);
+    CHECK(strstr(msg, "at most 19"));
+    strcpy(u.name, "abcdefghijklmnopqrstuvwxyz012345");   /* 32 */
+    CHECK_EQ(snmp_agent_add_user(&u, NULL, NULL, msg, sizeof(msg)), ESP_ERR_INVALID_ARG);
+
+    /* an engine ID that leaves no room for an existing user is refused */
+    snmp_agent_config_t c;
+    snmp_agent_get_config(&c);
+    strcpy(c.engine_id_hex, "800000000401020304050607");   /* 12 bytes: the 19-char user no longer fits */
+    CHECK_EQ(snmp_agent_set_config(&c, msg, sizeof(msg)), ESP_ERR_INVALID_ARG);
+    CHECK(strstr(msg, "abcdefghijklmnopqrs"));
+    strcpy(c.engine_id_hex, "8000000004010203040506");     /* 11 bytes: fine */
+    CHECK_EQ(snmp_agent_set_config(&c, msg, sizeof(msg)), ESP_OK);
+    strcpy(c.engine_id_hex, "80000000040102030405060708090a0b0c0d0e0f101112131415161718191a1b");   /* 32 */
+    CHECK_EQ(snmp_agent_set_config(&c, msg, sizeof(msg)), ESP_ERR_INVALID_ARG);
+
+    /* a stored user that does not fit (older firmware) is kept, flagged and never reaches lwIP */
+    sa_lock();
+    int slot = -1;
+    for (int i = 0; i < SNMP_AGENT_MAX_USERS && slot < 0; i++) {
+        if (!g_sa.users[i].used) {
+            slot = i;
+        }
+    }
+    CHECK(slot >= 0);
+    sa_user_t legacy = { .used = true, .name = "abcdefghijklmnopqrstuvwxyz01234", .view = "device" };
+    g_sa.users[slot] = legacy;
+    const sa_user_t *lu = sa_user_find(legacy.name);
+    CHECK(lu && !sa_user_usable(lu) && sa_user_keys_ok(lu));
+    CHECK(sa_user_usable(sa_user_find("abcdefghijklmnopqrs")));
+    sa_unlock();
+    snmp_agent_user_t g;
+    CHECK_EQ(snmp_agent_get_user(legacy.name, &g), ESP_OK);
+    CHECK(g.name_too_long && !g.needs_password);
+    CHECK_EQ(snmp_agent_get_user("abcdefghijklmnopqrs", &g), ESP_OK);
+    CHECK(!g.name_too_long);
+    CHECK(sa_user_name_fits(30 - 11, 11) && !sa_user_name_fits(31 - 11, 11) && !sa_user_name_fits(0, 11) &&
+          !sa_user_name_fits(1, 30));
+}
+
+/* review L9: OID text parsing (trap OIDs and varbind refs come from REST/MCP) */
+static void test_oid_limits(void)
+{
+    sa_oid_t o;
+    CHECK(sa_oid_parse("1.3.6.1.2.1.1.1.0", &o) && o.len == 9);
+    CHECK(sa_oid_parse("1.3.4294967295", &o) && o.v[2] == 4294967295u);
+    CHECK(!sa_oid_parse("1.3.4294967296", &o));   /* saturated to 0xFFFFFFFF on a 32-bit target */
+    CHECK(!sa_oid_parse("1.3.99999999999999999999999", &o));
+    CHECK(!sa_oid_parse("3.1", &o));
+    CHECK(!sa_oid_parse("1.40", &o));
+    CHECK(sa_oid_parse("2.100.3", &o));
+    CHECK(sa_oid_parse_suffix("4294967295.7", &o) && o.len == 2);   /* suffixes have no arc rules */
+}
+
 int main(int argc, char **argv)
 {
     (void)argc;
     (void)argv;
     srandom(1);
+    test_peek();
+    test_user_limits();
+    test_oid_limits();
     test_key_localization();
     test_engine_id();
     test_config();
