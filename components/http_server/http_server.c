@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/socket.h>
 #include "esp_attr.h"
 #include "esp_heap_caps.h"
@@ -68,9 +69,59 @@ static void unlock(void)
     xSemaphoreGive(s_mtx);
 }
 
+// ---- Connection: close ----
+// esp_http_server keeps every connection open. Each (non-WebSocket) route is installed through
+// dispatch(), which runs the real handler and, when the request said "Connection: close",
+// adds that header to the response and closes the session once the response is out. These
+// flags are only touched in the httpd task (handlers run one at a time).
+EXT_RAM_BSS_ATTR static httpd_uri_t s_routes[HTTP_SERVER_MAX_ROUTES];  // originals, read by dispatch()
+static bool s_req_close;     // the request being handled asked for Connection: close
+static bool s_req_async;     // its handler passed it to an async worker
+
+static bool wants_close(httpd_req_t *req)
+{
+    char v[24];
+    if (httpd_req_get_hdr_value_str(req, "Connection", v, sizeof v) != ESP_OK) {
+        return false;  // absent (HTTP/1.1 default keep-alive) or too long to be "close"
+    }
+    for (char *t = strtok(v, ", \t"); t != NULL; t = strtok(NULL, ", \t")) {
+        if (strcasecmp(t, "close") == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static esp_err_t dispatch(httpd_req_t *req)
+{
+    const httpd_uri_t *r = req->user_ctx;
+    req->user_ctx = r->user_ctx;
+    s_req_close = wants_close(req);
+    s_req_async = false;
+    if (s_req_close) {
+        httpd_resp_set_hdr(req, "Connection", "close");
+    }
+    const esp_err_t err = r->handler(req);
+    if (s_req_close && err == ESP_OK && !s_req_async) {
+        httpd_sess_trigger_close(req->handle, httpd_req_to_sockfd(req));
+    }
+    s_req_close = false;
+    return err;
+}
+
 static esp_err_t install(const httpd_uri_t *route)
 {
-    esp_err_t err = httpd_register_uri_handler(s_server, route);
+    if (s_route_count >= HTTP_SERVER_MAX_ROUTES) {
+        ESP_LOGE(TAG, "route %s: more than %d routes", route->uri, HTTP_SERVER_MAX_ROUTES);
+        return ESP_ERR_NO_MEM;
+    }
+    httpd_uri_t reg = *route;
+    if (!route->is_websocket) {
+        s_routes[s_route_count] = *route;
+        reg.handler = dispatch;
+        reg.user_ctx = &s_routes[s_route_count];
+    }
+    esp_err_t err = httpd_register_uri_handler(s_server, &reg);
     if (err == ESP_OK) {
         s_route_count++;
     } else {
@@ -281,6 +332,7 @@ bool http_query_int(httpd_req_t *req, const char *key, long *out)
 typedef struct {
     httpd_req_t *req;
     http_async_fn_t fn;
+    bool close;  // the request asked for Connection: close
 } async_job_t;
 
 static QueueHandle_t s_async_q;
@@ -295,7 +347,7 @@ static void async_worker(void *arg)
             continue;
         }
         esp_err_t err = job.fn(job.req);
-        if (err != ESP_OK) {
+        if (err != ESP_OK || job.close) {
             httpd_sess_trigger_close(job.req->handle, httpd_req_to_sockfd(job.req));
         }
         httpd_req_async_handler_complete(job.req);
@@ -332,11 +384,12 @@ esp_err_t http_try_async(httpd_req_t *req, http_async_fn_t fn)
     if (s_async_q == NULL || xSemaphoreTake(s_async_free, 0) != pdTRUE) {
         return ESP_ERR_NOT_FINISHED;
     }
-    async_job_t job = { .fn = fn };
+    async_job_t job = { .fn = fn, .close = s_req_close };
     if (httpd_req_async_handler_begin(req, &job.req) != ESP_OK) {
         xSemaphoreGive(s_async_free);
         return ESP_ERR_NO_MEM;
     }
+    s_req_async = true;  // the worker closes the session if asked (dispatch() must not)
     xQueueSend(s_async_q, &job, portMAX_DELAY);  // a free worker exists, so this never blocks long
     return ESP_OK;
 }
@@ -382,7 +435,15 @@ esp_err_t http_send_raw(httpd_req_t *req, const char *buf, size_t len)
 static esp_err_t not_found(httpd_req_t *req, httpd_err_code_t code)
 {
     (void)code;
-    return http_send_error(req, "404 Not Found", "no such resource: %s", req->uri);
+    const bool close = wants_close(req);
+    if (close) {
+        httpd_resp_set_hdr(req, "Connection", "close");
+    }
+    const esp_err_t err = http_send_error(req, "404 Not Found", "no such resource: %s", req->uri);
+    if (close && err == ESP_OK) {
+        httpd_sess_trigger_close(req->handle, httpd_req_to_sockfd(req));
+    }
+    return err;
 }
 
 esp_err_t http_server_start(void)
@@ -400,6 +461,7 @@ esp_err_t http_server_start(void)
     cfg.max_uri_handlers = HTTP_SERVER_MAX_ROUTES + 1;
     cfg.max_open_sockets = HTTP_MAX_SOCKETS;
     cfg.lru_purge_enable = true;
+    cfg.max_resp_headers = 10;  // default 8; dispatch() may add "Connection: close"
     cfg.recv_wait_timeout = 10;
     cfg.send_wait_timeout = HTTP_SEND_WAIT_S;
     cfg.uri_match_fn = httpd_uri_match_wildcard;
