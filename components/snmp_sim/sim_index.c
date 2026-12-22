@@ -410,7 +410,13 @@ sim_index_t *sim_index_build(const sim_build_opts_t *o, sim_msgs_t *msgs)
     ix->bytes = sizeof(*ix) + strlen(o->path) + 1 + st_bytes(&ix->st);
     if (sparse && ix->bytes > o->budget)
         sim_msgs_add(msgs, false, 0, "sparse index still exceeds the budget");
-    ix->id = ++g_index_id ? g_index_id : ++g_index_id;
+    /* atomic: a save (caller's task) and the worker can build at the same time; two indexes
+     * with one id would share block-cache entries (audit L10). 0 is never used. */
+    uint32_t id;
+    do {
+        id = __atomic_add_fetch(&g_index_id, 1, __ATOMIC_RELAXED);
+    } while (id == 0);
+    ix->id = id;
     ix->refs = 1;
     ix->build_ms = ssp_now_ms() - t0;
     ssp_free(rbuf);
