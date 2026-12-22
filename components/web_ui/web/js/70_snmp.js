@@ -365,7 +365,8 @@ App.tab({
       } catch (e) { /* keep the last values */ }
     }
 
-    view.append(el("div", { class: "masonry" }, agentCard, sysCard, engCard, ifCard), usersCard, entCard, trapCard, cntCard);
+    // the cards flow straight in main's CSS columns (app.css); a wrapper would be one block in one column
+    view.append(agentCard, sysCard, engCard, ifCard, usersCard, entCard, trapCard, cntCard);
     load();
     App.timers.push(setInterval(refreshCounters, 5000));
   },
