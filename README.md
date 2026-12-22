@@ -1005,3 +1005,11 @@ when the table has no `ota_0` partition.
   - REST and MCP request bodies have a whole-body deadline (30 s + 1 s per 2 KB);
   - static `.bss` in PSRAM (about 24 KB more internal RAM, see Memory) and Wi-Fi scan
     buffers from PSRAM.
+- **Phase 13: soak harness and hardening docs** (merge of `prep/hardening`, no firmware
+  change): `test/device/soak/soak.py` runs every service at once for hours and writes a report
+  (errors, p50/p95 latencies, heap and PSRAM trend with a leak fit, task stacks, reboots);
+  `tools/cleanup_worktrees.sh`; `docs/hardening/audit.md`. A 10-minute smoke run on the device
+  (`python3 soak.py run --host <ip> --quick 10m`) passed with 0 errors in 642 operations,
+  internal heap minimum 110.0 KB and teardown restoring the screen and removing its files; see
+  [docs/hardening/soak-notes.md](docs/hardening/soak-notes.md). Requests on 8080 often take
+  about 0.6 s because of Wi-Fi modem sleep (about 200 ms per round trip), not load.
