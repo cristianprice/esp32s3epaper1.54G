@@ -130,39 +130,61 @@ void sa_kv_erase(const char *key)
 
 /* ------------------------------------------------------------------ crypto (mbedTLS) */
 
+typedef struct {
+    mbedtls_md_context_t c;
+    bool bad;   /* an update failed */
+} hash_t;
+
+/* Every step is checked: a digest computed after a failed setup (out of memory) would be a
+ * wrong key that gets cached and saved (audit M10). */
 void *sa_hash_begin(int alg)
 {
-    mbedtls_md_context_t *c = calloc(1, sizeof(*c));
-    if (!c) {
+    hash_t *h = calloc(1, sizeof(*h));
+    if (!h) {
         return NULL;
     }
-    mbedtls_md_init(c);
-    mbedtls_md_setup(c, mbedtls_md_info_from_type(alg == SA_HASH_MD5 ? MBEDTLS_MD_MD5 : MBEDTLS_MD_SHA1), 0);
-    mbedtls_md_starts(c);
-    return c;
-}
-
-void sa_hash_update(void *h, const void *data, size_t len)
-{
-    if (h) {
-        mbedtls_md_update(h, data, len);
-    }
-}
-
-void sa_hash_end(void *h, uint8_t out[20])
-{
-    memset(out, 0, 20);
-    if (h) {
-        mbedtls_md_finish(h, out);
-        mbedtls_md_free(h);
+    mbedtls_md_init(&h->c);
+    const mbedtls_md_info_t *info = mbedtls_md_info_from_type(alg == SA_HASH_MD5 ? MBEDTLS_MD_MD5 : MBEDTLS_MD_SHA1);
+    if (!info || mbedtls_md_setup(&h->c, info, 0) != 0 || mbedtls_md_starts(&h->c) != 0) {
+        mbedtls_md_free(&h->c);
         free(h);
+        return NULL;
+    }
+    return h;
+}
+
+void sa_hash_update(void *p, const void *data, size_t len)
+{
+    hash_t *h = p;
+    if (h && !h->bad && mbedtls_md_update(&h->c, data, len) != 0) {
+        h->bad = true;
     }
 }
 
-void sa_hmac(int alg, const uint8_t *key, size_t key_len, const uint8_t *msg, size_t len, uint8_t out[20])
+bool sa_hash_end(void *p, uint8_t out[20])
 {
-    mbedtls_md_hmac(mbedtls_md_info_from_type(alg == SA_HASH_MD5 ? MBEDTLS_MD_MD5 : MBEDTLS_MD_SHA1), key, key_len,
-                    msg, len, out);
+    hash_t *h = p;
+    memset(out, 0, 20);
+    if (!h) {
+        return false;
+    }
+    bool ok = !h->bad && mbedtls_md_finish(&h->c, out) == 0;
+    mbedtls_md_free(&h->c);
+    free(h);
+    if (!ok) {
+        memset(out, 0, 20);
+    }
+    return ok;
+}
+
+bool sa_hmac(int alg, const uint8_t *key, size_t key_len, const uint8_t *msg, size_t len, uint8_t out[20])
+{
+    const mbedtls_md_info_t *info = mbedtls_md_info_from_type(alg == SA_HASH_MD5 ? MBEDTLS_MD_MD5 : MBEDTLS_MD_SHA1);
+    if (!info || mbedtls_md_hmac(info, key, key_len, msg, len, out) != 0) {
+        memset(out, 0, 20);
+        return false;
+    }
+    return true;
 }
 
 static bool cipher(mbedtls_cipher_type_t type, const uint8_t *key, int key_bits, const uint8_t *iv, size_t iv_len,

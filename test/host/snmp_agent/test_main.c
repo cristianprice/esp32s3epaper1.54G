@@ -295,6 +295,70 @@ static void test_users(void)
     CHECK_EQ(snmp_agent_add_user(&ninth, NULL, NULL, msg, sizeof(msg)), ESP_ERR_NO_MEM);
 }
 
+/* audit M10: a failed key derivation (out of memory) is reported; the key is never cached,
+ * stored or saved */
+static void test_key_oom(void)
+{
+    boot();
+    char msg[128];
+    static const uint8_t zero[20];
+    const uint8_t eid[5] = { 0x80, 0, 0, 0, 9 };
+    uint8_t k[20], good[20], again[20];
+    for (int skip = 0; skip < 3; skip++) {   /* the cache tag, the 1 MB hash, the final hash */
+        memset(k, 0xAA, sizeof(k));
+        sa_fake.hash_fail = 1;
+        sa_fake.hash_fail_skip = skip;
+        CHECK(!sa_usm_localize(SNMP_AGENT_AUTH_SHA, "oompass123", 10, eid, 5, k));
+        CHECK(!memcmp(k, zero, 20));
+        CHECK_EQ(sa_fake.hash_fail, 0);
+    }
+    /* nothing was cached: the next call derives the right key, and the cache then hits */
+    CHECK(sa_usm_localize(SNMP_AGENT_AUTH_SHA, "oompass123", 10, eid, 5, good));
+    CHECK(memcmp(good, zero, 20) != 0);
+    sa_fake.hash_fail = 1;
+    sa_fake.hash_fail_skip = 1;   /* the tag succeeds, a second hash would fail: must not be needed */
+    CHECK(sa_usm_localize(SNMP_AGENT_AUTH_SHA, "oompass123", 10, eid, 5, again));
+    CHECK(!memcmp(good, again, 20));
+    sa_fake.hash_fail = 0;
+    sa_fake.hash_fail_skip = 0;
+
+    /* add_user: ESP_ERR_NO_MEM, nothing stored or saved */
+    int kv0 = sa_fake_kv_count();
+    snmp_agent_user_t u = { .name = "oomuser", .auth = SNMP_AGENT_AUTH_SHA, .priv = SNMP_AGENT_PRIV_AES };
+    snmp_agent_user_t g;
+    sa_fake.hash_fail = 1;
+    sa_fake.hash_fail_skip = 1;   /* auth key: tag ok, the 1 MB hash fails */
+    CHECK_EQ(snmp_agent_add_user(&u, "oomauth123", "oompriv123", msg, sizeof(msg)), ESP_ERR_NO_MEM);
+    CHECK(strstr(msg, "memory") != NULL);
+    CHECK_EQ(snmp_agent_get_user("oomuser", &g), ESP_ERR_NOT_FOUND);
+    sa_fake.hash_fail = 1;
+    sa_fake.hash_fail_skip = 3;   /* auth key derived, the priv key's tag fails */
+    CHECK_EQ(snmp_agent_add_user(&u, "oomauth123", "oompriv123", msg, sizeof(msg)), ESP_ERR_NO_MEM);
+    CHECK_EQ(snmp_agent_get_user("oomuser", &g), ESP_ERR_NOT_FOUND);
+    CHECK_EQ(sa_fake_kv_count(), kv0);
+    sa_fake.hash_fail = 0;
+    sa_fake.hash_fail_skip = 0;
+    CHECK_EQ(snmp_agent_add_user(&u, "oomauth123", "oompriv123", msg, sizeof(msg)), ESP_OK);
+
+    /* update: a failure keeps the old keys, in RAM and in the store */
+    uint8_t ak[20], pk[20];
+    sa_lock();
+    memcpy(ak, sa_user_find("oomuser")->auth_key, 20);
+    memcpy(pk, sa_user_find("oomuser")->priv_key, 20);
+    sa_unlock();
+    sa_fake.hash_fail = 1;
+    CHECK_EQ(snmp_agent_update_user(&u, "newauth123", NULL, msg, sizeof(msg)), ESP_ERR_NO_MEM);
+    sa_fake.hash_fail = 0;
+    reboot();
+    sa_lock();
+    const sa_user_t *su = sa_user_find("oomuser");
+    CHECK(su && !memcmp(su->auth_key, ak, 20) && !memcmp(su->priv_key, pk, 20));
+    uint8_t expect[20];
+    sa_usm_localize(SNMP_AGENT_AUTH_SHA, "oomauth123", 10, g_sa.eid, g_sa.eid_len, expect);
+    CHECK(su && !memcmp(su->auth_key, expect, 20));
+    sa_unlock();
+}
+
 /* ------------------------------------------------------------------ interfaces */
 
 static void test_counters(void)
@@ -866,6 +930,7 @@ int main(int argc, char **argv)
     test_engine_id();
     test_config();
     test_users();
+    test_key_oom();
     test_counters();
     test_interfaces();
     test_entity();

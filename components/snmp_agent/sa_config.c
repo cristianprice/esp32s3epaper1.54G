@@ -569,20 +569,27 @@ static esp_err_t make_user(const snmp_agent_user_t *u, const char *ap, const cha
 
     memcpy(out->key_eid, eid, elen);
     out->key_eid_len = elen;
+    bool ok = true;
     if (u->auth != SNMP_AGENT_AUTH_NONE) {
         if (keep_auth) {
             memcpy(out->auth_key, old->auth_key, 20);
         } else {
-            sa_usm_localize(u->auth, ap, strlen(ap), eid, elen, out->auth_key);
+            ok = sa_usm_localize(u->auth, ap, strlen(ap), eid, elen, out->auth_key);
         }
     }
-    if (u->priv != SNMP_AGENT_PRIV_NONE) {
+    if (ok && u->priv != SNMP_AGENT_PRIV_NONE) {
         if (keep_priv) {
             memcpy(out->priv_key, old->priv_key, 20);
         } else {
             /* the privacy key is localized with the authentication hash (RFC 3414 / 3826) */
-            sa_usm_localize(u->auth, pp, strlen(pp), eid, elen, out->priv_key);
+            ok = sa_usm_localize(u->auth, pp, strlen(pp), eid, elen, out->priv_key);
         }
+    }
+    if (!ok) {
+        /* a wrong key is never stored: the user stays as it was (audit M10) */
+        memset(out, 0, sizeof(*out));
+        set_msg(msg, n, "out of memory while deriving the keys; nothing was changed");
+        return ESP_ERR_NO_MEM;
     }
     return ESP_OK;
 }

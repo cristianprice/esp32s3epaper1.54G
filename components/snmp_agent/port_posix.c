@@ -142,26 +142,65 @@ int sa_fake_kv_count(void)
 
 /* ------------------------------------------------------------------ crypto (OpenSSL) */
 
+typedef struct {
+    EVP_MD_CTX *c;
+    bool bad;
+} hash_t;
+
+/* Out-of-memory injection: after sa_fake.hash_fail_skip more successful calls, the next
+ * sa_fake.hash_fail calls fail. */
 void *sa_hash_begin(int alg)
 {
-    EVP_MD_CTX *c = EVP_MD_CTX_new();
-    EVP_DigestInit_ex(c, alg == SA_HASH_MD5 ? EVP_md5() : EVP_sha1(), NULL);
-    return c;
+    if (sa_fake.hash_fail > 0) {
+        if (sa_fake.hash_fail_skip > 0) {
+            sa_fake.hash_fail_skip--;
+        } else {
+            sa_fake.hash_fail--;
+            return NULL;
+        }
+    }
+    hash_t *h = calloc(1, sizeof(*h));
+    if (!h) {
+        return NULL;
+    }
+    h->c = EVP_MD_CTX_new();
+    if (!h->c || EVP_DigestInit_ex(h->c, alg == SA_HASH_MD5 ? EVP_md5() : EVP_sha1(), NULL) != 1) {
+        EVP_MD_CTX_free(h->c);
+        free(h);
+        return NULL;
+    }
+    return h;
 }
 
-void sa_hash_update(void *h, const void *data, size_t len) { EVP_DigestUpdate(h, data, len); }
-
-void sa_hash_end(void *h, uint8_t out[20])
+void sa_hash_update(void *p, const void *data, size_t len)
 {
-    unsigned n = 0;
-    EVP_DigestFinal_ex(h, out, &n);
-    EVP_MD_CTX_free(h);
+    hash_t *h = p;
+    if (h && !h->bad && EVP_DigestUpdate(h->c, data, len) != 1) {
+        h->bad = true;
+    }
 }
 
-void sa_hmac(int alg, const uint8_t *key, size_t key_len, const uint8_t *msg, size_t len, uint8_t out[20])
+bool sa_hash_end(void *p, uint8_t out[20])
+{
+    hash_t *h = p;
+    memset(out, 0, 20);
+    if (!h) {
+        return false;
+    }
+    unsigned n = 0;
+    bool ok = !h->bad && EVP_DigestFinal_ex(h->c, out, &n) == 1;
+    EVP_MD_CTX_free(h->c);
+    free(h);
+    if (!ok) {
+        memset(out, 0, 20);
+    }
+    return ok;
+}
+
+bool sa_hmac(int alg, const uint8_t *key, size_t key_len, const uint8_t *msg, size_t len, uint8_t out[20])
 {
     unsigned n = 20;
-    HMAC(alg == SA_HASH_MD5 ? EVP_md5() : EVP_sha1(), key, (int)key_len, msg, len, out, &n);
+    return HMAC(alg == SA_HASH_MD5 ? EVP_md5() : EVP_sha1(), key, (int)key_len, msg, len, out, &n) != NULL;
 }
 
 #pragma GCC diagnostic push

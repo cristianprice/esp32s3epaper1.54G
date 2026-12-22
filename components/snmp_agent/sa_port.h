@@ -39,10 +39,13 @@ void sa_kv_erase(const char *key);
 /* ---- crypto ---- */
 
 enum { SA_HASH_MD5 = 1, SA_HASH_SHA1 = 2 };
+/* NULL when there is no memory or the digest cannot be set up. */
 void *sa_hash_begin(int alg);
+/* A failed update is remembered and reported by sa_hash_end(). h may be NULL. */
 void sa_hash_update(void *h, const void *data, size_t len);
-void sa_hash_end(void *h, uint8_t out[20]);        /* frees h; MD5 writes 16 bytes */
-void sa_hmac(int alg, const uint8_t *key, size_t key_len, const uint8_t *msg, size_t len, uint8_t out[20]);
+/* Frees h; MD5 writes 16 bytes. false (out zeroed) when h is NULL or any step failed. */
+bool sa_hash_end(void *h, uint8_t out[20]);
+bool sa_hmac(int alg, const uint8_t *key, size_t key_len, const uint8_t *msg, size_t len, uint8_t out[20]);
 bool sa_des_cbc_encrypt(const uint8_t key[8], const uint8_t iv[8], const uint8_t *in, uint8_t *out, size_t len);
 bool sa_aes128_cfb_encrypt(const uint8_t key[16], const uint8_t iv[16], const uint8_t *in, uint8_t *out, size_t len);
 

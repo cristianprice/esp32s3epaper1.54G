@@ -14,6 +14,8 @@ typedef struct {
     sa_display_t display;
     sa_mem_t mem;
     bool fake_clock;       /* true: sa_now_us() returns now_us */
+    int hash_fail;         /* > 0: that many sa_hash_begin() calls fail (out of memory)... */
+    int hash_fail_skip;    /* ...after this many more have succeeded */
     int64_t now_us;
 } sa_fake_t;
 

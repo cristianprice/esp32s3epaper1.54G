@@ -22,13 +22,18 @@ static int hash_alg(int auth)
     return auth == SNMP_AGENT_AUTH_MD5 ? SA_HASH_MD5 : SA_HASH_SHA1;
 }
 
-/* RFC 3414 A.2.1 / A.2.2: hash 1 MB of the repeated password, then localize. */
-static void localize(int auth, const char *pass, size_t plen, const uint8_t *eid, size_t elen, uint8_t key[20])
+/* RFC 3414 A.2.1 / A.2.2: hash 1 MB of the repeated password, then localize. false (key
+ * zeroed) when a hash step failed (out of memory). */
+static bool localize(int auth, const char *pass, size_t plen, const uint8_t *eid, size_t elen, uint8_t key[20])
 {
     int alg = hash_alg(auth);
     size_t dlen = alg == SA_HASH_MD5 ? 16 : 20;
     uint8_t buf[256], ku[20];
     void *h = sa_hash_begin(alg);
+    if (!h) {
+        memset(key, 0, 20);
+        return false;
+    }
     size_t idx = 0;
     for (size_t count = 0; count < 1048576; count += sizeof(buf)) {
         for (size_t i = 0; i < sizeof(buf); i++) {
@@ -36,19 +41,24 @@ static void localize(int auth, const char *pass, size_t plen, const uint8_t *eid
         }
         sa_hash_update(h, buf, sizeof(buf));
     }
-    sa_hash_end(h, ku);
+    if (!sa_hash_end(h, ku)) {
+        memset(key, 0, 20);
+        return false;
+    }
     h = sa_hash_begin(alg);
     sa_hash_update(h, ku, dlen);
     sa_hash_update(h, eid, elen);
     sa_hash_update(h, ku, dlen);
-    sa_hash_end(h, key);
+    bool ok = sa_hash_end(h, key);   /* false also when h is NULL */
+    memset(ku, 0, sizeof(ku));
+    return ok;
 }
 
-void sa_usm_localize(int auth, const char *pass, size_t plen, const uint8_t *eid, size_t elen, uint8_t key[20])
+bool sa_usm_localize(int auth, const char *pass, size_t plen, const uint8_t *eid, size_t elen, uint8_t key[20])
 {
     memset(key, 0, 20);
     if (auth == SNMP_AGENT_AUTH_NONE || !pass || !plen) {
-        return;
+        return true;   /* no key */
     }
     uint8_t tag[20];
     uint8_t a = (uint8_t)auth;
@@ -57,7 +67,9 @@ void sa_usm_localize(int auth, const char *pass, size_t plen, const uint8_t *eid
     sa_hash_update(h, pass, plen);
     sa_hash_update(h, "\0", 1);
     sa_hash_update(h, eid, elen);
-    sa_hash_end(h, tag);
+    if (!sa_hash_end(h, tag)) {
+        return false;   /* a zeroed tag must never be looked up or cached */
+    }
 
     sa_lock();
     for (int i = 0; i < KEY_CACHE_N; i++) {
@@ -65,12 +77,14 @@ void sa_usm_localize(int auth, const char *pass, size_t plen, const uint8_t *eid
             memcpy(key, s_cache[i].key, 20);
             s_cache[i].stamp = ++s_stamp;
             sa_unlock();
-            return;
+            return true;
         }
     }
     sa_unlock();
 
-    localize(auth, pass, plen, eid, elen, key);
+    if (!localize(auth, pass, plen, eid, elen, key)) {
+        return false;   /* never cached: the next call derives it again */
+    }
 
     sa_lock();
     int victim = 0;
@@ -88,14 +102,16 @@ void sa_usm_localize(int auth, const char *pass, size_t plen, const uint8_t *eid
     memcpy(s_cache[victim].key, key, 20);
     s_cache[victim].stamp = ++s_stamp;
     sa_unlock();
+    return true;
 }
 
-void sa_usm_hmac96(int auth, const uint8_t key[20], const uint8_t *msg, size_t len, uint8_t out[12])
+bool sa_usm_hmac96(int auth, const uint8_t key[20], const uint8_t *msg, size_t len, uint8_t out[12])
 {
     uint8_t full[20];
     int alg = hash_alg(auth);
-    sa_hmac(alg, key, alg == SA_HASH_MD5 ? 16 : 20, msg, len, full);
+    bool ok = sa_hmac(alg, key, alg == SA_HASH_MD5 ? 16 : 20, msg, len, full);
     memcpy(out, full, 12);
+    return ok;
 }
 
 static void put_u32(uint8_t *p, uint32_t v)

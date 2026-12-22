@@ -179,8 +179,9 @@ const sa_user_t *sa_user_find(const char *name);       /* lock held */
 bool sa_user_usable(const sa_user_t *u);                /* keys match the engine ID */
 
 /* sa_usm.c (RFC 3414 / 3826) */
-void sa_usm_localize(int auth, const char *pass, size_t pass_len, const uint8_t *eid, size_t elen, uint8_t key[20]);
-void sa_usm_hmac96(int auth, const uint8_t key[20], const uint8_t *msg, size_t len, uint8_t out[12]);
+/* false (key zeroed, nothing cached) when key derivation failed (out of memory) */
+bool sa_usm_localize(int auth, const char *pass, size_t pass_len, const uint8_t *eid, size_t elen, uint8_t key[20]);
+bool sa_usm_hmac96(int auth, const uint8_t key[20], const uint8_t *msg, size_t len, uint8_t out[12]);
 bool sa_usm_encrypt(int priv, const uint8_t key[20], uint32_t boots, uint32_t etime,
                     const uint8_t *in, size_t len, uint8_t *out, size_t *out_len, uint8_t salt[8]);
 

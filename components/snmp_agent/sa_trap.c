@@ -364,8 +364,8 @@ static size_t build_v3(uint8_t *buf, size_t cap, int32_t msgid, bool reportable,
     if (bad) {
         return 0;
     }
-    if (auth) {
-        sa_usm_hmac96(auth, akey, buf, w.pos, buf + auth_pos);
+    if (auth && !sa_usm_hmac96(auth, akey, buf, w.pos, buf + auth_pos)) {
+        return 0;
     }
     return w.pos;
 }
@@ -740,9 +740,10 @@ static void send_one(int sock, const snmp_agent_trap_receiver_t *rc, const trap_
     sa_hex(eid, elen, res->engine_id);
 
     if (!c.stored_keys || rc->inform) {
-        sa_usm_localize(c.auth, c.apass, strlen(c.apass), eid, elen, c.akey);
-        if (c.priv) {
-            sa_usm_localize(c.auth, c.ppass, strlen(c.ppass), eid, elen, c.pkey);
+        if (!sa_usm_localize(c.auth, c.apass, strlen(c.apass), eid, elen, c.akey) ||
+            (c.priv && !sa_usm_localize(c.auth, c.ppass, strlen(c.ppass), eid, elen, c.pkey))) {
+            snprintf(res->error, sizeof(res->error), "key derivation failed (out of memory)");
+            return;
         }
     }
 
