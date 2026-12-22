@@ -1261,7 +1261,7 @@ when the table has no `ota_0` partition.
   errors, p99 155-350 ms, internal heap flat. Far more connections than the 24 TCP PCBs within
   one TIME_WAIT period still succeeded, so TIME_WAIT did not block new connections (the count
   of TIME_WAIT PCBs is not visible in `/api/sys/memory`); `TCP_MSL` stays at 60 s.
-- **SNMP leftovers (branch `fix/snmp-leftovers`, host-tested, not yet on the device)**:
+- **SNMP leftovers (branch `fix/snmp-leftovers`, merged in 38d2009, verified on the device)**:
   - trap jobs allocate nothing in internal RAM after boot (lead for the 90 to 80 KB largest
     block drop after one trap): the `snmp_trap` worker, its signals, the trap mutex and one
     UDP socket are created at boot; key derivation contexts and dataset-file stdio buffers
@@ -1289,3 +1289,20 @@ when the table has no `ota_0` partition.
 - **Phase 13: `test/device/snmp/mcp.py` prints undecodable answers**: a body that is not JSON
   (for example an empty 202) is printed as `{"bad_json", "http_status", "body"}` instead of a
   Python traceback, so the callers' FAIL lines show what came back.
+- **Phase 13: `fix/snmp-leftovers` verified on the device** (firmware e1a2cd0):
+  - fragmentation: idle internal largest block 88064 B after boot; 10 v2c traps with the
+    `trap_sent` alert off, 10 with it on, and one trap with dataset varbinds: still 88064 B
+    (free memory within 0.4 KB, +9 blocks). Before the branch one trap job and its beep took it
+    from 90 to 80 KB;
+  - `13_malformed.py` 34/34, `01_users.sh` 11/11, `04_readonly.sh` 14/14 (without the
+    optional reboot), `08_traps.sh` 21/21, `09_datasets.sh` 31/31, `11_live_edit.sh` 24/24;
+    `02_v2c.sh` 18/18 and `05_hc_counters.sh` 3/3 with the statistics groups off (MIB-II
+    `ipInReceives`, `tcpInSegs`, `udpInDatagrams` count);
+  - MCP `snmp_sim_save` of the largest dataset (`linux-netsnmp`, 3710 OIDs, 242 KB) after an
+    edit: answered in 0.93 s with the save done, `/api/status` polled every 200 ms meanwhile
+    (slowest 0.81 s); stack minimum `snmp_sim` 4.2 KB free of 8 KB, `snmp_agent` 3.9 KB,
+    `snmp_trap` 7.2 KB (all PSRAM);
+  - GETBULK with max-repetitions 200 answers 50 rows;
+  - dataset index time with the PSRAM stdio buffers against the f960a33 simulator, same card:
+    `linux-netsnmp` 253 / 385 ms, `winxp-netsnmp` 125 / 202 ms, `linux-full-walk` 187 / 306 ms;
+    full bulk walks 3.7 / 4.5 s, 2.2 / 2.1 s, 4.1 / 3.8 s (not slower within the link's spread).
