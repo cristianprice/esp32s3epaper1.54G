@@ -19,13 +19,14 @@ PlatformIO + ESP-IDF 5.5 firmware for the
 | Wi-Fi: station or open soft-AP, 20 s fallback, periodic retry, BOOT reset | works |
 | mDNS `simstation-154g.local` (`_http._tcp`, `_mcp._tcp` on 8080) | works |
 | Time: Europe/Bucharest local time, PCF85063 RTC (UTC) at boot, SNTP on every reconnect and hourly, RTC set from SNTP | works |
-| HTTP server on 8080, embedded web app (Status, Wi-Fi, SD card, Screen tabs; others placeholders) | works |
+| HTTP server on 8080, embedded web app (Status, Wi-Fi, SD card, Screen, Simulation (HTTP part) tabs; others placeholders) | works |
 | SD card: mount at boot and on demand, insert/remove detection, REST (streamed, any size, Range), web file browser, MCP tools | works (physical insert/remove not tried yet) |
 | REST API: status, Wi-Fi, sensors (values, history, calibration), display and images, reboot | works |
 | MCP server `POST /mcp` (Streamable HTTP, stateless, tools only): system, Wi-Fi, sensor, display tools | works |
 | FTP server on 21 (passive, 2 sessions, resume, read-only mode), Services card, REST and MCP | works (python ftplib and curl; FileZilla/WinSCP/Explorer not tried yet) |
+| HTTP(S) simulator on 80/443: profiles from `/sdcard/http`, routes, `www/` with gzip, live edits, TLS (profile pair or device certificate), REST and MCP | works |
+| Audio (ES8311): WAV recorder, WAV/MP3 player (SD or MCP base64), live listen over WebSocket, alert beeps; Audio tab, REST, MCP | implemented, merged and flashed; **not yet verified on the device** (no recording, playback, live-listen or alert test has run; see `docs/integration/int-audio.md`) |
 | SNMP agent (v2c/v3, read-only MIBs, traps on request), SNMP simulation from `/sdcard/snmp`, SNMP and Simulation tabs, REST, MCP | integrated, builds; device test pending (`docs/integration/int-snmp.md`) |
-| Audio | not yet |
 
 ## Build, flash, monitor
 
@@ -57,7 +58,7 @@ do not.
 | Port | Service | State |
 |---|---|---|
 | TCP 8080 | Web app `/`, REST `/api/*`, MCP `/mcp` | works |
-| TCP 80 / 443 | Simulated HTTP / HTTPS site | not yet |
+| TCP 80 / 443 | Simulated HTTP / HTTPS device (`/sdcard/http/<profile>/`) | works |
 | TCP 21 (+ 50000-50009 passive data) | FTP (SD card) | works |
 | UDP 161 | SNMP v2c/v3: the board, and simulated agents selected by community / v3 user | integrated, device test pending |
 | UDP 5353 | mDNS: `simstation-154g.local` | works |
@@ -119,11 +120,32 @@ Open `http://simstation-154g.local:8080/` (or `http://<ip>:8080/`; in soft-AP mo
   photos work and travel fast.
 - **Status:** the Display card has a thumbnail of the screen (click: Screen tab) and the current
   image.
+- **Simulation:** two sections. *SNMP datasets*: dataset list with upload,
+  enable/writable, parse messages, re-index; OID browser with live edits, save and discard. *HTTP(S) device*:
+  active profile (select and activate; a profile with unsaved edits asks before switching),
+  state, errors and warnings, listener links and counters, HTTP/HTTPS enable and ports;
+  HTTPS identity (source, SHA-256 fingerprint, subject, SANs, validity, error) with "New device
+  certificate"; the route table in match order with hits (edit, move up/down, test, delete,
+  add) and an editor for method, path, status, delay, inline body or body file, content type,
+  headers and label; Save / Discard with the dirty state, and on a conflict "Reload from card"
+  or "Overwrite the card's file"; "Test a request" (method, URI, accept gzip) shows the status
+  line, headers and the first 2 KB of the body, computed on the device without the network.
+- **Audio:** recorder (rate, stop-after, mic gain, timer, level meter), now-playing bar (pause,
+  stop, volume), live listen (WebSocket + WebAudio, ~200 ms buffer, level meter), alert beep
+  settings with a test button, and the recordings in `/recordings` (play on the device or in the
+  browser, download, rename, delete). See [Audio](#audio).
 - **SNMP:** agent settings, system strings, ifAlias, entity aliases and asset IDs, v3 users
   (passwords never shown), engine, send-trap form, counters (see "SNMP agent").
-- **Simulation, SNMP datasets:** dataset list with upload, enable/writable, parse messages,
-  re-index; OID browser with live edits, save and discard.
-- **Audio:** placeholder; a later phase adds it.
+
+**Layout:** cards flow in CSS columns (masonry, so a tall card leaves no gaps beside it): 3 on
+the Status, Audio and SNMP tabs, 2 on the others, 2 below 900 px and 1 below 560 px; wide cards (charts, file
+browser, route table) span all columns. `app.css` has a few shared primitives instead of per-element margins: `.row` (flex,
+centred, wrapping; fields with a label above the control line up on the controls), `.stack`
+(column), `.form-grid` (label | control, one column under 520 px), `.actions` (right-aligned
+buttons), one control height (`--ctl-h`) for inputs, selects and buttons, cards as flex
+columns with one gap, tables with fixed column widths (`<colgroup>`) so size, date and action
+columns line up, and long names cut with an ellipsis (full name in the tooltip). No page
+scrolls sideways at 400 px (the route table scrolls inside its card).
 
 The server (`http_server`) listens on 8080 with control port 32780 (other httpd instances
 will use other control ports), wildcard URI matching and room for 112 routes. Each service
@@ -163,6 +185,15 @@ JSON in and out; no authentication. Errors are `{"error": "..."}` with a 4xx/5xx
 | `POST /api/sd/mount` | `{"mount": true}` mounts; `{"mount": false}` unmounts (409 while files are open) |
 | `GET /api/ftp` | FTP state: enabled, running, read-only, passive ports, idle timeout, URL, sessions, counters |
 | `POST /api/ftp` | Any of `{"enabled", "read_only", "pasv_min", "pasv_max", "idle_timeout_s"}` (saved, applied at once) |
+| `GET /api/sim/http` | Simulator: profile, state (`ready`, `dirty`, `conflict`, `error`, `no_profile`, `no_card`), errors and warnings, listener config and state, TLS source, counters, `profiles` |
+| `POST /api/sim/http/profile` | `{"name": "lab", "force": false}` makes a profile active (409 while the current one has unsaved edits, unless `force`) |
+| `GET /api/sim/http/routes` | Routes in match order with `index` and `hits`, `dirty`, `conflict` |
+| `POST /api/sim/http/routes` | `{"route": {...}, "index": n, "insert": false}`: replace `routes[n]`, insert before it (`insert`), or without `index` replace the route with the same method and path, else append. Answers the routes and `index` |
+| `DELETE /api/sim/http/routes?index=n` | Remove a route (or `?method=GET&path=/x`) |
+| `POST /api/sim/http/save`, `POST /api/sim/http/discard` | Write `routes.json` (`{"force": true}` overwrites a file changed on the card: 409 otherwise), or drop the edits |
+| `POST /api/sim/http/config` | Any of `{"http_enabled", "https_enabled", "http_port", "https_port"}` (saved, applied at once; 8080 and 21 are refused) |
+| `GET /api/sim/http/tls`, `POST /api/sim/http/tls/regenerate` | HTTPS identity (source, SHA-256 fingerprint, validity, subject, SANs, error); new device certificate |
+| `POST /api/sim/http/test` | `{"method": "GET", "uri": "/x?y=1", "accept_encoding": "gzip", "max_body": 1024}`: runs a request through the simulator without the network; status, headers, matched route or file, first bytes of the body |
 | `POST /api/power/off` | Power off (see Buttons). Optional `{"wake_after_s": n}`: on USB also wake after n s (for remote tests) |
 
 Examples:
@@ -244,6 +275,15 @@ client host cannot resolve `.local` names, use the IP shown on the e-paper.
 | `display_draw` | `ops` (1..64, in image-area coordinates 0..199 x 0..189): `{op:"clear",color}`, `{op:"text",x,y,text,size:8/12/16/20/24,color,bg}`, `{op:"rect",x,y,w,h,color,fill}`, `{op:"line",x,y,x1,y1,color}`; drawn on the current image and saved as `/images/draw-<time>.png` (shown 1:1, survives a reboot); `dry_run` returns the PNG only |
 | `display_clear` | `color` (default white): the image area in one colour |
 | `display_show_status` | `on` (default true): status page or back to the image |
+| `http_sim_status` | Same as `GET /api/sim/http` (with the profiles) |
+| `http_sim_select_profile` | `name`, `force` |
+| `http_sim_list_routes` | Routes with index and hits |
+| `http_sim_set_route` | `route` (a routes.json route), `index`, `insert` |
+| `http_sim_remove_route` | `index`, or `method` and `path` |
+| `http_sim_save`, `http_sim_discard` | `force` (save) |
+| `http_sim_configure` | `http_enabled`, `https_enabled`, `http_port`, `https_port` (pass only what changes) |
+| `http_sim_tls_info` | HTTPS identity; `regenerate: true` creates a new device certificate |
+| `http_sim_test` | `method`, `uri`, `accept_encoding`, `max_body`: a request without the network |
 
 Quick test with curl:
 
@@ -267,7 +307,7 @@ in this ESP-IDF build, and the firmware never formats a card.
 | `/images` | screen images: uploads from the web app and MCP, drawings (`draw-<time>.png`) |
 | `/recordings` | audio recordings (Phase 9) |
 | `/snmp` | simulated SNMP datasets (`.snmprec`, `.walk`) (Phase 11) |
-| `/http` | simulated HTTP(S) profiles (Phase 12) |
+| `/http` | simulated HTTP(S) profiles: `/http/<profile>/{routes.json, www/, tls/}` |
 
 **Paths:** REST, MCP and FTP take paths relative to the card root (`/images/a.png`).
 Repeated slashes and `.` are folded; `..`, backslash, `:`, control characters and `*?"<>|`
@@ -440,20 +480,129 @@ indexed; above that the index is sparse, slower, and needs a file sorted by OID)
 records up to 16 KB; up to 32 datasets; edits (web, MCP, SNMP SET on `writable` datasets) are
 kept in RAM until Save; only OIDs under `1.x` are reachable.
 
+## HTTP(S) simulator (ports 80 / 443)
+
+The device answers on **HTTP 80** and **HTTPS 443** as a simulated device whose site lives on
+the SD card (component `http_sim`). The device's own web app, REST and MCP stay on 8080.
+
+**SD layout:** one folder per profile; one profile is active at a time (saved in NVS; default:
+the saved one, else `default`, else the first folder):
+
+    /sdcard/http/<profile>/routes.json      ordered route list (optional)
+    /sdcard/http/<profile>/www/              document root for GET/HEAD no route matches
+    /sdcard/http/<profile>/tls/cert.pem      optional HTTPS identity for this profile
+    /sdcard/http/<profile>/tls/key.pem       (PEM, RSA or EC)
+
+Profile names: 1 to 32 of `A-Z a-z 0-9 . _ -`, not starting with a dot.
+
+**routes.json** is `{"routes": [ ... ]}` or a bare array (a save keeps the form):
+
+```json
+{"routes": [
+  {"name": "status", "method": "GET", "path": "/api/status", "status": 200,
+   "headers": {"Cache-Control": "no-store"}, "body": "{\"ok\":true}",
+   "content_type": "application/json"},
+  {"method": "*", "path": "/cgi-bin/*", "status": 503, "body": "busy", "delay_ms": 250},
+  {"method": "GET", "path": "/firmware.bin", "body_file": "data/fw.bin"},
+  {"method": "DELETE", "path": "/api/item", "status": 204}
+]}
+```
+
+| Field | Rule |
+|---|---|
+| `method` | Required: `GET HEAD POST PUT PATCH DELETE OPTIONS` or `*` (any) |
+| `path` | Required: exact (`/a/b`) or a prefix ending in `/*` (`/api/*` matches `/api` and below). Compared after `%`-decoding and removing `//`, `.` and a trailing slash. `..`, backslash, `%2F`, control characters and `*` elsewhere are refused |
+| `status` | 200..599, default 200 (204/205/304 without a body) |
+| `headers` | Object name: string; at most 16 and 4 KB. `Content-Type` (use `content_type`) and framing headers (`Content-Length`, `Transfer-Encoding`, `Connection`, ...) are refused |
+| `body` / `body_file` | Inline text (at most 16 KB), or a file relative to the profile folder (not under `tls/`), streamed from the card in 8 KB chunks and opened on every request (any size) |
+| `content_type` | Default: from the `body_file` extension; `text/plain; charset=utf-8` for `body` |
+| `delay_ms` | 0..60000: wait before answering (slow devices) |
+| `name` | Optional label |
+
+Limits: 128 routes, 256 KB file. Unknown or duplicate fields are errors, and the message names
+the place (`routes.json: routes[3].headers["X-A"]: value contains a control character`).
+
+**Request handling:**
+- Routes are tried in order; the first match wins. A `GET` route also answers `HEAD`
+  (without a body) unless a route for the path has `HEAD` or `*`.
+- A `GET`/`HEAD` that no route matches is served from `www/`: `index.html` for folders (a folder
+  without the trailing slash gets `301`), content type from the extension, and a `.gz` sibling
+  with `Content-Encoding: gzip` and `Vary: Accept-Encoding` when the client accepts gzip (`406`
+  if only the `.gz` exists and the client refuses gzip). Only `www/` is reachable this way.
+- No match: `405` with `Allow` when a route or a `www/` file exists for the path, else `404`;
+  `501` for other methods (TRACE ...); `400` for a malformed or traversing path. `OPTIONS` is
+  answered only by a route.
+- Request bodies are read and dropped (at most 64 KB in 10 s; more gives `413` and a close).
+- **Files are watched:** `routes.json` is re-checked (mtime and size) at most once a second, so
+  an FTP, web or `sd_write` upload is served within about 1 s; in-flight responses finish on
+  the old table. An invalid new file keeps the last good table serving and reports the error.
+  Body files and `www/` are read at request time. FAT keeps mtimes to 2 s: a replacement with
+  exactly the same size within 2 s of the previous write is not noticed (Discard reloads it).
+- **Live edits** (web, REST, MCP) apply at once in RAM and mark the profile `dirty`; **Save**
+  writes `routes.json` atomically (`.tmp`, then replace) and **Discard** re-reads it. If the
+  file changed on the card while edits were pending, the state is `conflict`: Discard loads
+  the card's file, Save with `force` overwrites it.
+- Card removed: every request gets `503` until it is back.
+
+**Connections:** HTTP takes 3 connections at once, HTTPS 2 TLS sessions; 3 worker tasks answer
+requests (so 3 slow responses at once). Further connections wait in the TCP backlog (about 8)
+until a session is free; idle keep-alive sessions are closed after 2 s when all sessions are
+in use (after 30 s otherwise), so idle browsers cannot block other clients. Measured with
+3 `delay_ms: 5000` requests in flight: 5 more clients on HTTP and on HTTPS all got `200` once
+the slow ones finished (HTTPS 6-9 s: handshakes are serial); a burst of 12 simultaneous
+connections: 11 served within 1.2 s, 1 refused. The 8080 web app keeps answering (0.1 s).
+
+**HTTPS identity:**
+- The profile's `tls/cert.pem` + `tls/key.pem` if both are present and match.
+- Otherwise a **device certificate** (ECDSA P-256, self-signed, 10 years) generated once and
+  kept in NVS, with SANs `simstation-154g`, `simstation-154g.local` and the IP at generation
+  time (HTTPS starts once the device has an address). After the IP changes, regenerate it
+  (`POST /api/sim/http/tls/regenerate`, MCP `http_sim_tls_info {"regenerate":true}` or the
+  web button): the fingerprint changes and clients must trust it again.
+- A broken custom pair (missing half, unreadable, key not matching) falls back to the device
+  certificate and reports why in `tls.error` / `https.error`.
+- `tls/` is read when HTTPS starts: after changing it, select the profile again.
+- Clients must trust the self-signed certificate or skip verification (`curl -k`; browsers show
+  a warning). The private key of a custom pair is readable over FTP and the web, like every
+  file on the card (no authentication by design).
+
+Examples (`<ip>` = the device):
+
+    curl -i http://<ip>/api/status
+    curl -k https://<ip>/
+    curl -i -X PUT http://<ip>/x                 # 405 + Allow when /x exists for other methods
+    curl --compressed http://<ip>/app.js         # www/app.js.gz with Content-Encoding: gzip
+    echo | openssl s_client -connect <ip>:443 2>/dev/null | openssl x509 -noout -fingerprint -sha256 -ext subjectAltName
+    curl -T routes.json ftp://<ip>/http/lab/                    # replace the routes, live
+    curl -X POST -d '{"name":"lab"}' http://<ip>:8080/api/sim/http/profile
+
+**Measured** (host on Wi-Fi through the same access point, sha256 compared): a 50 MB `www/`
+file at 1.26 MB/s over HTTP and 0.61 MB/s over HTTPS; TLS handshake 0.38 s with the ECDSA
+device certificate, 0.68 s with an RSA-2048 profile certificate; `routes.json` replaced over
+FTP three times during a request loop every 0.1 s: picked up after 0.1-1.0 s, 66 requests,
+none failed. Every method, `HEAD`, `404`, `405` + `Allow`, `501`, `301`, `302`, `413`, gzip
+negotiation and the traversal attempts (`/../`, `%2e%2e`, `..%2f`, `%5c`, `%00`) were checked
+over both HTTP and HTTPS.
+
 ## Socket budget
 
-`CONFIG_LWIP_MAX_SOCKETS=32` (was 24), `CONFIG_LWIP_MAX_ACTIVE_TCP=24`. mDNS, SNTP and DNS use
-lwIP PCBs, not sockets.
+`CONFIG_LWIP_MAX_SOCKETS=32`, `CONFIG_LWIP_MAX_ACTIVE_TCP=24`. mDNS, SNTP and DNS use lwIP
+PCBs, not sockets. esp_http_server uses 3 sockets of its own per instance (listener, control
+send and receive), so each row below is that plus its connections. `GET /api/sys/memory`
+reports `sockets` (open, tcp, udp, max).
 
 | User | Sockets |
 |---|---|
-| Web/REST/MCP on 8080: listener, control socket, 7 connections | 9 |
+| Web/REST/MCP on 8080: listener, 2 control, 7 connections | 10 |
 | FTP: listener, 2 control, 2 passive listeners, 2 data | 7 |
-| **In use now** | **16** |
-| Planned: simulated HTTP on 80 (listener, control, 4 connections) | 6 |
-| Planned: simulated HTTPS on 443 (listener, control, 2 sessions) | 4 |
+| Simulated HTTP on 80: listener, 2 control, 3 connections | 6 |
+| Simulated HTTPS on 443: listener, 2 control, 2 TLS sessions | 5 |
+| **In use at most now** | **28 of 32** |
 | SNMP agent (UDP 161 netconn) and trap sender (1 socket during a send) | 2 |
-| **Total planned** | **28 of 32** |
+| **Total with SNMP** | **30 of 32** |
+
+Measured: 12 open at idle (6 TCP, 6 UDP); 23 at most during the all-at-once test
+(8080 polling, MCP and 4 held connections, FTP upload and download, HTTP and HTTPS downloads).
 
 ## Time
 
@@ -567,6 +716,47 @@ of the shown frame is kept in NVS, so a reboot with nothing changed does not red
 - Button presses: immediately (or right after a refresh in progress). Presses within 400 ms
   coalesce, so a double press that nets to no change costs nothing.
 
+## Audio
+
+Records the on-board microphone to `/sdcard/recordings/rec-YYYYMMDD-HHMMSS.wav` (16-bit mono,
+8 to 48 kHz). Plays WAV and MP3 (MPEG-1/2 Layer III) from the SD card or sent over MCP
+(`audio_play` with base64 `data`, optional `save_as`). Pause, resume, stop and volume (saved).
+Live listen in the browser over the WebSocket `/api/audio/live` (16 kHz PCM). Alert beeps for
+events, each switchable: MCP command (off by default), battery 20 % and 10 %, SD card inserted
+or removed, Wi-Fi connected (not for the first connection after boot) or lost. Recording and
+playback exclude each other (`force` overrides). Recordings survive a power cut: the header is
+repaired at the next boot.
+
+**Status: implemented but not yet verified on the device.** The firmware builds and runs with
+audio started, but nothing has been recorded, played or heard on the board yet: microphone
+slot (`MIC_SLOT`), output level (`HW_OUT_VOL` 85), amplifier polarity, SD write speed while
+recording, live-listen latency, power-loss repair and the alert beeps are all untested.
+`audio_play` with base64 `data` is limited by the 2 MB MCP request to about 1.45 MB of audio.
+
+| Method and path | Body / result |
+|---|---|
+| `GET /api/audio` | state: mode, path, format, rate, elapsed_ms, duration_ms, level, volume, live, alerts, last_recording |
+| `POST /api/audio/record` | `{rate?, max_seconds?, path?, gain?, force?}` -> `{ok, path}` |
+| `POST /api/audio/record/stop` | -> `{ok, recording:{path, duration_ms, size}}` |
+| `POST /api/audio/play` | `{path, force?}` |
+| `POST /api/audio/pause`, `/resume`, `/stop` | stop also returns the recording when one was running |
+| `POST /api/audio/volume`, `/mic_gain` | `{volume: 0..100}`, `{gain: 0..42}` (dB) |
+| `POST /api/audio/beep` | `{pattern?: single/double/rising/falling, freq?, ms?, count?}` |
+| `GET`, `POST /api/audio/alerts` | `{events:{sd_inserted:true, ...}, beep_level_db}` (partial updates) |
+| `GET /api/audio/recordings` | `/recordings` with rate and duration |
+| `GET /api/audio/live` | WebSocket: binary messages of 2 x 20 ms, 16 kHz mono s16le; `{"error":"busy"}` then close when playing or another listener is on (`?force=1` takes over) |
+
+Errors: 409 busy, 404 no such file, 415 unsupported audio, 503 no SD card, 507 card full.
+
+    curl -d '{"max_seconds":5}' -H 'Content-Type: application/json' http://simstation-154g.local:8080/api/audio/record
+    curl -d '{"path":"/music/song.mp3"}' -H 'Content-Type: application/json' http://simstation-154g.local:8080/api/audio/play
+    curl -d '{"pattern":"rising"}' -H 'Content-Type: application/json' http://simstation-154g.local:8080/api/audio/beep
+
+MCP: `audio_status`, `audio_record_start`, `audio_record_stop`, `audio_play` (`path` or base64
+`data`, `save_as`), `audio_pause`, `audio_resume`, `audio_stop`, `audio_set_volume` (and
+`mic_gain_db`), `audio_list_recordings`, `audio_beep`, `audio_set_alerts`. `sd_read` fetches a
+recording as base64.
+
 ## Buttons
 
 | Button | Action |
@@ -643,6 +833,21 @@ sizeable lives in the 8 MB PSRAM:
   window); Wi-Fi code runs from flash (`CONFIG_ESP_WIFI_IRAM_OPT` and
   `CONFIG_ESP_WIFI_RX_IRAM_OPT` off: IRAM comes out of the same SRAM as the heap); the httpd
   stack is 7 KB (was 10 KB; about 3 KB stay free after MCP calls).
+- **HTTP simulator:** listener and worker stacks in PSRAM (HTTP 4 KB, HTTPS 10 KB with the TLS
+  handshakes, 3 workers 8 KB), TLS session buffers in PSRAM (`CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC`),
+  route tables and 8 KB transfer chunks in PSRAM. Internal: about 4 KB permanently, a 6 KB
+  one-shot task for the first `routes.json` load and an 8 KB one-shot task that sets up the
+  HTTPS identity (it writes NVS). The simulator starts once Wi-Fi has an address, after the
+  start-up peak.
+- **SD bounce buffer:** the 16 KB internal DMA bounce buffer is now allocated by the first read
+  or write of a PSRAM buffer (not by every open), and small reads (`routes.json`, PEM files)
+  go through a short internal buffer, so loading a config file costs no 16 KB block.
+- **With the simulator (Phase 12)**, measured with `/api/sys/memory`: idle 162 KB internal
+  free, 113 KB minimum since boot, largest block 84 KB, 12 sockets open. All at once for 143 s
+  (8080 polling and MCP calls with 4 more connections held open, an FTP 50 MB upload and a
+  50 MB download, 50 MB over HTTP and over HTTPS, all checksums OK): internal free at least
+  135 KB, minimum since boot 103 KB, largest block at least 61 KB, 23 sockets, PSRAM free at
+  least 7.3 MB, no allocation failures in the log.
 - `GET /api/sys/memory` lists the heaps (internal, DMA, PSRAM: free, minimum, largest block)
   and every task with its stack high-water mark and where its stack lives;
   `?print=1` also prints `heap_caps_print_heap_info()` to the serial log.
@@ -695,17 +900,19 @@ when the table has no `ota_0` partition.
 | `sys_info` | Battery cache (mV, %, USB), periodic heap log |
 | `sd_service` | SD card: mount, insert/remove probe, card info, path rules, file I/O, busy locks |
 | `ftp_server` | Passive-mode FTP on 21 over `sd_service`, 2 sessions, NVS settings, read-only mode |
+| `http_sim` | HTTP(S) device simulator on 80/443: profiles, `routes.json` parser and validator, immutable route snapshots, `www/` with gzip, live edits with save/discard/conflict, mbedTLS identity (profile pair or device ECDSA certificate), esp_http_server/esp_https_server listeners with 3 PSRAM-stack workers; portable core with host tests in `test/host/http_sim` (`make test`) |
 | `power` | Power-off sequence, deep sleep and wake on PWR, reset reason and wake cause |
 | `image_codec` | JPEG (`espressif/esp_new_jpeg`), PNG (`espressif/libpng`) and BMP decoding, crop/scale/rotate, Floyd-Steinberg or nearest colour to the 4-colour palette, 2bpp packing, PNG encoder for 2bpp frames |
 | `display_svc` | Display task, toolbar, image area (current image from the card, colour or placeholder; NVS; busy lock), status screen, redraw policy, image task (decode, preview, draw, clear) |
+| `audio_svc` | ES8311 codec and I2S task, WAV recorder (crash-safe header), WAV/MP3 player (libhelix), live-listen frames, beeps and alerts; REST in `device_api/audio_api.c`, MCP in `mcp_tools/mcp_audio.c` |
 | `sensors` | SHTC3 driver, 10 s sampling cache, 24 h PSRAM history, NVS calibration |
 | `wifi_manager` | Ported from `esp32_mcp`: station or open soft-AP (exclusive), NVS config, 20 s fallback, retry from the fallback, scan |
 | `net_services` | Hostname (NVS), mDNS, SNTP, PCF85063 RTC driver, Wi-Fi state to the display |
 | `http_server` | esp_http_server on 8080, route registration API, async workers for long transfers, JSON/body/query helpers, PSRAM cJSON |
 | `web_ui` | The embedded web app (`web/`, bundled by `tools/build_web.py`) served at `/` |
-| `device_api` | Service functions shared by REST and MCP (status, Wi-Fi, sensors, display and images, power, SD) and the REST routes |
+| `device_api` | Service functions shared by REST and MCP (status, Wi-Fi, sensors, display and images, power, SD, FTP, HTTP simulator) and the REST routes |
 | `mcp_server` | Ported from `esp32_mcp`: JSON-RPC core, tool registry, result builders, PSRAM memory; `/mcp` on the 8080 server |
-| `mcp_tools` | Registration helper and the system, Wi-Fi, sensor, SD/FTP and display tools |
+| `mcp_tools` | Registration helper and the system, Wi-Fi, sensor, SD/FTP, display and HTTP simulator tools |
 | `snmp_agent` | lwIP SNMP app on UDP 161 (v2c/v3 USM), IF-MIB, ENTITY-MIB, ENTITY-SENSOR-MIB, private MIB, traps and informs, dataset leaf; JSON front end for REST/MCP |
 | `snmp_sim` | SNMP simulation core: `.snmprec`/`.walk` datasets on the card, PSRAM OID index, block cache, overlay edits, save/discard, change detection |
 | `src/main.c` | Start-up: NVS, board, services, buttons |
@@ -783,6 +990,35 @@ when the table has no `ota_0` partition.
   browser) or pick from the card, rotate/fit/dither with a live device-rendered preview, apply,
   clear, status screen; screen thumbnail on the Status tab; "show on the e-paper" in the SD
   browser.
+- **Phase 12: merge http_sim core**: the HTTP(S) simulator component and its host tests from
+  `feat/http-sim-core`.
+- **Phase 12: HTTP(S) simulator wired in (80/443, REST, MCP)**: `http_sim` started after the
+  network is up; `/api/sim/http/...` REST and ten `http_sim_*` MCP tools; HTTPS with
+  `CONFIG_ESP_HTTPS_SERVER_ENABLE`; the device certificate waits for an IP (SAN); LRU purge
+  replaced by an idle-session reaper (no spinning, no resets while every session is busy);
+  socket count in `/api/sys/memory`; SD bounce buffer allocated on the first PSRAM I/O; socket
+  table corrected (esp_http_server uses 3 sockets of its own).
+- **Phase 12: Simulation tab (HTTP)**: profile, listeners and counters, TLS details, route
+  table editor (add, edit, move, delete, save, discard, conflict handling), test a request;
+  a separate SNMP-datasets placeholder section for Phase 11.
+- **Web UI: consistent flex/grid alignment**: layout primitives and control-height token in
+  `app.css`, applied to every tab (calibration form, Wi-Fi forms and scan rows, SD file table and
+  Services card, Screen options, Simulation tab); `[hidden]` now always hides (the Screen tab
+  showed an empty preview box).
+- **Web UI: Status cards in 3 columns, Simulation HTTP card alignment**: CSS-columns card
+  layout on every tab (3 on Status), page width 1180 px; the Simulated site card has the
+  profile label on its own line above select + Activate, HTTP/HTTPS port rows as a small grid
+  with narrow inputs and Apply on its own row, listener URLs on their own line, warnings small
+  and wrapped at `/`; label/value lists wrap long values only when they do not fit.
+- **Phase 9: audio** (integration branch `int/audio`): `audio_svc` started after the SD
+  service; REST `/api/audio/*` and the live-listen WebSocket; MCP audio tools; Audio tab;
+  alert hooks (MCP call hook in `mcp_server`, low-battery callback in `sys_info`, SD and Wi-Fi
+  listeners in `main.c`). Not yet run on the board.
+- **Phase 9: SD event listeners 4 -> 8**: `http_sim`, `audio_svc` and `main.c` (SD beeps) use 3
+  slots; room for `snmp_sim` and later listeners.
+- **Phase 9: no Wi-Fi beep at boot**: the "Wi-Fi connected" alert skips the first connection
+  after boot (it beeped at every power-up); reconnects and "Wi-Fi lost" still beep. README
+  marks the audio features as implemented but not yet verified on the device.
 - **Phases 10 and 11: SNMP agent and simulation wired in** (branch `int/snmp`): build-wide
   `MIB2_STATS=1`, `CONFIG_LWIP_STATS`, `CONFIG_MBEDTLS_DES_C`; `snmp_agent` started from
   `main.c` with the screen-image hook; `snmp_sim` on `/sdcard/snmp` as the agent's dataset

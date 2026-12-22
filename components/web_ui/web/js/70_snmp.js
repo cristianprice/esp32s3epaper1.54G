@@ -357,7 +357,7 @@ App.tab({
       } catch (e) { /* keep the last values */ }
     }
 
-    view.append(el("div", { class: "masonry" }, agentCard, sysCard, engCard, ifCard), usersCard, entCard, trapCard, cntCard);
+    view.append(agentCard, sysCard, engCard, ifCard, usersCard, entCard, trapCard, cntCard);   // columns: app.css
     load();
     App.timers.push(setInterval(refreshCounters, 5000));
   },

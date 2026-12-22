@@ -81,7 +81,9 @@ static int read_all(const char *vpath, char **out, size_t *len, char *err, size_
     if (!buf) { hs_fs_close(f); return fail(err, n, HS_ERR_NO_MEM, "out of memory reading %s", vpath); }
     size_t got = 0;
     while (got < size) {
-        long r = hs_fs_read(f, buf + got, (size_t)size - got);
+        size_t want = (size_t)size - got;
+        if (want > 4096) want = 4096;              // small reads: no SD bounce buffer (port_idf)
+        long r = hs_fs_read(f, buf + got, want);
         if (r <= 0) break;
         got += (size_t)r;
     }

@@ -4,6 +4,7 @@
 #include <string.h>
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_memory_utils.h"
 #include "esp_netif.h"
 #include "esp_random.h"
 #include "esp_timer.h"
@@ -119,8 +120,21 @@ int hs_fs_open(const char *vpath, hs_file_t **out, uint64_t *size)
     return HS_OK;
 }
 
+// Small reads into PSRAM (routes.json, PEM files: read_all reads in HS_SMALL_READ pieces) go
+// through a short-lived internal buffer, so they do not make sd_service allocate its 16 KB
+// internal DMA bounce buffer. Body streaming (8 KB chunks) uses the bounce buffer.
+#define HS_SMALL_READ 4096
 long hs_fs_read(hs_file_t *f, void *buf, size_t n)
 {
+    if (n <= HS_SMALL_READ && !esp_ptr_internal(buf)) {
+        void *tmp = heap_caps_malloc(n ? n : 1, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+        if (tmp) {
+            const ssize_t r = sd_read(f->f, tmp, n, NULL);
+            if (r > 0) memcpy(buf, tmp, (size_t)r);
+            heap_caps_free(tmp);
+            return (long)r;
+        }
+    }
     return (long)sd_read(f->f, buf, n, NULL);
 }
 
@@ -208,7 +222,9 @@ static esp_netif_t *netif_up(void)
     for (size_t i = 0; i < sizeof(keys) / sizeof(*keys); i++) {
         esp_netif_t *n = esp_netif_get_handle_from_ifkey(keys[i]);
         esp_netif_ip_info_t ip;
-        if (n && esp_netif_get_ip_info(n, &ip) == ESP_OK && ip.ip.addr) return n;
+        // The soft-AP netif keeps its static 192.168.4.1 while the AP is off: only count
+        // interfaces that are up.
+        if (n && esp_netif_is_netif_up(n) && esp_netif_get_ip_info(n, &ip) == ESP_OK && ip.ip.addr) return n;
     }
     return esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
 }

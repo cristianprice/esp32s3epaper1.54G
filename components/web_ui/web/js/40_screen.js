@@ -189,7 +189,7 @@ App.tab({
 
     const newCard = el("section", { class: "card" }, el("h2", {}, "New image"),
       el("div", { class: "row" }, pickBtn, sdBtn), fileIn, sdList, srcInfo,
-      el("form", { class: "stack", onsubmit: e => e.preventDefault() },
+      el("form", { class: "form-grid", onsubmit: e => e.preventDefault() },
         el("label", {}, "Rotate (clockwise)", rot), el("label", {}, "Fit to 200×190", fit), el("label", {}, "Dithering", dith)),
       prevImg, prevInfo, el("div", { class: "row" }, applyBtn));
     newCard.addEventListener("dragover", e => { e.preventDefault(); newCard.classList.add("drop"); });

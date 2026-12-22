@@ -240,7 +240,9 @@ esp_err_t mcp_tools_register_core(void)
         "root). Call device_info first. The screen has a 10 px toolbar and a 200x190 image area: "
         "display_set_image (JPEG/PNG/BMP from the card or base64; dry_run=true returns a PNG preview), "
         "display_draw (text and shapes), display_get_image (PNG of the screen). Requests are limited "
-        "to 2 MB. Tool calls run one at "
+        "to 2 MB. The device also simulates an HTTP(S) device on ports 80/443 from "
+        "/sdcard/http/<profile>/ (http_sim_* tools; large files go to the card with sd_write or FTP). "
+        "Tool calls run one at "
         "a time. Wi-Fi changes apply 1 s after the reply and may move the device to a new "
         "address; it stays reachable as <hostname>.local (default simstation-154g.local) on port 8080.");
     esp_err_t err = mcp_tools_register_array(TOOLS, sizeof TOOLS / sizeof TOOLS[0]);

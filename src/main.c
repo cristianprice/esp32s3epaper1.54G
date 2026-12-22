@@ -1,3 +1,6 @@
+#include <string.h>
+#include "audio_api.h"
+#include "audio_svc.h"
 #include "board.h"
 #include "device_api.h"
 #include "display_svc.h"
@@ -11,11 +14,13 @@
 #include "freertos/task.h"
 #include "http_server.h"
 #include "mcp_server.h"
+#include "mcp_audio.h"
 #include "mcp_tools.h"
 #include "net_services.h"
 #include "power.h"
 #include "sd_service.h"
 #include "ftp_server.h"
+#include "http_sim.h"
 #include "mcp_snmp.h"
 #include "snmp_agent.h"
 #include "snmp_api.h"
@@ -41,6 +46,46 @@ static void nvs_init(void)
         err = nvs_flash_init();
     }
     ESP_ERROR_CHECK(err);
+}
+
+// ---- audio alert beeps (PLAN section 9): event sources -> audio_svc_alert(), which never blocks ----
+static void audio_on_sd(sd_event_t ev, void *arg)
+{
+    (void)arg;
+    if (!power_off_in_progress()) {   // the power-off sequence unmounts the card itself
+        audio_svc_alert(ev == SD_EVENT_INSERTED ? AUDIO_ALERT_SD_INSERTED : AUDIO_ALERT_SD_REMOVED);
+    }
+}
+
+static void audio_on_battery_low(int level_pct, const sys_battery_t *b)
+{
+    (void)b;
+    audio_svc_alert(level_pct <= 10 ? AUDIO_ALERT_BATTERY_10 : AUDIO_ALERT_BATTERY_20);
+}
+
+static void audio_on_mcp_call(const char *tool)
+{
+    if (strncmp(tool, "audio_", 6) != 0) {   // the audio tools make their own sound
+        audio_svc_alert(AUDIO_ALERT_MCP_COMMAND);
+    }
+}
+
+// Wi-Fi listener: net_services (clock, display) first, then a beep when the station gets or
+// loses its address. Brief station probes from the fallback soft-AP are ignored. The first
+// connection after boot is silent (it would beep at every power-up); reconnects still beep.
+static void on_wifi(const wifi_mgr_status_t *st, void *ctx)
+{
+    static bool s_up, s_was_up;
+    net_services_on_wifi(st, ctx);
+    const bool up = st->mode == WIFI_MGR_MODE_STA && st->sta_connected;
+    if (!st->sta_probe && up != s_up) {
+        s_up = up;
+        if (up && !s_was_up) {
+            s_was_up = true;
+        } else {
+            audio_svc_alert(up ? AUDIO_ALERT_WIFI_CONNECTED : AUDIO_ALERT_WIFI_LOST);
+        }
+    }
 }
 
 static void on_button(gpio_num_t button, board_btn_event_t event)
@@ -104,6 +149,29 @@ static bool boot_held_at_start(void)
     return ms >= BOOT_RESET_HOLD_MS;
 }
 
+// Simulated HTTP(S) device on 80/443 (components/http_sim). Started once the station has an
+// address or the soft-AP is up (at most WIFI_SETTLE_MS): nobody can connect before that, and
+// its first routes.json read (16 KB SD bounce buffer, 6 KB init stack) would otherwise land on
+// the Wi-Fi association, the lowest point of the internal heap.
+static void http_sim_start_when_online(void)
+{
+    for (int ms = 0; ms < WIFI_SETTLE_MS; ms += 200) {
+        wifi_mgr_status_t w;
+        wifi_manager_get_status(&w);
+        if (w.sta_connected || w.ap_active) {
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(200));
+    }
+    ESP_LOGI(TAG, "network up; internal free %u min %u", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL));
+    const http_sim_init_t hs = { .reserved_ports = { HTTP_SERVER_PORT, FTP_PORT } };
+    const int err = http_sim_start(&hs);
+    if (err != 0) {
+        ESP_LOGW(TAG, "HTTP simulator: %d (see GET /api/sim/http)", err);
+    }
+}
+
 void app_main(void)
 {
     board_power_init();
@@ -136,6 +204,17 @@ void app_main(void)
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "SD service: %s", esp_err_to_name(err));
     }
+    // After the SD service: shutdown hooks run in reverse order, so the audio hook (finish the
+    // recording) runs before the card is unmounted.
+    err = audio_svc_start();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "audio: %s", esp_err_to_name(err));
+    }
+    if (sd_service_on_event(audio_on_sd, NULL) != ESP_OK) {
+        ESP_LOGW(TAG, "audio: no SD listener slot left (no SD alert beeps)");
+    }
+    sys_info_on_battery_low(audio_on_battery_low);
+    mcp_server_set_call_hook(audio_on_mcp_call);
 
     ESP_ERROR_CHECK(net_services_init());
     err = snmp_agent_init();  // NVS load, snmpEngineBoots++ (writes NVS: internal app_main stack)
@@ -143,7 +222,7 @@ void app_main(void)
         ESP_LOGE(TAG, "SNMP agent init: %s", esp_err_to_name(err));
     }
     const bool force_ap = boot_held_at_start();
-    ESP_ERROR_CHECK(wifi_manager_start(force_ap, net_services_on_wifi, NULL));
+    ESP_ERROR_CHECK(wifi_manager_start(force_ap, on_wifi, NULL));
     err = net_services_start();
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "network services: %s", esp_err_to_name(err));
@@ -152,11 +231,14 @@ void app_main(void)
     // Port 8080: each service registers its routes, then the server starts.
     ESP_ERROR_CHECK(device_api_register_rest());
     ESP_ERROR_CHECK(web_ui_register());
+    ESP_ERROR_CHECK(device_api_register_audio_rest());
+    ESP_ERROR_CHECK(mcp_tools_register_audio());
     ESP_ERROR_CHECK(mcp_tools_register_core());
     ESP_ERROR_CHECK(mcp_tools_register_sd());
     ESP_ERROR_CHECK(mcp_tools_register_display());
     ESP_ERROR_CHECK(device_api_register_snmp_rest());
     ESP_ERROR_CHECK(mcp_tools_register_snmp());
+    ESP_ERROR_CHECK(mcp_tools_register_http_sim());
     ESP_ERROR_CHECK(mcp_server_register_http());
     ESP_ERROR_CHECK(http_server_start());
     err = ftp_server_start();
@@ -171,6 +253,7 @@ void app_main(void)
 
     ESP_ERROR_CHECK(board_buttons_start(on_button));
     boot_reset_watch();
+    http_sim_start_when_online();
 
     ESP_LOGI(TAG, "started; internal free %u min %u, PSRAM free %u",
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),

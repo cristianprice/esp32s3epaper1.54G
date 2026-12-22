@@ -66,6 +66,9 @@ CONFIG_LWIP_SNTP_UPDATE_DELAY=3600000
 # Image pipeline: libpng allocates from PSRAM
 CONFIG_LIBPNG_PREFER_PSRAM=y
 
+# Simulated HTTPS on 443 (http_sim): esp_https_server + esp-tls server support
+CONFIG_ESP_HTTPS_SERVER_ENABLE=y
+
 # SNMP agent: per-netif MIB-II counters (MIB2_STATS needs LWIP_STATS), DES privacy
 CONFIG_LWIP_STATS=y
 CONFIG_MBEDTLS_DES_C=y

@@ -71,6 +71,13 @@ esp_err_t mcp_server_register_tool(const mcp_tool_t *tool);
  */
 void mcp_server_set_instructions(const char *text);
 
+/**
+ * @brief Optional hook called once per tools/call of a known tool, before its handler, with
+ *        the tool name (e.g. an alert beep). Runs in the http_server or mcp task: keep it short.
+ */
+typedef void (*mcp_call_hook_t)(const char *tool_name);
+void mcp_server_set_call_hook(mcp_call_hook_t hook);
+
 /** @brief Registers POST/GET/DELETE/OPTIONS /mcp on http_server (before or after it starts). */
 esp_err_t mcp_server_register_http(void);
 

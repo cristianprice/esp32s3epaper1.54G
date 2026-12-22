@@ -64,6 +64,32 @@ static int measure_mv(void)
     return n ? sum / n : -1;
 }
 
+static const int LOW_PCT[] = { 20, 10 };
+static bool s_low_hit[2], s_low_seeded;
+static sys_battery_low_cb_t s_low_cb;
+
+void sys_info_on_battery_low(sys_battery_low_cb_t cb)
+{
+    s_low_cb = cb;
+}
+
+static void check_low(const sys_battery_t *b)
+{
+    int fire = 0;
+    for (int i = 0; i < 2; i++) {
+        if (b->usb || b->percent >= LOW_PCT[i] + 3) {
+            s_low_hit[i] = false;
+        } else if (b->percent <= LOW_PCT[i] && !s_low_hit[i]) {
+            s_low_hit[i] = true;
+            fire = s_low_seeded ? LOW_PCT[i] : 0;
+        }
+    }
+    s_low_seeded = true;
+    if (fire && s_low_cb) {
+        s_low_cb(fire, b);
+    }
+}
+
 static void sys_task(void *arg)
 {
     (void)arg;
@@ -98,6 +124,7 @@ static void sys_task(void *arg)
             portENTER_CRITICAL(&s_mux);
             s_batt = b;
             portEXIT_CRITICAL(&s_mux);
+            check_low(&b);
 
             if (now >= next_log) {
                 next_log = now + LOG_EVERY_MS * 1000LL;

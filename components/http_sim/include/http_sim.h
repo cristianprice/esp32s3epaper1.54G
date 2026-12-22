@@ -46,6 +46,9 @@ typedef struct {
 // when /sdcard/http exists; a card inserted later is picked up.
 int http_sim_start(const http_sim_init_t *init);
 void http_sim_stop(void);
+// True once http_sim_start() got past the core init: the management API below may be used.
+// Before that (or after a failed start) callers must not use it.
+bool http_sim_started(void);
 
 // ---- management API (portable core) ----
 cJSON *http_sim_status(void);                        // profile, state, listeners, counters

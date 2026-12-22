@@ -91,26 +91,30 @@ App.tab({
         return;
       }
       const entries = d.entries.sort((a, b) => (b.dir - a.dir) || a.name.localeCompare(b.name));
+      let acts = 2;                     // widest action cell, for the column width
       const rows = entries.map(f => {
         const full = sdJoin(path, f.name);
         const name = f.dir
           ? el("a", { href: "#sd", class: "dir", onclick: e => { e.preventDefault(); go(full); } }, f.name + "/")
           : el("a", { href: sdFileUrl(full), target: "_blank" }, f.name);
-        const acts = el("span", { class: "acts" });
-        if (!f.dir) acts.append(el("a", { href: sdFileUrl(full, "&download=1"), title: "Download" }, "⤓"));
+        const actsEl = el("span", { class: "acts" });
+        if (!f.dir) actsEl.append(el("a", { href: sdFileUrl(full, "&download=1"), title: "Download" }, "⤓"));
         if (!f.dir && /\.(jpe?g|png|bmp)$/i.test(f.name)) {
-          acts.append(el("button", { type: "button", title: "Show on the e-paper", onclick: () => showOnScreen(full) }, "▣"));
+          actsEl.append(el("button", { type: "button", title: "Show on the e-paper", onclick: () => showOnScreen(full) }, "▣"));
         }
-        acts.append(
+        actsEl.append(
           el("button", { type: "button", title: "Rename or move", onclick: () => rename(full, f.name) }, "✎"),
           el("button", { type: "button", class: "danger", title: "Delete", onclick: () => del(full, f.dir) }, "✕"));
-        return el("tr", {}, el("td", { class: "name" }, name),
+        acts = Math.max(acts, actsEl.childElementCount);
+        return el("tr", {}, el("td", { class: "name", title: f.name }, name),
           el("td", { class: "num" }, f.dir ? "" : fmtBytes(f.size)),
           el("td", { class: "date" }, f.modified ? f.modified.slice(0, 16).replace("T", " ") : ""),
-          el("td", {}, acts));
+          el("td", {}, actsEl));
       });
       list.replaceChildren(rows.length
-        ? el("table", { class: "ftable" }, el("thead", {}, el("tr", {}, el("th", {}, "Name"), el("th", { class: "num" }, "Size"),
+        ? el("table", { class: "ftable" },
+            el("colgroup", {}, el("col"), el("col", { class: "c-size" }), el("col", { class: "c-date" }), el("col", { style: `width:${acts * 32 + 8}px` })),
+            el("thead", {}, el("tr", {}, el("th", {}, "Name"), el("th", { class: "num" }, "Size"),
             el("th", { class: "date" }, "Modified"), el("th", {}, ""))), el("tbody", {}, rows))
         : el("p", { class: "muted" }, "Empty folder."));
     }

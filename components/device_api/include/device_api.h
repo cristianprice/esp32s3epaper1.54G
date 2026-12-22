@@ -106,6 +106,15 @@ cJSON *api_ftp_json(void);
 // Applies the fields present in `in`: enabled, read_only, pasv_min, pasv_max, idle_timeout_s.
 esp_err_t api_ftp_configure(const cJSON *in, char *msg, size_t len);
 
+// ---- HTTP(S) simulator (http_sim_api.c) ----
+esp_err_t device_api_register_http_sim_rest(void);   // /api/sim/http/...
+// Runs one management operation for REST and MCP: status, profile {name, force}, routes,
+// set_route {route, index, insert}, remove_route {index | method+path}, save {force}, discard,
+// config {http_enabled, https_enabled, http_port, https_port} (partial), tls, tls_regenerate,
+// test {method, uri, accept_encoding, max_body}. Returns the HTTP status (200 = *out is the
+// result, caller deletes it; otherwise err holds the message). `in` may be NULL.
+int api_http_sim(const char *op, const cJSON *in, cJSON **out, char *err, size_t n);
+
 #ifdef __cplusplus
 }
 #endif
