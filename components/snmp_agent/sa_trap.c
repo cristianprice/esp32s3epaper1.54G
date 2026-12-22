@@ -823,7 +823,7 @@ static void send_one(int sock, const snmp_agent_trap_receiver_t *rc, const trap_
         return;
     }
     size_t pdu_len = w.pos;
-    bool resynced = false;
+    bool resynced = false, rekeyed = false;
     for (int a = 0; a < tries && sa_now_us() < limit; a++) {
         if (have_eng) {
             boots = eng.boots;
@@ -857,6 +857,26 @@ static void send_one(int sock, const snmp_agent_trap_receiver_t *rc, const trap_
                 have_eng = true;
                 resynced = true;
                 a--;   /* retry once with the receiver's clock, not counted */
+                continue;
+            }
+            if (!strcmp(rep, "unknownEngineID") && rc->inform && !rekeyed && r.elen &&
+                (r.elen != elen || memcmp(r.eid, eid, elen))) {
+                /* The receiver restarted with a new engine ID (the cache held the old one).
+                 * Its report carries the new authoritative engine ID: store it, localize the
+                 * keys for it and retry once, not counted, instead of failing this call. */
+                engine_store(ip, port, &r, &eng);
+                memcpy(eid, eng.eid, eng.elen);
+                elen = eng.elen;
+                sa_hex(eid, elen, res->engine_id);
+                if (!sa_usm_localize(c.auth, c.apass, strlen(c.apass), eid, elen, c.akey) ||
+                    (c.priv && !sa_usm_localize(c.auth, c.ppass, strlen(c.ppass), eid, elen, c.pkey))) {
+                    engine_forget(ip, port);
+                    snprintf(res->error, sizeof(res->error), "key derivation failed (out of memory)");
+                    return;
+                }
+                rekeyed = true;
+                resynced = false;
+                a--;
                 continue;
             }
             if (!strcmp(rep, "unknownEngineID") && have_eng) {

@@ -83,9 +83,10 @@ t0=$(date +%s.%N)
 (curl -sS -m 30 -o "$DIR/rest.json" -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
     --data "{\"oid\":\"coldStart\",\"timeout_ms\":2000,\"retries\":3,\"receivers\":[{\"host\":\"$H\",\"port\":16999,\"version\":\"v2c\",\"inform\":true}]}" \
     "http://$D:8080/api/snmp/trap" > "$DIR/rest.code") &
+post=$!   # a bare wait would also wait for snmptrapd (a background child of this script)
 sleep 1
 s=$(date +%s.%N); api GET /api/snmp >/dev/null; e=$(date +%s.%N)
-wait
+wait $post
 t1=$(date +%s.%N)
 info "POST /api/snmp/trap (an 8 s inform) answered after $(echo "$t1 - $t0" | bc) s with HTTP $(cat "$DIR/rest.code"); GET /api/snmp meanwhile took $(echo "$e - $s" | bc) s"
 [ "$(echo "$t1 - $t0 < 7" | bc)" = 1 ] && pass "POST returned within the 5 s wait" || fail "POST took $(echo "$t1 - $t0" | bc) s"
