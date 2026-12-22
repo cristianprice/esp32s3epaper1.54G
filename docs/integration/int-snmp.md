@@ -54,6 +54,8 @@ warnings); host tests green; **not flashed**.
 | H5 old config freed after a failed MIB rebuild | no: agent config and users are plain structs copied under `sa_lock` (no tree, no pointers into it); snmp_sim's `install()` swaps a refcounted index under the dataset lock, a failed build installs `NULL` and keeps nothing pointing at freed data; lookups run with the dataset lock held, walks take a reference (`refs++`/`idx_unref`) | – | – | – |
 | L9 `strtoul` saturates on 32-bit (`1.3.4294967296` accepted); first OID arcs unchecked | yes (inherited `ber.c`) | `9456366` | `strtoull` + `ERANGE`; full OIDs need arc 1 ≤ 2 and arc 2 ≤ 39 under 0/1 | `400` for such OIDs in trap requests |
 | L1 v3 inform acks not authenticated, L4 authNoPriv refused for authPriv users | yes (not fixed) | – | documented: an on-path host can fake an inform ack; use the user's configured security level | – |
+| (found while testing) a SET to the read-only agent got **no answer** | yes, upstream lwIP: with v3 compiled in, the notWritable set while parsing (empty write community) went into the USM report switch and was dropped | see the follow-up commit | `SimStation PATCH (interop)` in `lwip_patched/snmp_msg.c`: answered as a normal response with notWritable (host test `make lwip`) | v2c and v3 SETs to the device view now answer `notWritable` instead of timing out, as `04_readonly.sh` expects |
+| (follow-up to H6) the user check used the configured engine ID, lwIP the applied copy | race only (engine ID changed by REST during a packet) | see the follow-up commit | the lwIP USM callbacks also check the name against lwIP's applied engine ID length | none |
 
 Tests (`test/host/snmp_agent`, `commit 5191512`): `make test` (460 checks: `sa_peek` corpus,
 user limits, OID limits, 50k fuzz frames under ASan), `make lwip` (lwIP parser under ASan with
@@ -69,7 +71,15 @@ user over REST and 600 mutated/random frames; after each group it asserts the ag
 answers, `engine.boots` is unchanged and sysUpTime only grew. Expected: all PASS, no reset on
 serial. Then re-run `01_users.sh`, `02_v2c.sh`, `03_v3.sh`, `09_datasets.sh` and
 `10_dataset_v3.sh`: discovery, every v3 level, dataset communities and dataset-view users must
-behave exactly as before (the test users' names are ≤ 11 characters).
+behave exactly as before (the test users' names are ≤ 11 characters), and `04_readonly.sh` and
+`11_live_edit.sh`: they exercise device SETs and dataset SETs with rw and ro users, the
+write-rights path H1 rewrote.
+
+**Never executed yet:** the device-only receive path (`handle()`, `receive_bound()`,
+`sa_lwip_request_check()` in `sa_lwip.c`; the host tests use the same lwIP file with a test
+hook) and `13_malformed.py` itself (it was only checked offline: its frames go through
+`sa_peek` as intended). Firmware check done: `nm` on the patched `snmp_msg.c.o` shows the
+undefined reference to `sa_lwip_request_check`, so the binding is compiled in.
 
 ### Trap job API (H3): what clients and the board tests must handle
 

@@ -339,10 +339,18 @@ void snmpv3_reset_engine_time(void)
     sa_unlock();
 }
 
+/* Usable, and the name also fits the engine ID lwIP is using for this packet (s_eid_len, the
+ * applied copy): the configured one may change between apply_config() and the usmUserTable
+ * walk (H6). sa_lock() held. */
+static bool lwip_user_ok(const sa_user_t *u)
+{
+    return sa_user_usable(u) && sa_user_name_fits(strnlen(u->name, sizeof(u->name)), s_eid_len);
+}
+
 static const sa_user_t *usable_user(const char *name)
 {
     const sa_user_t *u = sa_user_find(name);
-    return (u && sa_user_usable(u)) ? u : NULL;
+    return (u && lwip_user_ok(u)) ? u : NULL;
 }
 
 err_t snmpv3_get_user(const char *username, snmpv3_auth_algo_t *auth_algo, u8_t *auth_key,
@@ -379,7 +387,7 @@ u8_t snmpv3_get_amount_of_users(void)
     u8_t n = 0;
     sa_lock();
     for (int i = 0; i < SNMP_AGENT_MAX_USERS; i++) {
-        n += g_sa.users[i].used && sa_user_usable(&g_sa.users[i]);
+        n += g_sa.users[i].used && lwip_user_ok(&g_sa.users[i]);
     }
     sa_unlock();
     return n;
@@ -404,7 +412,7 @@ err_t snmpv3_get_username(char *username, u8_t index)
     sa_lock();
     for (int i = 0; i < SNMP_AGENT_MAX_USERS; i++) {
         const sa_user_t *u = &g_sa.users[i];
-        if (u->used && sa_user_usable(u) && k++ == index) {
+        if (u->used && lwip_user_ok(u) && k++ == index) {
             /* lwIP's buffer is char username[32] (snmp_snmpv2_usm.c); usable names are shorter */
             snprintf(username, 32, "%s", u->name);
             err = ERR_OK;

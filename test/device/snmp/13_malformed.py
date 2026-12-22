@@ -231,7 +231,9 @@ healthy("C1 x50 oversize msgAuthenticationParameters")
 no_reply(v3(EID, b"u", priv=b"P" * 9), "msgPrivacyParameters 9 bytes")
 no_reply(v3(EID + b"X" * 30, b"u"), "msgAuthoritativeEngineID 41 bytes")
 no_reply(v3(EID, b"U" * 32), "msgUserName 32 bytes")
-no_reply(v3(EID, b"u", ctx_name=b"C" * 33), "contextName 33 bytes")
+# contextName is read after the user check: with an unknown user lwIP answers the report first
+r = send(v3(EID, b"u", ctx_name=b"C" * 33), 1.5)
+ok(r is None or (response(r)[0] == "v3" and b"\xa8" in r), "contextName 33 bytes: no reply or a USM report only")
 no_reply(v3(EID, b"", b"A" * 1600), "datagram over 1500 bytes")
 healthy("oversize v3 fields")
 
@@ -255,8 +257,8 @@ no_reply(v2c(b"\x01", outer_form=4), "v2c GET community 0x01 with 0x84 outer len
 no_reply(v2c(b"\x01", tag=0xA3, oid=SYSNAME, value=octets("pwned"), outer_form=4),
          "v2c SET community 0x01 with 0x84 outer length")
 r = send(v2c(COMM, tag=0xA3, oid=SYSNAME, value=octets("pwned"), form=4), 2.0)
-ok(r is not None and response(r)[1] not in (None, 0),
-   "v2c SET '%s' with 0x84 lengths everywhere: refused (error-status %s)" % (COMM, r and response(r)[1]))
+ok(r is not None and response(r)[1] == 17,
+   "v2c SET '%s' with 0x84 lengths everywhere: notWritable (error-status %s)" % (COMM, r and response(r)[1]))
 j = rest()
 ok(j["config"]["sys_name"] != "pwned", "sysName unchanged (%s)" % j["config"]["sys_name"])
 
@@ -280,15 +282,21 @@ for _ in range(200):
     rows += 1
 info("usmUserTable walk: %d cells" % rows)
 healthy("usmUserTable walk")
+# one character over the limit for this engine ID (engine ID + name <= 30 bytes)
+too_long = ("abcdefghijklmnopqrstuvwxyz0123456789")[:max(1, 31 - len(EID))]
 req = urllib.request.Request("http://%s:8080/api/snmp/users" % D,
-                             json.dumps({"name": "abcdefghijklmnopqrst", "auth": "none"}).encode(),
+                             json.dumps({"name": too_long, "auth": "none"}).encode(),
                              {"Content-Type": "application/json"}, method="POST")
 try:
     with urllib.request.urlopen(req, timeout=10) as r:
         body = r.read().decode()
 except urllib.error.HTTPError as e:
     body = e.read().decode()
-ok("error" in body and "at most" in body, "REST refuses a 20-character user with the 11-byte engine ID: %s" % body[:160])
+refused = "error" in body and "at most" in body
+ok(refused, "REST refuses a %d-character user with the %d-byte engine ID: %s" % (len(too_long), len(EID), body[:160]))
+if not refused:   # do not leave it behind
+    urllib.request.urlopen(urllib.request.Request("http://%s:8080/api/snmp/users?name=%s" % (D, too_long),
+                                                  method="DELETE"), timeout=10).read()
 
 # random garbage and mutations of valid frames
 random.seed(13)

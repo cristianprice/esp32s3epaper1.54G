@@ -101,6 +101,31 @@ static void test_fields(void)
     unsigned long errs = snmp_stats.inasnparseerrs;
     CHECK(feed(&f) == 1);   /* report (unknownEngineID) */
     CHECK(snmp_stats.inasnparseerrs == errs);
+    /* the same with 0x84 long-form lengths everywhere: lwIP answers both */
+    fr_len_form = 4;
+    fr_v2c(&f, 1, "public", 6);
+    CHECK(feed(&f) == 1);
+    v3(&f, "", 0, "", 0, 0, 0, 0);
+    CHECK(feed(&f) == 1);
+    fr_len_form = 0;
+    CHECK(snmp_stats.inasnparseerrs == errs);
+
+    /* a SET with an empty write community (the agent's read-only device view) is answered with
+     * notWritable (upstream lwIP with v3 compiled in dropped it, see the PATCH in snmp_msg.c) */
+    {
+        fr_buf_t m = { 0 };
+        fr_int(&m, 1);
+        fr_str(&m, "public", 6);
+        fr_pdu(&m, 0xa3);
+        f.n = 0;
+        fr_tlv(&f, 0x30, m.b, m.n);
+        int sent = feed(&f);
+#ifndef UNPATCHED
+        CHECK(sent == 1);
+#else
+        printf("unpatched: read-only SET answered: %d\n", sent);
+#endif
+    }
 
     /* C1: msgAuthenticationParameters of 12 is accepted, 13 and 1000 are parse errors (the
      * unpatched file overflows the stack here: ASan aborts) */

@@ -422,7 +422,8 @@ plane (REST, MCP, web), but the SNMP agent itself is hardened against hostile da
   (`components/snmp_agent/lwip_patched/snmp_msg.c`, changes marked `SimStation PATCH`): the
   upstream code copied a v3 msgAuthenticationParameters of any length into a 12-byte stack
   field before any check, so one unauthenticated datagram could overwrite the agent task's
-  stack. Oversize v3 header fields are now parse errors.
+  stack. Oversize v3 header fields are now parse errors. The same copy also answers a SET to
+  the read-only agent with `notWritable` (upstream dropped it when SNMPv3 is compiled in).
 - Every request is pre-parsed (`sa_peek.c`) to choose the view (device or dataset) and the
   write rights, and the pre-parse fails closed: malformed frames, SNMPv1 and unknown
   communities are dropped (and counted). lwIP then checks that it decoded the same version and
