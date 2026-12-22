@@ -53,7 +53,8 @@ typedef struct {
 static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
 static ftp_config_t s_cfg = { .enabled = true, .read_only = false, .pasv_min = 50000, .pasv_max = 50009,
                               .idle_timeout_s = 300 };
-static session_t *s_sess[FTP_MAX_SESSIONS];       // guarded by s_mux
+static session_t *s_sess[FTP_MAX_SESSIONS];       // guarded by s_mux; NULL until the session is ready
+static bool s_reserved[FTP_MAX_SESSIONS];         // guarded by s_mux; slot taken by a connecting client
 static char s_xfer[FTP_MAX_SESSIONS][80];         // guarded by s_mux
 static uint64_t s_bytes_rx, s_bytes_tx;
 static uint32_t s_files_rx, s_files_tx, s_total, s_rejected;
@@ -1092,9 +1093,9 @@ static void accept_client(int lfd)
     int slot = -1;
     portENTER_CRITICAL(&s_mux);
     for (int i = 0; i < FTP_MAX_SESSIONS; i++) {
-        if (s_sess[i] == NULL) {
+        if (s_sess[i] == NULL && !s_reserved[i]) {
             slot = i;
-            s_sess[i] = (session_t *)1;  // reserved until the struct is ready
+            s_reserved[i] = true;  // s_sess[i] stays NULL (skipped by readers) until the struct is ready
             break;
         }
     }
@@ -1113,7 +1114,7 @@ static void accept_client(int lfd)
     if (s == NULL) {
         close(fd);
         portENTER_CRITICAL(&s_mux);
-        s_sess[slot] = NULL;
+        s_reserved[slot] = false;
         portEXIT_CRITICAL(&s_mux);
         return;
     }
@@ -1137,6 +1138,7 @@ static void accept_client(int lfd)
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &sto, sizeof sto);
     portENTER_CRITICAL(&s_mux);
     s_sess[slot] = s;
+    s_reserved[slot] = false;
     s_total++;
     portEXIT_CRITICAL(&s_mux);
     if (xQueueSend(s_slot_q[slot], &s, 0) != pdTRUE) {
