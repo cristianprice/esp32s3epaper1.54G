@@ -966,3 +966,8 @@ when the table has no `ota_0` partition.
   peak (44.1 kHz: 457 KB/s of card time against 88 KB/s needed, slowest write 19 ms, ring
   peak 2 of 256 KB, 0 overruns). A live-listen session holds Wi-Fi power save off
   (`wifi_manager_perf_hold()`), as transfers do.
+- **Phase 9: audio device test fixed and extended** (`test/device/audio/`): playback speed
+  from the `elapsed_ms` slope (the wall-time check counted codec power-up and polling), a
+  1.41 MB (1.88 MB base64) MCP `audio_play`, live-listen latency growth, a `stall` test (a
+  listener that stops reading, during a 44.1 kHz recording), and gap limits that fit the 1 s
+  device ring.

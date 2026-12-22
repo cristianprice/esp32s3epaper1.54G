@@ -6,7 +6,7 @@ Usage (on the build host, board on the network):
     python3 audio_test.py --host 192.168.1.222 [tests...] [--fixtures DIR] [--power]
 
 Tests (default: all but the power ones):
-    status record fixtures mcp beep live busy pause            -- automatic checks
+    status record fixtures mcp beep live stall busy pause      -- automatic checks
     reboot   record, then POST /api/reboot (no shutdown hooks): the next boot repairs the header
     poweroff record, then POST /api/power/off {wake_after_s}: the shutdown hook finalises it
              (on USB only: deep sleep, then the timer wakes it)
@@ -15,7 +15,7 @@ failures. Things only a person can judge are printed as LISTEN lines.
 
 Needs Python 3.8+ and `websockets` (pip install --user websockets) for the live test.
 """
-import argparse, array, asyncio, base64, json, math, os, struct, sys, time, urllib.error, urllib.parse, urllib.request
+import argparse, array, asyncio, base64, json, math, os, socket, struct, sys, time, urllib.error, urllib.parse, urllib.request
 
 A = None
 FAILS = []
@@ -204,15 +204,23 @@ def t_fixtures():
         if st != 200:
             continue
         t0 = time.time()
-        time.sleep(0.5)
+        time.sleep(1.0)
         s = state()
+        ta, ea = time.time(), s["elapsed_ms"]
         dur = s["duration_ms"]
         log("INFO", f"{f}: {s['format']} {s['src_rate']} Hz x{s['src_channels']}, I2S {s['rate']} Hz, duration {dur} ms")
+        time.sleep(4.0)
+        s = state()
+        slope = (s["elapsed_ms"] - ea) / max(1.0, (time.time() - ta) * 1000)
         s = wait_mode(("idle",), 15)
         wall = (time.time() - t0) * 1000
         check(s["mode"] == "idle", f"{f}: played to the end")
         check(abs(dur - 6000) <= 200, f"{f}: duration_ms {dur} (6000 expected)")
-        check(abs(wall - 6000) <= 700, f"{f}: wall time {wall:.0f} ms (rate correct)")
+        # elapsed_ms against the wall clock over 4 s (HTTP polling over Wi-Fi jitters by up to
+        # ~0.3 s): catches a wrong rate (e.g. 44.1 vs 48 kHz is 9 %, mono/stereo mix-up 100 %)
+        check(0.9 <= slope <= 1.1, f"{f}: playback speed {slope:.3f} x real time")
+        # start-up (codec power-up, 250 ms prefill) and 0.2 s polling come on top of the 6 s
+        check(5500 <= wall <= 7200, f"{f}: wall time {wall:.0f} ms")
         check(s["underruns"] == 0, f"{f}: underruns {s['underruns']}")
         check(not s["last_error"], f"{f}: last_error '{s['last_error']}'")
     listen("each fixture: 440 Hz, 880 Hz (one octave up), 660 Hz, 2 s each, same pitch for every file, no crackles")
@@ -233,6 +241,21 @@ def t_mcp():
     st, b = http("GET", "/api/sd/list?path=" + DIR)
     names = [e["name"] for e in json.loads(b).get("entries", [])] if st == 200 else []
     check("mcp_saved.wav" in names, "save_as wrote the file")
+    big = os.path.join(A.fixtures, "mcp_big_44k_stereo.wav")
+    if check(os.path.exists(big), "fixture mcp_big_44k_stereo.wav"):
+        raw = open(big, "rb").read()
+        data = base64.b64encode(raw).decode()
+        t = time.time()
+        r, text = mcp("audio_play", {"data": data, "force": True})
+        check(r is not None and not r.get("isError"),
+              f"MCP audio_play {len(raw) / 1e6:.2f} MB audio ({len(data) / 1e6:.2f} MB base64) in {time.time() - t:.1f} s -> {text[:80]}")
+        time.sleep(1)
+        s = state()
+        check(s["source"] == "buffer" and s["mode"] == "playing" and abs(s["duration_ms"] - 8000) <= 100,
+              f"big buffer playing ({s['mode']}, {s['source']}, {s['duration_ms']} ms)")
+        s = wait_mode(("idle",), 15)
+        check(s["mode"] == "idle" and s["underruns"] == 0 and not s["last_error"],
+              f"big buffer played to the end (underruns {s['underruns']}, error '{s['last_error']}')")
     r, text = mcp("audio_status", {})
     check(r is not None and not r.get("isError") and '"mode"' in text, "MCP audio_status")
     r, text = mcp("audio_list_recordings", {})
@@ -248,7 +271,7 @@ def t_mcp():
         time.sleep(1)
         r, text = mcp("audio_record_stop", {})
         check(r is not None and not r.get("isError") and "duration_ms" in text, f"MCP audio_record_stop: {text[:120]}")
-    listen("MCP: the 6 s tone sequence, then a double beep")
+    listen("MCP: the 6 s tone sequence, then 8 s of 440 Hz, then a double beep")
 
 
 def t_beep():
@@ -270,7 +293,7 @@ def t_beep():
 async def live_session(seconds, force=False):
     import websockets
     uri = f"ws://{A.host}:{A.port}/api/audio/live" + ("?force=1" if force else "")
-    res = {"msgs": 0, "samples": 0, "gaps": 0, "max_gap_ms": 0, "text": [], "nonzero": 0}
+    res = {"msgs": 0, "samples": 0, "gaps": 0, "max_gap_ms": 0, "text": [], "nonzero": 0, "lag": []}
     async with websockets.connect(uri, max_size=None, ping_interval=None) as ws:
         t0 = last = time.time()
         while time.time() - t0 < seconds:
@@ -294,6 +317,8 @@ async def live_session(seconds, force=False):
             res["msgs"] += 1
             res["samples"] += len(m) // 2
             res["nonzero"] += any(m)
+            # lag: wall time minus audio received; it grows when frames are lost or queue up
+            res["lag"].append((now - t0, now - t0 - res["samples"] / 16000))
         res["secs"] = time.time() - t0
     return res
 
@@ -309,10 +334,19 @@ def t_live():
                f"gaps>200ms {r['gaps']}, max gap {r['max_gap_ms']:.0f} ms, text {r['text']}")
     check(not r["text"], "no error text frame")
     check(15200 <= sps <= 16300, f"sample rate {sps:.0f}/s (16000 expected; below means drops)")
-    check(r["max_gap_ms"] < 400, f"largest gap {r['max_gap_ms']:.0f} ms")
+    # The device buffers 1 s and drops nothing below that; single gaps of ~0.4 s are Wi-Fi
+    # jitter (both ends here are on Wi-Fi) and show up as one dropout in the page's 200 ms buffer.
+    check(r["max_gap_ms"] < 1000, f"largest gap {r['max_gap_ms']:.0f} ms ({r['gaps']} over 200 ms)")
     dropped = after["live_dropped"] - before["live_dropped"] if after["live_dropped"] >= before["live_dropped"] else after["live_dropped"]
     check(dropped <= secs, f"frames dropped on the device: {dropped}")
     check(r["nonzero"] > r["msgs"] * 0.9, "frames carry audio (not all zero)")
+    lag = r["lag"]
+    if len(lag) > 100:
+        w = max(5.0, min(30.0, secs / 6))
+        head = min(l for t, l in lag if t <= w)
+        tail = min(l for t, l in lag if t >= lag[-1][0] - w)
+        log("INFO", f"live lag (wall - audio, min over {w:.0f} s): start {head * 1000:.0f} ms, end {tail * 1000:.0f} ms")
+        check(tail - head < 0.3, f"live latency growth {(tail - head) * 1000:.0f} ms over {secs} s")
     time.sleep(1)
     s = state()
     check(s["mode"] == "idle" and not s["live"], f"monitoring ends when the socket closes ({s['mode']}, live={s['live']})")
@@ -325,6 +359,41 @@ def t_live():
         wait_mode(("idle",), 10)
         check_recording(download(d["path"]), 44100, 5.8, 6.3, "recording while listening")
     listen("web Audio tab -> Listen: speech heard ~0.3 s late, no gaps, for several minutes; live_dropped stays ~0")
+
+
+def t_stall():
+    """A listener that stops reading (tiny receive window, never reads) must not hold the server."""
+    jpost("/api/audio/stop", {}, expect=None)
+    st, d = jpost("/api/audio/record", {"rate": 44100, "max_seconds": 25})
+    sk = socket.socket()
+    sk.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 2048)
+    sk.connect((A.host, A.port))
+    key = base64.b64encode(os.urandom(16)).decode()
+    sk.sendall((f"GET /api/audio/live HTTP/1.1\r\nHost: {A.host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n").encode())
+    check(b" 101 " in sk.recv(200), "stalled listener: handshake")
+    t = time.time()
+    while not state()["live"] and time.time() - t < 3:   # the session opens just after the 101
+        time.sleep(0.05)
+    t0, worst, ended = time.time(), 0.0, None
+    while time.time() - t0 < 15:
+        t = time.time()
+        http("GET", "/api/status", timeout=15)
+        worst = max(worst, time.time() - t)
+        if ended is None and not state()["live"]:
+            ended = time.time() - t0
+        time.sleep(0.1)
+    check(worst < 2.0, f"stalled listener: worst /api/status {worst:.2f} s while it stalls")
+    check(ended is not None, f"stalled listener: session dropped after {ended if ended is None else round(ended, 1)} s")
+    r = asyncio.run(live_session(3))
+    check(r["msgs"] > 60 and not r["text"], f"a new listener works afterwards ({r['msgs']} messages in 3 s, 25/s expected)")
+    sk.close()
+    if st == 200:
+        st, e = jpost("/api/audio/stop", {})
+        s = state()
+        check(s["overruns"] == 0, f"recording under the stalled listener: overruns {s['overruns']}")
+        rec = e.get("recording", {})
+        check(rec.get("path") == d["path"] and rec.get("duration_ms", 0) > 15000, f"recording kept going ({rec})")
 
 
 def t_busy():
@@ -427,7 +496,7 @@ def t_poweroff():
 
 
 TESTS = {"status": t_status, "record": t_record, "fixtures": t_fixtures, "mcp": t_mcp, "beep": t_beep,
-         "live": t_live, "busy": t_busy, "pause": t_pause, "reboot": t_reboot, "poweroff": t_poweroff}
+         "live": t_live, "stall": t_stall, "busy": t_busy, "pause": t_pause, "reboot": t_reboot, "poweroff": t_poweroff}
 
 
 def main():

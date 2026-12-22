@@ -18,6 +18,8 @@ gen wav_22k_mono_s16.wav      -ac 1 -ar 22050 -c:a pcm_s16le
 gen wav_11k_mono_u8.wav       -ac 1 -ar 11025 -c:a pcm_u8
 # Small file for the MCP base64 test (~190 KB decoded, well under the 1.5 MB limit).
 gen mcp_16k_mono.wav          -ac 1 -ar 16000 -c:a pcm_s16le
+# Big one for MCP: 8 s of 440 Hz, 44.1 kHz stereo = 1.41 MB, 1.88 MB as base64 (2 MB request cap).
+ffmpeg -loglevel error -y -f lavfi -i "sine=frequency=440:duration=8" -ac 2 -ar 44100 -c:a pcm_s16le "$OUT/mcp_big_44k_stereo.wav"
 # Long file (60 s) for pause/resume and the busy tests.
 ffmpeg -loglevel error -y -f lavfi -i "sine=frequency=523:duration=60" -ac 2 -ar 44100 -c:a libmp3lame -b:a 128k "$OUT/long_60s.mp3"
 ls -l "$OUT"
