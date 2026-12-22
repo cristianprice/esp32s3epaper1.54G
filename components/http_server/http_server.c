@@ -342,14 +342,20 @@ esp_err_t http_run_async(httpd_req_t *req, http_async_fn_t fn)
 
 esp_err_t http_send_raw(httpd_req_t *req, const char *buf, size_t len)
 {
+    int timeouts = 0;  // consecutive: each is send_wait_timeout (10 s) without progress
     while (len > 0) {
         int n = httpd_send(req, buf, len);
-        if (n == HTTPD_SOCK_ERR_TIMEOUT) {
+        if (n == HTTPD_SOCK_ERR_TIMEOUT && ++timeouts < HTTP_SEND_STALL_TIMEOUTS) {
             continue;
         }
         if (n <= 0) {
+            if (n == HTTPD_SOCK_ERR_TIMEOUT) {
+                ESP_LOGW(TAG, "%s: peer stopped reading (%d s without progress), dropping it", req->uri,
+                         HTTP_SEND_STALL_TIMEOUTS * HTTP_SEND_WAIT_S);
+            }
             return ESP_FAIL;
         }
+        timeouts = 0;
         buf += n;
         len -= (size_t)n;
     }
@@ -380,7 +386,7 @@ esp_err_t http_server_start(void)
     cfg.max_open_sockets = HTTP_MAX_SOCKETS;
     cfg.lru_purge_enable = true;
     cfg.recv_wait_timeout = 10;
-    cfg.send_wait_timeout = 10;
+    cfg.send_wait_timeout = HTTP_SEND_WAIT_S;
     cfg.uri_match_fn = httpd_uri_match_wildcard;
 
     esp_err_t err = async_init();

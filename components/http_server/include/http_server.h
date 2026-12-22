@@ -37,6 +37,10 @@ extern "C" {
 #define HTTP_MAX_SOCKETS        7       // open connections on 8080
 #define HTTP_ASYNC_WORKERS      2
 #define HTTP_ASYNC_STACK        6144    // PSRAM; ~4 KB used by a transfer
+#define HTTP_SEND_WAIT_S        10      // httpd send_wait_timeout
+#ifndef HTTP_SEND_STALL_TIMEOUTS
+#define HTTP_SEND_STALL_TIMEOUTS 3      // http_send_raw gives up after this many timeouts in a row (30 s)
+#endif
 
 // Queues (before start) or installs a route. The struct is copied; `uri` must stay valid.
 esp_err_t http_server_register(const httpd_uri_t *route);
@@ -58,7 +62,9 @@ esp_err_t http_try_async(httpd_req_t *req, http_async_fn_t fn);
 int http_async_busy(void);
 
 // Sends raw bytes on the request's connection (all of them). For handlers that write their
-// own status line and headers (Content-Length, Range replies).
+// own status line and headers (Content-Length, Range replies). ESP_FAIL when the peer is gone
+// or has read nothing for HTTP_SEND_STALL_TIMEOUTS x HTTP_SEND_WAIT_S; the handler then
+// returns ESP_FAIL so the connection is closed.
 esp_err_t http_send_raw(httpd_req_t *req, const char *buf, size_t len);
 
 // Installs the PSRAM-preferring cJSON allocator (idempotent).

@@ -25,7 +25,10 @@ static const char *TAG = "ftp";
 #define LINE_MAX_LEN     1100      // a 255-character UTF-8 name can take 1020 bytes
 #define XFER_BUF         (32 * 1024)   // PSRAM
 #define DATA_ACCEPT_S    15
-#define DATA_TIMEOUT_S   30
+#define DATA_TIMEOUT_S   30        // SO_SNDTIMEO/SO_RCVTIMEO of the data and control sockets
+#ifndef FTP_SEND_STALL_TIMEOUTS
+#define FTP_SEND_STALL_TIMEOUTS 1  // send_all gives up after this many DATA_TIMEOUT_S stalls in a row
+#endif
 #define SESSION_STACK    6144
 #define LISTING_MAX      (2 * 1024 * 1024)
 #define NVS_NS           "ftp"
@@ -175,16 +178,25 @@ void ftp_server_get_status(ftp_status_t *out)
 
 // ---- control channel ----
 
+// Both sockets have SO_SNDTIMEO = DATA_TIMEOUT_S, so each EAGAIN is a 30 s stall: a peer that
+// stays connected but stops reading is dropped after FTP_SEND_STALL_TIMEOUTS of them (the
+// transfer fails with 426; on the control socket the session ends at its next read).
 static bool send_all(int fd, const char *p, size_t n)
 {
+    int timeouts = 0;
     while (n > 0) {
         int w = send(fd, p, n, 0);
-        if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+        if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && ++timeouts < FTP_SEND_STALL_TIMEOUTS) {
             continue;
         }
         if (w <= 0) {
+            if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                ESP_LOGW(TAG, "send on %d: peer stopped reading for %d s, giving up", fd,
+                         FTP_SEND_STALL_TIMEOUTS * DATA_TIMEOUT_S);
+            }
             return false;
         }
+        timeouts = 0;
         p += w;
         n -= (size_t)w;
     }
@@ -205,7 +217,9 @@ static void reply(session_t *s, int code, const char *fmt, ...)
     }
     buf[n++] = '\r';
     buf[n++] = '\n';
-    send_all(s->ctrl, buf, (size_t)n);
+    if (!send_all(s->ctrl, buf, (size_t)n)) {
+        shutdown(s->ctrl, SHUT_RDWR);  // the next read fails and the session ends
+    }
 }
 
 static void set_xfer(session_t *s, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
