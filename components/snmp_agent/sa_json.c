@@ -712,8 +712,10 @@ static void job_worker(void *arg)
  * first use. */
 static bool jobs_ready(void)
 {
-    sa_trap_lock();   /* creates the trap mutex now, not in the middle of the first job */
+    sa_trap_lock();   /* creates the trap and save mutexes now, not at the first job or config write */
     sa_trap_unlock();
+    sa_save_lock();
+    sa_save_unlock();
     sa_lock();
     bool ok = s_jobs != NULL;
     if (!ok) {

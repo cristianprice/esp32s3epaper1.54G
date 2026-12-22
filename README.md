@@ -533,9 +533,8 @@ snmptable -v2c -c core-switch simstation-154g.local IF-MIB::ifTable
 
 MCP: `snmp_sim_list`, `snmp_sim_info`, `snmp_sim_walk`, `snmp_sim_set`, `snmp_sim_delete`,
 `snmp_sim_save`, `snmp_sim_discard`, `snmp_sim_configure`. `snmp_sim_save` runs in the
-simulator's worker task: it answers within about 1.5 s with the dataset, or with
-`"state": "saving"`; then poll `snmp_sim_info` until `saving` is false (`last_save` gives the
-result).
+simulator's worker task: it answers within about 1.5 s with the dataset; if that shows
+`"saving": true`, poll `snmp_sim_info` until `saving` is false (`last_save` gives the result).
 
 **Limits:** 3 MB of PSRAM for all indexes (about 27 B per OID, roughly 110k OIDs fully
 indexed; above that the index is sparse, slower, and needs a file sorted by OID); values up to
@@ -1256,11 +1255,11 @@ when the table has no `ota_0` partition.
   - trap jobs allocate nothing in internal RAM after boot (lead for the 90 to 80 KB largest
     block drop after one trap): the `snmp_trap` worker, its signals, the trap mutex and one
     UDP socket are created at boot; key derivation contexts and dataset-file stdio buffers
-    moved out of internal RAM (`test/host/snmp_agent/test_alloc.c`: 0 internal allocations in
+    (now 4 KB in PSRAM) moved out of internal RAM (`test/host/snmp_agent/test_alloc.c`: 0 internal allocations in
     20 jobs after warm-up);
-  - MCP `snmp_sim_save` runs in the simulator's worker (answers `saving` after 1.5 s);
+  - MCP `snmp_sim_save` runs in the simulator's worker (answers `"saving": true` after 1.5 s);
   - audit L7, L8, L9, L12, L13, M13: NVS writes outside the agent lock, big locals and blobs in
     PSRAM, fixed MIB modules in flash, checked JSON parents, GETBULK max 50 repetitions, a
     512 KB budget for all dataset edits;
-  - MCP SNMP tools never answer with an empty result (the empty answer seen in an `08_traps`
-    run was a TCP connect timeout: the request never reached the device).
+  - the SNMP MCP tools never return an empty tool result (the empty answer seen in an
+    `08_traps` run was a TCP connect timeout: the request never reached the device).

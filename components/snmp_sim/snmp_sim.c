@@ -627,7 +627,7 @@ static void worker(void *arg)
             rescan();
         }
         if (G->storage) run_all_pending();
-        if (G->storage) run_saves();
+        run_saves();   /* also without a card: the save fails with its own error, never stays queued */
     }
     G->worker_running = false;
     ssp_task_exit();

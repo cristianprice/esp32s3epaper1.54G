@@ -229,7 +229,8 @@ static esp_err_t t_sim_delete(const cJSON *args, mcp_result_t *res)
 // The save rewrites the file, syncs and re-indexes it (seconds for a big dataset): it runs in
 // the simulator's worker, never in this task (the 8080 server task for small MCP bodies, audit
 // M11, as REST's async worker). This call waits at most SIM_SAVE_WAIT_MS, below MCP's 2 s
-// inline lock wait, then answers with state "saving"; snmp_sim_info shows saving/last_save.
+// inline lock wait, then answers with the info ("saving": true); snmp_sim_info shows
+// saving/last_save.
 #define SIM_SAVE_WAIT_MS 1500
 
 static esp_err_t t_sim_save(const cJSON *args, mcp_result_t *res)
@@ -249,7 +250,7 @@ static esp_err_t t_sim_save(const cJSON *args, mcp_result_t *res)
         mcp_result_text(res, "saving in the background; poll snmp_sim_info until saving is false");
         return ESP_OK;
     }
-    cJSON_AddStringToObject(o, "state", "saving");
+    // "saving": true is in the info already ("state" is the dataset's own state)
     cJSON_AddStringToObject(o, "note", "the save goes on in the background: poll snmp_sim_info until saving is "
                                        "false, then last_save is ok or the error");
     mcp_result_json(res, o);
@@ -415,8 +416,8 @@ static const mcp_tool_t TOOLS[] = {
     { "snmp_sim_save",
       "Writes the live edits of a dataset into its file (.tmp, fsync, rename; keeps the file's format) and clears "
       "the overlay. Also resolves the conflict state (file changed on the card while edits existed) by merging. "
-      "Runs in the background: answers within about 1.5 s with the dataset info, or with state 'saving' "
-      "(poll snmp_sim_info until saving is false; last_save then says ok or the error).",
+      "Runs in the background: answers within about 1.5 s with the dataset info; if it shows saving: true, "
+      "poll snmp_sim_info until saving is false (last_save then says ok or the error).",
       "{\"type\":\"object\",\"properties\":{" NAME_PROP "},\"required\":[\"name\"]}", t_sim_save },
     { "snmp_sim_discard", "Drops the unsaved live edits of a dataset (also resolves a conflict in favour of the file).",
       "{\"type\":\"object\",\"properties\":{" NAME_PROP "},\"required\":[\"name\"]}", t_sim_discard },
