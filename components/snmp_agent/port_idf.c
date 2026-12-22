@@ -314,6 +314,97 @@ static uint32_t gen_of(int i, const struct netif *n)
     return s_gen[i] << 8 | n->num;
 }
 
+/* ESP-IDF's Wi-Fi glue (esp_netif wlanif.c) never updates netif->mib2_counters: in lwIP only
+ * the drivers do (MIB2_STATS_NETIF_ADD), the core does not, so with MIB2_STATS=1 alone every
+ * interface counter stayed 0. The agent counts itself: it wraps netif->input (called by
+ * wlanif_input in the Wi-Fi RX task) and netif->linkoutput (called from the tcpip thread) of
+ * the two Wi-Fi netifs. Each direction has a single writer; the 1 s poll reads the 32-bit
+ * fields in the tcpip thread. A re-created netif is wrapped again on LWIP_NSC_NETIF_ADDED or
+ * by the next poll. A slot is never cleared, so late frames on a removed netif still reach
+ * its original functions. */
+typedef struct {
+    struct netif *n;
+    netif_input_fn in;
+    netif_linkoutput_fn out;
+} wrap_t;
+static wrap_t s_wrap[2];
+
+static inline bool l2_multicast(const struct pbuf *p)
+{
+    return p->len >= 1 && (((const uint8_t *)p->payload)[0] & 1);
+}
+
+static const wrap_t *wrap_of(const struct netif *n)
+{
+    for (int i = 0; i < 2; i++) {
+        if (s_wrap[i].n == n) {
+            return &s_wrap[i];
+        }
+    }
+    return NULL;
+}
+
+static err_t count_input(struct pbuf *p, struct netif *n)
+{
+    const wrap_t *w = wrap_of(n);
+    if (!w || !w->in) {
+        pbuf_free(p);  // only while a slot is being re-assigned to a re-created netif
+        return ERR_OK;
+    }
+    const u16_t len = p->tot_len;
+    const bool multi = l2_multicast(p);
+    const err_t err = w->in(p, n);
+    if (err == ERR_OK) {
+        n->mib2_counters.ifinoctets += len;
+        if (multi) {
+            n->mib2_counters.ifinnucastpkts++;
+        } else {
+            n->mib2_counters.ifinucastpkts++;
+        }
+    } else {
+        n->mib2_counters.ifindiscards++;
+    }
+    return err;
+}
+
+static err_t count_linkoutput(struct netif *n, struct pbuf *p)
+{
+    const wrap_t *w = wrap_of(n);
+    if (!w || !w->out) {
+        return ERR_IF;
+    }
+    const u16_t len = p->tot_len;
+    const bool multi = l2_multicast(p);
+    const err_t err = w->out(n, p);
+    if (err == ERR_OK) {
+        n->mib2_counters.ifoutoctets += len;
+        if (multi) {
+            n->mib2_counters.ifoutnucastpkts++;
+        } else {
+            n->mib2_counters.ifoutucastpkts++;
+        }
+    } else {
+        n->mib2_counters.ifoutdiscards++;
+    }
+    return err;
+}
+
+/* tcpip thread only */
+static void wrap_netif(int i, struct netif *n)
+{
+    if (s_wrap[i].n == n && n->input == count_input && n->linkoutput == count_linkoutput) {
+        return;
+    }
+    const wrap_t w = {
+        .n = n,
+        .in = n->input == count_input ? s_wrap[i].in : n->input,
+        .out = n->linkoutput == count_linkoutput ? s_wrap[i].out : n->linkoutput,
+    };
+    s_wrap[i] = w;  // the slot first, then the pointers that lead to it
+    n->input = count_input;
+    n->linkoutput = count_linkoutput;
+}
+
 static void netif_cb(struct netif *netif, netif_nsc_reason_t reason, const netif_ext_callback_args_t *args)
 {
     (void)args;
@@ -330,6 +421,7 @@ static void netif_cb(struct netif *netif, netif_nsc_reason_t reason, const netif
     }
     if (reason & LWIP_NSC_NETIF_ADDED) {
         s_gen[i]++;
+        wrap_netif(i, netif);
     }
 }
 
@@ -356,6 +448,7 @@ static err_t poll_fn(struct tcpip_api_call_data *call)
         struct netif *n = e ? esp_netif_get_netif_impl(e) : NULL;
         memset(&pc->out[i], 0, sizeof(pc->out[i]));
         if (n && in_list(n)) {
+            wrap_netif(i, n);
             sample(n, gen_of(i, n), &pc->out[i]);
         }
     }
