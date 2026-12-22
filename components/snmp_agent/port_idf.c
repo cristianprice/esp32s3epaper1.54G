@@ -163,7 +163,9 @@ typedef struct {
  * wrong key that gets cached and saved (audit M10). */
 void *sa_hash_begin(int alg)
 {
-    hash_t *h = calloc(1, sizeof(*h));
+    /* PSRAM like mbedTLS's own contexts (CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC): a key derivation
+     * in a trap job leaves no small internal allocation behind */
+    hash_t *h = sa_calloc_big(1, sizeof(*h));
     if (!h) {
         return NULL;
     }
@@ -171,7 +173,7 @@ void *sa_hash_begin(int alg)
     const mbedtls_md_info_t *info = mbedtls_md_info_from_type(alg == SA_HASH_MD5 ? MBEDTLS_MD_MD5 : MBEDTLS_MD_SHA1);
     if (!info || mbedtls_md_setup(&h->c, info, 0) != 0 || mbedtls_md_starts(&h->c) != 0) {
         mbedtls_md_free(&h->c);
-        free(h);
+        sa_free(h);
         return NULL;
     }
     return h;
@@ -194,7 +196,7 @@ bool sa_hash_end(void *p, uint8_t out[20])
     }
     bool ok = !h->bad && mbedtls_md_finish(&h->c, out) == 0;
     mbedtls_md_free(&h->c);
-    free(h);
+    sa_free(h);
     if (!ok) {
         memset(out, 0, 20);
     }

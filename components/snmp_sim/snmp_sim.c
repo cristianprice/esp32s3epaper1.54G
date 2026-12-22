@@ -1131,6 +1131,8 @@ snmp_sim_err_t snmp_sim_discard(const char *name)
 
 /* ---------------- save ---------------- */
 
+#define SAVE_FBUF 4096
+
 typedef struct {
     FILE *f;
     snmp_sim_format_t fmt;
@@ -1211,8 +1213,10 @@ snmp_sim_err_t snmp_sim_save(const char *name)
     lookup_end(d);
 
     s.line = ssp_malloc(SNMP_SIM_RECORD_MAX);
-    s.f = s.line ? fopen(tmp, "wb") : NULL;
-    if (!s.f) err = s.line ? SNMP_SIM_ERR_IO : SNMP_SIM_ERR_NO_MEM;
+    char *fbuf = ssp_malloc(SAVE_FBUF);   /* stdio buffer in PSRAM, not newlib's internal one */
+    s.f = s.line && fbuf ? fopen(tmp, "wb") : NULL;
+    if (!s.f) err = s.line && fbuf ? SNMP_SIM_ERR_IO : SNMP_SIM_ERR_NO_MEM;
+    else setvbuf(s.f, fbuf, _IOFBF, SAVE_FBUF);
     if (!err) {
         if (!sim_index_foreach(ix, G->cache, save_cb, &s)) err = SNMP_SIM_ERR_IO;
         while (!err && !s.err && s.i < snap.n) save_ov(&s, &snap.e[s.i++]);
@@ -1235,6 +1239,7 @@ snmp_sim_err_t snmp_sim_save(const char *name)
         }
         if (err) remove(tmp);
     }
+    ssp_free(fbuf);   /* after fclose */
     ssp_free(s.line);
     sim_ov_free(&snap);
 

@@ -76,6 +76,10 @@ static FILE *file_of(sim_cache_t *c, sim_index_t *ix)
     if (c->nopen >= c->max_files) close_slot(c, 0);
     FILE *f = fopen(ix->path, "rb");
     if (!f) return NULL;
+    /* Unbuffered: blocks are read whole into the PSRAM cache. A stdio buffer (newlib: BUFSIZ,
+     * plain malloc, so internal RAM on the device) would live as long as the file stays open
+     * here, between other allocations (internal heap fragmentation). */
+    setvbuf(f, NULL, _IONBF, 0);
     struct stat st;   /* by path: FATFS fstat() has no mtime (see sim_index_build) */
     if (stat(ix->path, &st) != 0 || (uint32_t)st.st_size != ix->file_size || (int64_t)st.st_mtime != ix->mtime) {
         fclose(f);

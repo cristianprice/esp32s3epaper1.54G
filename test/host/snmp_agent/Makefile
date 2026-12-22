@@ -1,5 +1,6 @@
 # Host tests for components/snmp_agent.
-#   make test        unit tests (ASan/UBSan)
+#   make test        unit tests (ASan/UBSan), then the allocation trace (make alloc)
+#   make alloc       trap job allocation trace: no internal-heap allocation per job after warm-up
 #   make tools       traps and informs into net-snmp's snmptrapd (run_tools.sh; SNMPTRAPD=path)
 #   make lwip        lwIP's SNMP parser as the device builds it (lwip_parse/, ASan): oversize v3
 #                    fields and the request check hook
@@ -32,8 +33,21 @@ $(OUT)/test_main: test_main.c $(CORE) $(HDRS) $(OUT)/cJSON.o | $(OUT)
 $(OUT)/trap_cli: trap_cli.c $(CORE) $(HDRS) $(OUT)/cJSON.o | $(OUT)
 	$(CC) $(CFLAGS) trap_cli.c $(CORE) $(OUT)/cJSON.o -o $@ $(LDLIBS)
 
-test: $(OUT)/test_main
+# no sanitizers: malloc/free are wrapped (-Wl,--wrap) to classify every allocation
+ALLOC_WRAP := -Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=free,--wrap=socket,--wrap=close
+$(OUT)/cJSON_plain.o: $(CJSON)/cJSON.c | $(OUT)
+	$(CC) -std=gnu11 -g -O1 -c $< -o $@
+
+$(OUT)/test_alloc: test_alloc.c $(CORE) $(HDRS) $(OUT)/cJSON_plain.o | $(OUT)
+	$(CC) -std=gnu11 -g -O1 -Wall -Wextra -Werror -D_GNU_SOURCE -I$(COMP) -I$(COMP)/include -I$(CJSON) \
+	    test_alloc.c $(CORE) $(OUT)/cJSON_plain.o -o $@ $(ALLOC_WRAP) $(LDLIBS)
+
+alloc: $(OUT)/test_alloc
+	$(OUT)/test_alloc
+
+test: $(OUT)/test_main $(OUT)/test_alloc
 	$(OUT)/test_main
+	$(OUT)/test_alloc
 
 tools: $(OUT)/trap_cli
 	OUT=$(OUT) ./run_tools.sh
@@ -69,5 +83,5 @@ lwip-unpatched: $(OUT)/test_lwip_unpatched
 	grep -m1 -E "stack-buffer-overflow|stack-use-after|buffer-overflow" $(OUT)/unpatched.log && \
 	    echo "OK: ASan reports the overflow in the unpatched IDF snmp_msg.c"
 
-.PHONY: all test tools clean lwip lwip-unpatched
+.PHONY: all test alloc tools clean lwip lwip-unpatched
 

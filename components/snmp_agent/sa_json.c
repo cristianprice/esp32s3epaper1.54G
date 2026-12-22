@@ -609,11 +609,18 @@ static void job_progress(void *ctx, size_t done)
     sa_unlock();
 }
 
+/* Long-lived resources of the worker, made once when it starts (at boot, see
+ * snmp_agent_json_trap_start): the UDP socket (lwIP's mailbox queue and this task's netconn
+ * semaphore are internal RAM) and the message buffers (PSRAM). A job then allocates nothing
+ * in internal RAM, so nothing of it stays behind between other allocations (fragmentation). */
 static void job_worker(void *arg)
 {
     (void)arg;
+    int sock = sa_trap_socket_open();
+    uint8_t *work = sa_malloc_big(SA_TRAP_WORK_SIZE);
     for (;;) {
         sa_sig_take(s_job_wake, 1000);
+        sa_trap_socket_drain(sock);   /* late acks of finished jobs, strays */
         for (;;) {
             job_t *j = NULL;
             sa_lock();
@@ -632,7 +639,16 @@ static void job_worker(void *arg)
             /* a running slot is never reused or freed, so its call is read without the lock */
             char err[sizeof(j->err)] = "";
             uint32_t uptime = 0;
-            esp_err_t e = sa_trap_run(&j->call.req, j->call.res, &uptime, err, sizeof(err), job_progress, j);
+            if (sock < 0) {
+                sock = sa_trap_socket_open();   /* none at boot (no free socket): retry per job */
+            }
+            if (!work) {
+                work = sa_malloc_big(SA_TRAP_WORK_SIZE);
+            }
+            /* sock < 0 / work NULL: sa_trap_run makes and frees its own for this job */
+            esp_err_t e = sa_trap_run(&j->call.req, j->call.res, &uptime, err, sizeof(err), job_progress, j, sock,
+                                      work);
+            sa_trap_socket_drain(sock);
             int sent = 0, acked = 0, failed = 0;
             for (size_t k = 0; e == ESP_OK && k < j->call.req.nreceivers; k++) {
                 bool good = result_good(&j->call.res[k]);
@@ -660,9 +676,12 @@ static void job_worker(void *arg)
     }
 }
 
-/* Allocates the table and starts the worker on first use. */
+/* Allocates the table and starts the worker: at boot (snmp_agent_json_trap_start), else on
+ * first use. */
 static bool jobs_ready(void)
 {
+    sa_trap_lock();   /* creates the trap mutex now, not in the middle of the first job */
+    sa_trap_unlock();
     sa_lock();
     bool ok = s_jobs != NULL;
     if (!ok) {
@@ -687,6 +706,11 @@ static bool jobs_ready(void)
     }
     sa_unlock();
     return ok;
+}
+
+esp_err_t snmp_agent_json_trap_start(void)
+{
+    return jobs_ready() ? ESP_OK : ESP_ERR_NO_MEM;
 }
 
 static job_t *job_find(uint32_t id)

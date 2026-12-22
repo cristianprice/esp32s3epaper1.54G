@@ -253,6 +253,7 @@ sim_index_t *sim_index_build(const sim_build_opts_t *o, sim_msgs_t *msgs)
         sim_msgs_add(msgs, true, 0, "cannot open %s", o->path);
         return NULL;
     }
+    setvbuf(f, NULL, _IONBF, 0);   /* reads are RD_CAP chunks into rbuf (PSRAM); no internal stdio buffer */
     /* stat() by path, not fstat(): ESP-IDF's FATFS fstat() reports st_mtime = 0 (a FIL has no
      * timestamp), while stat() gives the directory entry's time, which build() and the cache
      * compare against. A change between fopen and stat is caught by build()'s re-check. */

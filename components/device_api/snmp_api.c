@@ -261,6 +261,11 @@ esp_err_t api_snmp_start(void)
 {
     snmp_agent_set_app_hooks(&APP_HOOKS);
     snmp_agent_set_trap_done_hook(on_trap_done, NULL);
+    // The trap worker and what it keeps (TCB, signals, UDP socket) now, with the other boot-time
+    // allocations, not in the middle of the free internal heap at the first trap.
+    if (snmp_agent_json_trap_start() != ESP_OK) {
+        ESP_LOGW(TAG, "trap worker not started (no memory): the first trap request retries");
+    }
     s_init_done = xSemaphoreCreateBinary();
     TaskHandle_t t = NULL;
     if (s_init_done == NULL ||
