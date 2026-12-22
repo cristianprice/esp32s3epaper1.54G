@@ -20,11 +20,13 @@
 .au-alerts { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 6px 12px; }
 .au-player { width: 100%; }
 .au-list { display: flex; flex-direction: column; min-width: 0; }
-.au-rec { display: grid; grid-template-columns: minmax(0, 1fr) 56px 72px 128px max-content; align-items: center;
+/* Every row is its own grid: all columns have fixed widths (the actions too), so they line up */
+.au-rec { --au-acts: 180px; display: grid; grid-template-columns: minmax(0, 1fr) 56px 72px 128px var(--au-acts); align-items: center;
           gap: 8px; padding: 5px 2px; border-bottom: 1px solid var(--line); font-size: 14px; }
 .au-rec.au-head { color: var(--muted); font-size: 12px; }
 .au-date { white-space: nowrap; font-size: 12px; }
+.au-rec > .acts { justify-content: flex-end; }
 @media (max-width: 620px) {
-  .au-rec { grid-template-columns: minmax(0, 1fr) 48px max-content; }
+  .au-rec { grid-template-columns: minmax(0, 1fr) 48px var(--au-acts); }
   .au-rec .au-size, .au-rec .au-date { display: none; }
 }

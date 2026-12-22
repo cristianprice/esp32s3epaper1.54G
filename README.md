@@ -25,7 +25,7 @@ PlatformIO + ESP-IDF 5.5 firmware for the
 | MCP server `POST /mcp` (Streamable HTTP, stateless, tools only): system, Wi-Fi, sensor, display tools | works |
 | FTP server on 21 (passive, 2 sessions, resume, read-only mode), Services card, REST and MCP | works (python ftplib and curl; FileZilla/WinSCP/Explorer not tried yet) |
 | HTTP(S) simulator on 80/443: profiles from `/sdcard/http`, routes, `www/` with gzip, live edits, TLS (profile pair or device certificate), REST and MCP | works |
-| Audio (ES8311): WAV recorder, WAV/MP3 player (SD or MCP base64), live listen over WebSocket, alert beeps; Audio tab, REST, MCP | implemented, merged and flashed; **not yet verified on the device** (no recording, playback, live-listen or alert test has run; see `docs/integration/int-audio.md`) |
+| Audio (ES8311): WAV recorder, WAV/MP3 player (SD or MCP base64), live listen over WebSocket, alert beeps; Audio tab, REST, MCP | works by measurement (recording, playback of all formats, MCP base64, live listen, stalled listener, busy rules, memory); **not yet heard**: see [docs/audio-checklist.md](docs/audio-checklist.md) |
 | SNMP agent, SNMP simulation | not yet |
 
 ## Build, flash, monitor
@@ -643,10 +643,16 @@ or removed, Wi-Fi connected (not for the first connection after boot) or lost. R
 playback exclude each other (`force` overrides). Recordings survive a power cut: the header is
 repaired at the next boot.
 
-**Status: implemented but not yet verified on the device.** The firmware builds and runs with
-audio started, but nothing has been recorded, played or heard on the board yet: microphone
-slot (`MIC_SLOT`), output level (`HW_OUT_VOL` 85), amplifier polarity, SD write speed while
-recording, live-listen latency, power-loss repair and the alert beeps are all untested.
+**Status: verified on the device by measurement, not yet by ear.** Checked with
+`test/device/audio/audio_test.py`: 16 and 44.1 kHz recordings with exact WAV headers and no
+overruns (card time 417-457 KB/s, slowest write 19 ms), playback of WAV 8/16-bit and MP3
+CBR/VBR at 11-48 kHz at the right speed with 0 underruns, MCP `audio_play` of 1.41 MB, live
+listen at ~15,900 samples/s with 0 frames dropped and no latency growth, a stalled listener
+dropped without holding the server, the busy rules, pause/resume, and the PA_CTRL/rail levels
+in the log. Not yet heard: speaker output level (`HW_OUT_VOL` 85), microphone slot
+(`MIC_SLOT` 0), amplifier polarity (`pa_reverted`), beeps. Not yet run: power-loss repair
+(`--power`) and a 10-minute live session. The listening checklist with the knobs is
+[docs/audio-checklist.md](docs/audio-checklist.md).
 `audio_play` with base64 `data` is limited by the 2 MB MCP request to about 1.45 MB of audio.
 
 | Method and path | Body / result |
@@ -971,3 +977,7 @@ when the table has no `ota_0` partition.
   1.41 MB (1.88 MB base64) MCP `audio_play`, live-listen latency growth, a `stall` test (a
   listener that stops reading, during a 44.1 kHz recording), and gap limits that fit the 1 s
   device ring.
+- **Phase 9: recordings list columns line up; audio checklist**: each list row is its own
+  grid, and the actions column was `max-content`, so the header (no buttons) and the rows had
+  different column positions; it is now a fixed width. `docs/audio-checklist.md` lists what
+  was verified on the device and what still needs listening, with the knobs to turn.
