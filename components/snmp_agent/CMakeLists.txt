@@ -12,7 +12,8 @@ set(lwip_snmp_sources
     ${LWIP_SNMP_DIR}/snmp_mib2_system.c
     ${LWIP_SNMP_DIR}/snmp_mib2_tcp.c
     ${LWIP_SNMP_DIR}/snmp_mib2_udp.c
-    ${LWIP_SNMP_DIR}/snmp_msg.c
+    # security-patched copy of lwIP snmp_msg.c (lwip_patched/snmp_msg.c header lists the changes)
+    ${CMAKE_CURRENT_LIST_DIR}/lwip_patched/snmp_msg.c
     ${LWIP_SNMP_DIR}/snmp_pbuf_stream.c
     ${LWIP_SNMP_DIR}/snmp_scalar.c
     ${LWIP_SNMP_DIR}/snmp_snmpv2_framework.c
