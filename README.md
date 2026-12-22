@@ -779,6 +779,15 @@ sizeable lives in the 8 MB PSRAM:
   stereo playback 136 KB free; minimum since boot after all of it 100.3 KB. With the shared
   16 KB bounce a recording cost 26 KB, the minimum fell to 88.6 KB and the largest block to
   35 KB.
+- **Static `.bss` in PSRAM (Phase 13):** `CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY` with
+  `EXT_RAM_BSS_ATTR` on four large statics (route table, http_sim state, SD lock table, MCP
+  tool table) moves about 24 KB of `.bss` out of internal RAM; the option also places
+  lwIP, Wi-Fi and wpa_supplicant `.bss` in PSRAM. Measured on the device: idle 174.7 KB free
+  (was 150.7 KB), minimum since boot 127.4 KB (was 103.5 KB), largest block 96.3 KB (was
+  73.7 KB). Throughput unchanged within the link's spread (50 MB, sha256 checked, before /
+  after: HTTP PUT 1359 / 1363 KB/s, GET 1407 / 1391 KB/s, FTP STOR 1389 / 1299 KB/s, RETR
+  1354 / 1394 KB/s). A 15-minute mixed load (HTTP downloads, FTP STOR+RETR, REST and MCP
+  polling at once) had no errors and no Wi-Fi disconnects: internal minimum since boot 121.2 KB, largest block at least 79.9 KB, slowest status poll 6.2 s.
 - `GET /api/sys/memory` lists the heaps (internal, DMA, PSRAM: free, minimum, largest block)
   and every task with its stack high-water mark and where its stack lives;
   `?print=1` also prints `heap_caps_print_heap_info()` to the serial log.
@@ -981,3 +990,18 @@ when the table has no `ota_0` partition.
   grid, and the actions column was `max-content`, so the header (no buttons) and the rows had
   different column positions; it is now a fixed width. `docs/audio-checklist.md` lists what
   was verified on the device and what still needs listening, with the knobs to turn.
+- **Phase 13: core hardening** (merge of `fix/core-hardening`, details in
+  [docs/hardening/fixes-core.md](docs/hardening/fixes-core.md)), checked on the device with
+  `test/device/hardening/core_checks.py --slow` (all pass) and by hand:
+  - REST and MCP refuse JSON nested deeper than 16 levels (400; MCP -32600) instead of
+    overflowing the server stack;
+  - FTP status polling during connect storms no longer reads a placeholder session pointer;
+  - a client that stops reading a download is dropped after about 30 s (HTTP; the transfer
+    worker is free again) or about 60 s (FTP, `426`), instead of holding the worker forever;
+  - an inline MCP request waits at most 2 s for a running one, then gets 503 and JSON-RPC
+    **-32000** "device busy" (was -32603 after up to 20 s);
+  - display routes and tools wait at most 30 s for other image jobs (then 503 with
+    `Retry-After`);
+  - REST and MCP request bodies have a whole-body deadline (30 s + 1 s per 2 KB);
+  - static `.bss` in PSRAM (about 24 KB more internal RAM, see Memory) and Wi-Fi scan
+    buffers from PSRAM.

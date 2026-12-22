@@ -2,8 +2,7 @@
 
 The fixes are for the non-SNMP, non-audio findings of `docs/hardening/audit.md` (branch
 `prep/hardening`). The base is `main` at b4612ce. Each fix is one commit. Every step builds
-with `pio run` and has zero warnings. **Nothing was flashed or run on the device.** The board
-agent does the checks below after the merge.
+with `pio run` and has zero warnings. Checked on the device after the merge into `main` (see "Device results" at the end).
 
 | Commit | Finding | What changed |
 |---|---|---|
@@ -237,3 +236,24 @@ Left:
   and worker-busy refusals). Clients that matched -32603 for "busy" should match -32000.
 - README: not touched (it is shared with main). After the device checks pass, add a line per
   fix to the Changes section, and the memory numbers.
+
+## Device results (after the merge into main, 2026-12-22)
+
+- `core_checks.py 192.168.1.222 --slow --image /images/big15mp.png`: all pass. H1 (17, 400 and
+  5000 levels, REST and MCP), H2 (269 polls during FTP connect storms, 0 bad), M4 (ping got
+  503 / -32000 after 2.11 s while a 14.4 s dry run of a 3900x3900 PNG ran), M5 (4 previews,
+  all 200), M6 (slow-drip body dropped after 36 s), no reboot. A 4096x4096 PNG is refused
+  (over 16 MP), so the M4 image must stay below that.
+- M1 by hand (`test/device/hardening/m1_stall.py`, 20 MB file `/m1big.bin` on the card): two stalled HTTP readers make a third
+  download get 503; 42 s after the start a third download gets 200 again, and both stalled
+  sockets were closed by the device. FTP `RETR` with an unread data socket: `426` after
+  **61 s**, not 30 s: the first `send()` makes partial progress before its 30 s
+  `SO_SNDTIMEO` expires, which resets the stall counter, and the next one times out with no
+  progress. Bounded, so left as is.
+- Memory, idle after boot: internal free 174.7 KB (150.7 KB before), minimum since boot
+  127.4 KB (103.5 KB), largest block 96.3 KB (73.7 KB).
+- Throughput, 50 MB with sha256 check, before (f986343) / after: HTTP PUT 1359 / 1363 KB/s,
+  GET 1407 / 1391 KB/s, FTP STOR 1389 / 1299 KB/s, RETR 1354 / 1394 KB/s. Within the link's
+  spread, so `CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY` stays.
+- 15-minute mixed load (HTTP downloads, FTP STOR+RETR, REST and MCP polling at once): no
+  errors, no Wi-Fi disconnects in the serial log; internal minimum since boot 121.2 KB, largest block at least 79.9 KB, slowest status poll 6.2 s.
