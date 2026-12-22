@@ -1279,3 +1279,10 @@ when the table has no `ota_0` partition.
   (`LINK_STATS=0`, `TCP_STATS=0`, ... in the root `CMakeLists.txt`; clean build). Interleaved
   upload runs: 8 % below the pre-SNMP firmware before, about 5 % (PUT) and 2 % (STOR) below
   after, within the link's run-to-run spread; see Memory.
+- **Phase 13: MCP never answers a request with a bare 202**: when the reply, or the error
+  object built for it, cannot be allocated, `mcp_rpc_handle()` returns a static JSON-RPC error
+  (`-32603` "out of memory", no allocation), and the transport-level error path sends the same
+  static body instead of an empty one. Notifications and client responses still get an empty
+  `202`; requests, invalid messages and parse errors always get a JSON body (checked with curl:
+  notification 202/0 B, response 202/0 B, ping 200, bad JSON `-32700`, `42` `-32600`, mixed batch
+  answers only the request). The out-of-memory branch itself was reviewed, not provoked.

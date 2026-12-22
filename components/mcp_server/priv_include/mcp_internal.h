@@ -50,3 +50,9 @@ void mcp_rpc_handle(const char *body, size_t len, char **out_json, size_t *out_l
  * transport-level failures (too large, out of memory). Caller frees.
  */
 char *mcp_rpc_error_json(int code, const char *msg);
+
+/** Static JSON-RPC error (-32603, id null) sent when even the error reply cannot be allocated.
+ *  mcp_rpc_handle() may return this pointer in *out_json: never pass it to mcp_free(). */
+extern const char MCP_RPC_OOM_JSON[];
+/** Frees a reply from mcp_rpc_handle() unless it is MCP_RPC_OOM_JSON. */
+void mcp_rpc_free_reply(char *json);

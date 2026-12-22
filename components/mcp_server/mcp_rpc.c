@@ -55,6 +55,30 @@ static cJSON *make_error(const cJSON *id, int code, const char *msg)
     return resp;
 }
 
+const char MCP_RPC_OOM_JSON[] =
+    "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"out of memory\"}}";
+
+void mcp_rpc_free_reply(char *json)
+{
+    if (json && json != MCP_RPC_OOM_JSON) {
+        mcp_free(json);
+    }
+}
+
+/* true for messages that get no answer: notifications (method, no id) and responses sent by
+ * the client (no method, result or error). Everything else, invalid messages included, is
+ * answered. */
+static bool is_silent(const cJSON *msg)
+{
+    if (!cJSON_IsObject(msg)) {
+        return false;
+    }
+    if (cJSON_GetObjectItem(msg, "method")) {
+        return cJSON_GetObjectItem(msg, "id") == NULL;
+    }
+    return cJSON_GetObjectItem(msg, "result") || cJSON_GetObjectItem(msg, "error");
+}
+
 char *mcp_rpc_error_json(int code, const char *msg)
 {
     mcp_mem_init();
@@ -217,6 +241,17 @@ void mcp_rpc_handle(const char *body, size_t len, char **out_json, size_t *out_l
     cJSON *root = cJSON_ParseWithLength(body, len);
     int64_t t_parse = esp_timer_get_time();
     cJSON *resp = NULL;
+    /* A parse error, a request, or a batch holding one needs an answer: never a bare 202 */
+    bool need = true;
+    if (cJSON_IsArray(root) && cJSON_GetArraySize(root) > 0) {
+        need = false;
+        const cJSON *m;
+        cJSON_ArrayForEach(m, root) {
+            need = need || !is_silent(m);
+        }
+    } else if (root && !cJSON_IsArray(root)) {
+        need = !is_silent(root);
+    }
 
     if (!root) {
         resp = make_error(NULL, RPC_PARSE_ERROR, "Parse error: body is not valid JSON");
@@ -253,6 +288,12 @@ void mcp_rpc_handle(const char *body, size_t len, char **out_json, size_t *out_l
             *out_json = mcp_rpc_error_json(RPC_INTERNAL_ERROR, "out of memory building response");
             *out_len = *out_json ? strlen(*out_json) : 0;
         }
+    }
+    if (*out_json == NULL && need) {
+        /* the reply (or an error object inside handle_one) could not be allocated */
+        ESP_LOGE(TAG, "out of memory: static error reply");
+        *out_json = (char *)MCP_RPC_OOM_JSON;
+        *out_len = strlen(MCP_RPC_OOM_JSON);
     }
     ESP_LOGD(TAG, "body %u B: parse %lld us, total %lld us, reply %u B", (unsigned)len,
              (long long)(t_parse - t0), (long long)(esp_timer_get_time() - t0), (unsigned)*out_len);

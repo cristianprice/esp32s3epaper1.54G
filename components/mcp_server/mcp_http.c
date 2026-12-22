@@ -112,8 +112,7 @@ static esp_err_t send_rpc_error(httpd_req_t *req, const char *status, int code, 
         err = send_json(req, status, json, strlen(json));
         mcp_free(json);
     } else {
-        httpd_resp_set_status(req, status);
-        err = httpd_resp_send(req, NULL, 0);
+        err = send_json(req, status, MCP_RPC_OOM_JSON, strlen(MCP_RPC_OOM_JSON));
     }
     return err;
 }
@@ -267,7 +266,7 @@ static esp_err_t serve(httpd_req_t *req, bool in_worker)
         err = httpd_resp_send(req, NULL, 0);
     } else {
         err = send_json(req, "200 OK", out, out_len);
-        mcp_free(out);
+        mcp_rpc_free_reply(out);
     }
     ESP_LOGI(TAG, "#%lu %u B in -> %u B out (recv %lld, exec %lld, send %lld ms)%s%s",
              (unsigned long)n, (unsigned)len, (unsigned)out_len,
