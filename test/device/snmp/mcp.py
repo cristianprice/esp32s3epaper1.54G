@@ -26,7 +26,13 @@ timeout = float(os.environ.get("MCP_TIMEOUT", "120"))
 for attempt in range(4):
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
-            body = json.loads(r.read().decode())
+            status, raw = r.status, r.read().decode(errors="replace")
+        try:
+            body = json.loads(raw)
+        except ValueError as e:
+            # e.g. a 202 with no body: show what came back instead of a traceback
+            print(json.dumps({"bad_json": str(e), "http_status": status, "body": raw[:300]}))
+            sys.exit(1)
         break
     except urllib.error.HTTPError as e:
         detail = e.read().decode(errors="replace")[:300]

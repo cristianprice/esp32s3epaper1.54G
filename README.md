@@ -1286,3 +1286,6 @@ when the table has no `ota_0` partition.
   `202`; requests, invalid messages and parse errors always get a JSON body (checked with curl:
   notification 202/0 B, response 202/0 B, ping 200, bad JSON `-32700`, `42` `-32600`, mixed batch
   answers only the request). The out-of-memory branch itself was reviewed, not provoked.
+- **Phase 13: `test/device/snmp/mcp.py` prints undecodable answers**: a body that is not JSON
+  (for example an empty 202) is printed as `{"bad_json", "http_status", "body"}` instead of a
+  Python traceback, so the callers' FAIL lines show what came back.
