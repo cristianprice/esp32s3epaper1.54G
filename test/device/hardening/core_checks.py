@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Device checks for the fix/core-hardening fixes (H1, H2, M4, M5, M6). Stdlib only.
 
-    python3 core_checks.py 192.168.1.222 [--slow]
+    python3 core_checks.py 192.168.1.222 [--slow] [--image /images/big.png]
 
 Each check prints PASS/FAIL. The device must answer /api/status after every check (no
-reboot: uptime keeps growing). --slow adds the 40 s slow-drip body check (M6).
+reboot: uptime keeps growing). --slow adds the 40 s slow-drip body check (M6). --image names
+a large image on the card (decode > 3 s, e.g. a 16 MP PNG) for the M4 check (default
+/images/big.png; M4 is skipped when its dry run is faster).
 M1 (stalled readers) is a separate manual check, see docs/hardening/fixes-core.md.
 """
 import ftplib
@@ -116,18 +118,27 @@ def h2(seconds=20):
     check("H2 device alive", ok, d)
 
 
-def m4():
-    """A big MCP request runs in the mcp task; a small one meanwhile must not wait 20 s."""
-    # Any slow tool works; display_get_image renders a PNG (about 1 s). Pad the body above the
-    # inline limit (32 KB) so it goes to the mcp task.
+def m4(image):
+    """A big MCP request runs in the mcp task for > 2 s; a small one meanwhile must get
+    503 / -32000 after ~2 s (before the fix it waited up to 20 s inside httpd)."""
+    # display_set_image dry run of a large image on the card (several seconds of decode).
+    # The body is padded above the inline limit (32 KB) so it runs in the mcp task.
     pad = "x" * (40 * 1024)
     big = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                      "params": {"name": "display_get_image", "arguments": {}, "_pad": pad}}).encode()
+                      "params": {"name": "display_set_image", "_pad": pad,
+                                 "arguments": {"path": image, "dry_run": True}}}).encode()
     small = json.dumps({"jsonrpc": "2.0", "id": 2, "method": "ping"}).encode()
     hdr = {"Accept": "application/json, text/event-stream"}
-    th = threading.Thread(target=lambda: req("POST", "/mcp", big, hdr))
+    big_dt = []
+
+    def run_big():
+        t = time.time()
+        req("POST", "/mcp", big, hdr, timeout=120)
+        big_dt.append(time.time() - t)
+
+    th = threading.Thread(target=run_big)
     th.start()
-    time.sleep(0.2)
+    time.sleep(0.3)
     t0 = time.time()
     st, data, _ = req("POST", "/mcp", small, hdr)
     dt = time.time() - t0
@@ -137,8 +148,11 @@ def m4():
         code = json.loads(data).get("error", {}).get("code")
     except Exception:
         pass
-    check("M4 inline MCP answers within ~2.5 s (200, or 503/-32000 when busy)",
-          dt < 2.5 and (st == 200 or (st == 503 and code == -32000)), f"{st} {code} in {dt:.2f} s")
+    if big_dt[0] < 3:
+        print(f"SKIP M4: the dry run of {image} took only {big_dt[0]:.1f} s; pass --image with a bigger file")
+        return
+    check("M4 inline MCP busy -> 503/-32000 after ~2 s", st == 503 and code == -32000 and 1.5 < dt < 3.5,
+          f"{st} {code} in {dt:.2f} s (big call {big_dt[0]:.1f} s)")
 
 
 def m5():
@@ -191,7 +205,7 @@ if __name__ == "__main__":
     print(f"device {HOST}: uptime {uptime()}")
     h1()
     h2()
-    m4()
+    m4(sys.argv[sys.argv.index("--image") + 1] if "--image" in sys.argv else "/images/big.png")
     m5()
     if "--slow" in sys.argv:
         m6()

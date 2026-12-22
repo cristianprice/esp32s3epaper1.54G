@@ -12,6 +12,7 @@ agent does the checks below after the merge.
 | 3be1a0e | M1 | Send loops give up on a peer that stops reading (HTTP 30 s, FTP 30 s) |
 | 83110a1 | M4 | Inline MCP waits at most 2 s for the run mutex, then 503 / -32000 |
 | 4ff3557 | M5 | Display jobs wait at most 30 s for the image task, then 503 + `Retry-After` |
+| fe8f0ca | M5 | The gate is a binary semaphore; the boot decode is skipped when a served job replaced the image |
 | 3f26bab | M6 | Whole-body deadline for REST and MCP bodies (slow-drip clients) |
 | 10b53d7 | H4 / sec. 3 | Static `.bss` to PSRAM (`EXT_RAM_BSS_ATTR`, `CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY`) |
 | eced78d | L1 | Wi-Fi scan buffers come from PSRAM first |
@@ -107,24 +108,28 @@ The fix, in `mcp_http.c`:
 - The busy answer is now **503**, `Retry-After: 2`, JSON-RPC **-32000** "device busy, retry
   (previous request still running)" (`:257`). It was -32603.
 
-**Verify:** `core_checks.py` check "M4":
-1. It sends a 40 KB `display_get_image` call, which runs in the `mcp` task.
-2. 0.2 s later it sends a small `ping`.
-3. The ping must answer within about 2.5 s, either 200 or 503/-32000. The web app must stay
-   responsive.
+**Verify:** `core_checks.py <ip> --image /images/<large>.png`, check "M4":
+1. It sends a `display_set_image` dry run of a large image (decode > 3 s), padded to 40 KB
+   so that it runs in the `mcp` task.
+2. 0.3 s later it sends a small `ping`.
+3. The ping must get **503 / -32000 after about 2 s**. Before the fix it waited for the big
+   call, up to 20 s inside httpd.
+4. If the dry run is faster than 3 s the check prints SKIP: use a bigger file.
 
-## M5: display routes waited forever for the image task (4ff3557)
+## M5: display routes waited forever for the image task (4ff3557, fe8f0ca)
 
 The fix:
-- `display_svc.c:83-88`: a job gate (mutex) admits one job from `submit()` to its
-  completion.
-  - Callers wait at most `JOB_GATE_WAIT_MS` = 30 s (`:1103`).
+- `display_svc.c:83-89`: a job gate admits one job from `submit()` to its completion. It is
+  a binary semaphore, so there is no priority inheritance that would boost a long decode in
+  `disp_img`.
+  - Callers wait at most `JOB_GATE_WAIT_MS` = 30 s (`:1109`).
   - Otherwise they get `ESP_ERR_TIMEOUT` and `res->msg` = "display busy: waited 30 s for other
     image jobs, retry".
 - Once queued, a job is always waited for to the end. The job and its `res`/`ops` live on the
   caller's stack, so a timeout on `done` itself would be a use-after-free.
-- The boot decode also holds the gate (`:1046-1057`) and keeps serving queued jobs while it
-  waits for it.
+- The boot decode also holds the gate (`:1047-1063`):
+  - it keeps serving queued jobs while it waits for the gate;
+  - it skips the decode if one of those jobs chose a new image.
 - `display_api.c:57`: `ESP_ERR_TIMEOUT` → **503**, with `Retry-After: 5` (`:438`).
 - MCP display tools return the message as a tool error.
 - This covers `GET /api/display/preview`, `POST /api/display/clear`, `POST /api/display/draw`,
@@ -211,6 +216,7 @@ Left:
 | L5 (`http_sim` SD listener restart inline) | Low, `http_sim` |
 | L6 (PSRAM-only for big allocations) | Low; changes failure behaviour under PSRAM pressure |
 | L14 (IPC stacks) | Soak data needed first |
+| M6, the rest | The SD upload loop (`sd_api.c:411-421`) and the MCP `refuse()` drain loop (`mcp_http.c`) still count only consecutive timeouts. Both run in async workers or drain at most 4 MB. A per-rate limit there would need tuning against real upload speeds |
 | `s_scan` in `device_api.c:226` (1,304 B `.data`) | Not in the audit. It holds a `portMUX` (must stay internal); the lock would need splitting out first |
 
 ## Merge notes
