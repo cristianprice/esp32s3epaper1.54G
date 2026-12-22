@@ -211,6 +211,8 @@ void app_main(void)
         ESP_LOGW(TAG, "audio: no SD listener slot left (no SD alert beeps)");
     }
     sys_info_on_battery_low(audio_on_battery_low);
+    // Wi-Fi modem sleep only on battery: on USB, REST/MCP round trips skip the DTIM wait.
+    sys_info_on_power_change(wifi_manager_set_usb_power);
     mcp_server_set_call_hook(audio_on_mcp_call);
 
     ESP_ERROR_CHECK(net_services_init());

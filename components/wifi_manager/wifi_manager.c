@@ -45,23 +45,73 @@
 
 static const char *TAG = "wifi_mgr";
 
-static portMUX_TYPE s_perf_mux = portMUX_INITIALIZER_UNLOCKED;
+/* ---- Station power save ----------------------------------------------------------------
+ * Policy: modem sleep (WIFI_PS_MIN_MODEM) only on battery with no perf hold; otherwise none.
+ * Holds (transfers, live listen) are a refcount; USB power is an independent override. One
+ * mutex serialises the decision and the driver call, so concurrent callers cannot leave the
+ * driver in a stale mode. s_ps_applied is -1 while unknown (driver not started, call failed). */
+static StaticSemaphore_t s_ps_mtx_buf;
+static SemaphoreHandle_t s_ps_mtx;
+static portMUX_TYPE s_ps_init_mux = portMUX_INITIALIZER_UNLOCKED;
 static int s_perf_holds;
+static bool s_ps_usb;
+static int s_ps_applied = -1;
+
+static void ps_lock(void)
+{
+    portENTER_CRITICAL(&s_ps_init_mux);
+    if (s_ps_mtx == NULL) {
+        s_ps_mtx = xSemaphoreCreateMutexStatic(&s_ps_mtx_buf);
+    }
+    portEXIT_CRITICAL(&s_ps_init_mux);
+    xSemaphoreTake(s_ps_mtx, portMAX_DELAY);
+}
+
+/** Applies the policy; call with the ps lock held. @p force: also when unchanged. */
+static void ps_apply_locked(bool force)
+{
+    const wifi_ps_type_t want = (s_perf_holds > 0 || s_ps_usb) ? WIFI_PS_NONE : WIFI_PS_MIN_MODEM;
+    if (!force && s_ps_applied == (int)want) {
+        return;
+    }
+    const esp_err_t err = esp_wifi_set_ps(want);
+    s_ps_applied = err == ESP_OK ? (int)want : -1;
+    ESP_LOGD(TAG, "power save %s (holds %d, usb %d): %s", want == WIFI_PS_NONE ? "off" : "min-modem",
+             s_perf_holds, s_ps_usb, esp_err_to_name(err));
+}
 
 void wifi_manager_perf_hold(bool on)
 {
-    portENTER_CRITICAL(&s_perf_mux);
-    const int before = s_perf_holds;
+    ps_lock();
     s_perf_holds += on ? 1 : -1;
     if (s_perf_holds < 0) {
         s_perf_holds = 0;
     }
-    const int after = s_perf_holds;
-    portEXIT_CRITICAL(&s_perf_mux);
-    if ((before == 0) != (after == 0)) {
-        esp_err_t err = esp_wifi_set_ps(after ? WIFI_PS_NONE : WIFI_PS_MIN_MODEM);
-        ESP_LOGD(TAG, "power save %s: %s", after ? "off" : "on", esp_err_to_name(err));
+    ps_apply_locked(false);
+    xSemaphoreGive(s_ps_mtx);
+}
+
+void wifi_manager_set_usb_power(bool usb)
+{
+    ps_lock();
+    const bool changed = s_ps_usb != usb;
+    s_ps_usb = usb;
+    ps_apply_locked(false);
+    const int applied = s_ps_applied;
+    xSemaphoreGive(s_ps_mtx);
+    if (changed) {
+        ESP_LOGI(TAG, "%s power: station power save %s", usb ? "USB" : "battery",
+                 applied == WIFI_PS_NONE ? "off" : applied == WIFI_PS_MIN_MODEM ? "min-modem" : "pending");
     }
+}
+
+void wifi_manager_ps_info(wifi_mgr_ps_info_t *out)
+{
+    ps_lock();
+    out->holds = s_perf_holds;
+    out->usb = s_ps_usb;
+    out->mode = s_ps_applied == WIFI_PS_NONE ? "none" : s_ps_applied == WIFI_PS_MIN_MODEM ? "min_modem" : "unknown";
+    xSemaphoreGive(s_ps_mtx);
 }
 
 #define STA_RETRY_FAST_MS    2000   /**< Delay between the first reconnect attempts. */
@@ -342,6 +392,9 @@ static void apply_config_ex(const wifi_mgr_config_t *cfg, bool probe)
         set_sta_config(cfg);
     }
     WIFI_CALL(esp_wifi_start());
+    ps_lock();
+    ps_apply_locked(true);  /* the policy may have changed while the driver was stopped */
+    xSemaphoreGive(s_ps_mtx);
 
     /* Station only: without an IP the device would be unreachable, so arm the fallback. */
     ESP_LOGI(TAG, "driver started (%s)", wifi_manager_mode_name(cfg->mode));

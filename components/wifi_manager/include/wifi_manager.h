@@ -135,9 +135,25 @@ esp_err_t wifi_manager_scan(wifi_mgr_scan_cb_t cb, void *user_ctx);
  * @brief Throughput hold for bulk transfers (SD up/downloads, FTP data). While at least one
  * hold is active the station runs without modem power save (WIFI_PS_NONE): much lower
  * latency and several times the TCP throughput, at the cost of more current. The default
- * power save (WIFI_PS_MIN_MODEM) returns when the last hold is released. Calls must pair.
+ * power save (WIFI_PS_MIN_MODEM) returns when the last hold is released and the device is on
+ * battery. Calls must pair.
  */
 void wifi_manager_perf_hold(bool on);
+
+/**
+ * @brief Power-source override: on USB power the station never uses modem sleep (each DTIM
+ * wake-up adds ~200 ms per round trip); on battery it uses WIFI_PS_MIN_MODEM unless a perf
+ * hold is active. Safe to call before wifi_manager_start() and from any task.
+ */
+void wifi_manager_set_usb_power(bool usb);
+
+/** @brief Current station power-save state (for /api/status). */
+typedef struct {
+    const char *mode;  /**< "none", "min_modem" or "unknown" (driver not started yet). */
+    int holds;         /**< Active wifi_manager_perf_hold() holds. */
+    bool usb;          /**< USB-power override active. */
+} wifi_mgr_ps_info_t;
+void wifi_manager_ps_info(wifi_mgr_ps_info_t *out);
 
 const char *wifi_manager_mode_name(wifi_mgr_mode_t mode);
 const char *wifi_manager_auth_name(wifi_auth_mode_t auth);

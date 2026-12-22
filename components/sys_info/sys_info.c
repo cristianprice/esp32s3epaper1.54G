@@ -73,6 +73,24 @@ void sys_info_on_battery_low(sys_battery_low_cb_t cb)
     s_low_cb = cb;
 }
 
+static sys_power_cb_t s_power_cb;
+static volatile int s_power_reported = -1;  // -1: report at the next measurement
+
+void sys_info_on_power_change(sys_power_cb_t cb)
+{
+    s_power_cb = cb;
+    s_power_reported = -1;
+}
+
+static void check_power(bool usb)
+{
+    sys_power_cb_t cb = s_power_cb;
+    if (cb != NULL && s_power_reported != (int)usb) {
+        s_power_reported = usb;
+        cb(usb);
+    }
+}
+
 static void check_low(const sys_battery_t *b)
 {
     int fire = 0;
@@ -125,6 +143,7 @@ static void sys_task(void *arg)
             s_batt = b;
             portEXIT_CRITICAL(&s_mux);
             check_low(&b);
+            check_power(b.usb);
 
             if (now >= next_log) {
                 next_log = now + LOG_EVERY_MS * 1000LL;

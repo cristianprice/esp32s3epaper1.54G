@@ -191,6 +191,12 @@ cJSON *api_wifi_json(void)
         cJSON_AddNumberToObject(sta, "channel", st.sta_channel);
     }
     cJSON_AddStringToObject(sta, "mac", st.sta_mac);
+    wifi_mgr_ps_info_t ps;
+    wifi_manager_ps_info(&ps);
+    cJSON *pso = cJSON_AddObjectToObject(sta, "power_save");
+    cJSON_AddStringToObject(pso, "mode", ps.mode);
+    cJSON_AddBoolToObject(pso, "usb_override", ps.usb);
+    cJSON_AddNumberToObject(pso, "holds", ps.holds);
 
     cJSON *ap = cJSON_AddObjectToObject(o, "ap");
     cJSON_AddBoolToObject(ap, "active", st.ap_active);
