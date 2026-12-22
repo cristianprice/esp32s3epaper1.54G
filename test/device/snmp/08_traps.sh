@@ -1,12 +1,12 @@
 #!/bin/bash
 # Traps and informs from the device to net-snmp's snmptrapd on this host (UDP 16162).
-# snmptrapd without root: it is unpacked in /tmp/sa/x. If /tmp was cleared:
-#   mkdir -p /tmp/sa && cd /tmp/sa && apt download snmptrapd libnetsnmptrapd40t64 &&
+# snmptrapd without root: it is unpacked in $TOOLS/sa/x (~/epd_tools/snmp/sa/x). To recreate:
+#   mkdir -p ~/epd_tools/snmp/sa && cd ~/epd_tools/snmp/sa && apt download snmptrapd libnetsnmptrapd40t64 &&
 #   for f in *.deb; do dpkg -x "$f" x; done
 # Needs user shades (01_users.sh). The host firewall must let UDP 16162 in (ufw: check
 # `sudo ufw status`; nothing to do when it is inactive).
 . "$(dirname "$0")/env.sh"
-X=${SAX:-/tmp/sa/x}
+X=${SAX:-$TOOLS/sa/x}
 TRAPD=${SNMPTRAPD:-$X/usr/sbin/snmptrapd}
 export LD_LIBRARY_PATH=$X/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
 PORT=${PORT:-16162}

@@ -1,14 +1,14 @@
 #!/bin/bash
 # SNMP simulation with real recordings: copy them to /sdcard/snmp by FTP, walk each one with
 # community = file name, and compare the answer with the source file (ds_compare.py).
-# Recordings: $REAL (default /tmp/snmp_sim_realdata). If /tmp was cleared, recreate them:
-#   python3 -m venv /tmp/snmpvenv && /tmp/snmpvenv/bin/pip install snmpsim-lextudio
-#   S=$(echo /tmp/snmpvenv/lib/python3*/site-packages/snmpsim/data); mkdir -p /tmp/snmp_sim_realdata
-#   cp $S/recorded/{linux-full-walk,winxp-full-walk,eaton-9PX-partial-walk}.snmprec /tmp/snmp_sim_realdata/
-#   cp $S/foreignformats/linux.snmpwalk /tmp/snmp_sim_realdata/linux-netsnmp.walk
-#   cp $S/foreignformats/winxp1.snmpwalk /tmp/snmp_sim_realdata/winxp-netsnmp.walk
+# Recordings: $REAL (default ~/epd_tools/snmp/realdata). To recreate them:
+#   T=~/epd_tools/snmp; python3 -m venv $T/snmpvenv && $T/snmpvenv/bin/pip install snmpsim-lextudio
+#   S=$(echo $T/snmpvenv/lib/python3*/site-packages/snmpsim/data); mkdir -p $T/realdata
+#   cp $S/recorded/{linux-full-walk,winxp-full-walk,eaton-9PX-partial-walk}.snmprec $T/realdata/
+#   cp $S/foreignformats/linux.snmpwalk $T/realdata/linux-netsnmp.walk
+#   cp $S/foreignformats/winxp1.snmpwalk $T/realdata/winxp-netsnmp.walk
 . "$(dirname "$0")/env.sh"
-REAL=${REAL:-/tmp/snmp_sim_realdata}
+REAL=${REAL:-$TOOLS/realdata}
 OUT=${OUT:-/tmp/snmp_ds_walks}
 mkdir -p "$OUT"
 FILES=${FILES:-"linux-full-walk.snmprec winxp-full-walk.snmprec eaton-9PX-partial-walk.snmprec linux-netsnmp.walk winxp-netsnmp.walk"}

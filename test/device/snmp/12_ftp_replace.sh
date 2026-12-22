@@ -4,7 +4,7 @@
 # file is held (no response, the manager retries); no crash; the next walk sees the new file.
 # Also REST PUT and MCP sd_write (chunked .part + sd_move) as writers.
 . "$(dirname "$0")/env.sh"
-REAL=${REAL:-/tmp/snmp_sim_realdata}
+REAL=${REAL:-$TOOLS/realdata}
 OUT=${OUT:-/tmp/snmp_ds_walks}
 mkdir -p "$OUT"
 N=replace-test

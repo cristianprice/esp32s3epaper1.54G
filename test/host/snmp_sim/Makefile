@@ -1,5 +1,5 @@
 # Host tests for components/snmp_sim.  `make test` builds with ASan/UBSan and runs everything.
-# Real recordings: `make test REAL=<dir>` (default /tmp/snmp_sim_realdata; skipped if missing).
+# Real recordings: `make test REAL=<dir>` (default ~/epd_tools/snmp/realdata, see test/device/snmp/09_datasets.sh; skipped if missing).
 CC      ?= gcc
 COMP    := ../../../components/snmp_sim
 SRCS    := $(COMP)/snmp_sim.c $(COMP)/sim_value.c $(COMP)/sim_reader.c $(COMP)/sim_cache.c \
@@ -7,7 +7,7 @@ SRCS    := $(COMP)/snmp_sim.c $(COMP)/sim_value.c $(COMP)/sim_reader.c $(COMP)/s
 HDRS    := $(wildcard $(COMP)/*.h $(COMP)/include/*.h) test_common.h
 CFLAGS  := -std=gnu11 -Wall -Wextra -Werror -Wshadow -g -I$(COMP)/include -I$(COMP) -pthread
 SAN     := -O1 -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all
-REAL    ?= /tmp/snmp_sim_realdata
+REAL    ?= $(HOME)/epd_tools/snmp/realdata
 
 all: test_snmp_sim bench_snmp_sim
 

@@ -7,6 +7,7 @@
 # snmptrapd is in the Debian/Ubuntu package "snmptrapd". Without root it can be unpacked:
 #   apt download snmptrapd libnetsnmptrapd40t64 && for f in *.deb; do dpkg -x $f x; done
 #   SNMPTRAPD=$PWD/x/usr/sbin/snmptrapd LD_LIBRARY_PATH=$PWD/x/usr/lib/x86_64-linux-gnu ./run_tools.sh
+# On the dev host it is unpacked in ~/epd_tools/snmp/sa/x.
 set -u
 OUT=${OUT:-/tmp/snmp_agent_host}
 CLI=$OUT/trap_cli

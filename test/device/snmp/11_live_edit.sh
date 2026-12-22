@@ -3,7 +3,7 @@
 # Uses a small private copy of eaton-9PX-partial-walk so the recordings stay untouched.
 # Needs 10_dataset_v3.sh users (dsrw) for the v3 SET; REST and MCP paths are both used.
 . "$(dirname "$0")/env.sh"
-REAL=${REAL:-/tmp/snmp_sim_realdata}
+REAL=${REAL:-$TOOLS/realdata}
 OUT=${OUT:-/tmp/snmp_ds_walks}
 mkdir -p "$OUT"
 N=edit-test

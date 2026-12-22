@@ -21,8 +21,8 @@ grep -v '^\.1\.3\.6\.1\.2\.1\.1\.3\.0 ' "$OUT/$DS.v3.walk" > "$OUT/a"
 grep -v '^\.1\.3\.6\.1\.2\.1\.1\.3\.0 ' "$OUT/$DS.v2.walk" > "$OUT/b"
 n=$(grep -c ' = ' "$OUT/a")
 if [ "$n" -gt 100 ] && cmp -s "$OUT/a" "$OUT/b"; then pass "v3 authPriv walk of $DS ($n OIDs) equals the v2c walk"; else fail "v3 walk differs from v2c ($n lines; diff $OUT/a $OUT/b)"; fi
-if [ -f "${REAL:-/tmp/snmp_sim_realdata}/$DS.snmprec" ]; then
-    python3 "$HERE/ds_compare.py" "${REAL:-/tmp/snmp_sim_realdata}/$DS.snmprec" "$OUT/$DS.v3.walk" > "$OUT/$DS.v3.cmp" \
+if [ -f "${REAL:-$TOOLS/realdata}/$DS.snmprec" ]; then
+    python3 "$HERE/ds_compare.py" "${REAL:-$TOOLS/realdata}/$DS.snmprec" "$OUT/$DS.v3.walk" > "$OUT/$DS.v3.cmp" \
         && pass "v3 walk equals the source" || fail "v3 walk vs source: $(head -5 "$OUT/$DS.v3.cmp" | tr '\n' ' ')"
 fi
 out=$(snmptable -v3 -l authPriv -u dsrw -a MD5 -A dspass1234 -x DES -X dspriv1234 -Ci "$D" IF-MIB::ifTable 2>&1)

@@ -3,6 +3,10 @@
 # Every check prints PASS/FAIL/INFO; summary at the end (exit 1 on a FAIL).
 D=${D:-192.168.1.222}
 H=${H:-192.168.1.247}
+# Host test tools (snmptrapd unpacked, snmpsim recordings) live outside /tmp so they survive
+# reboots: $TOOLS/sa/x, $TOOLS/snmpvenv, $TOOLS/realdata. Recreate: $TOOLS/setup.sh (not in git)
+# or the commands in docs/integration/int-snmp.md.
+TOOLS=${TOOLS:-$HOME/epd_tools/snmp}
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO=$(cd "$HERE/../../.." && pwd)
 MIBROOT=${MIBROOT:-$HOME/workspace/snmp_mibs_files/MIBS}
