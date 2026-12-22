@@ -76,6 +76,10 @@ static void add_info(cJSON *o, const snmp_sim_info_t *in)
     cJSON_AddBoolToObject(o, "live_uptime", in->live_uptime);
     cJSON_AddBoolToObject(o, "conflict", in->conflict);
     cJSON_AddBoolToObject(o, "reindexing", in->reindexing);
+    cJSON_AddBoolToObject(o, "saving", in->saving);
+    if (in->last_save >= 0) {   // the last background save (MCP snmp_sim_save)
+        cJSON_AddStringToObject(o, "last_save", snmp_sim_err_str((snmp_sim_err_t)in->last_save));
+    }
     cJSON_AddBoolToObject(o, "flagged", in->flagged);
     cJSON_AddBoolToObject(o, "both_formats", in->both_formats);
     cJSON_AddStringToObject(o, "description", in->description);
@@ -354,6 +358,16 @@ int api_sim_snmp_delete(const char *name, const char *oid, char *msg, size_t msg
 int api_sim_snmp_save(const char *name, char *msg, size_t msg_len)
 {
     snmp_sim_err_t e = snmp_sim_save(name);
+    return e == SNMP_SIM_OK ? SNMP_SIM_OK : fail(e, msg, msg_len, name);
+}
+
+int api_sim_snmp_save_async(const char *name, uint32_t wait_ms, bool *pending, char *msg, size_t msg_len)
+{
+    snmp_sim_err_t e = snmp_sim_save_async(name, wait_ms, pending);
+    if (e == SNMP_SIM_ERR_BUSY) {
+        snprintf(msg, msg_len, "%s: busy (a save or re-index of this dataset is running; poll snmp_sim_info)", name);
+        return (int)e;
+    }
     return e == SNMP_SIM_OK ? SNMP_SIM_OK : fail(e, msg, msg_len, name);
 }
 

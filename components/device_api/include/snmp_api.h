@@ -55,6 +55,10 @@ int api_sim_snmp_set(const char *name, const char *oid, const char *type, const 
                      size_t msg_len);
 int api_sim_snmp_delete(const char *name, const char *oid, char *msg, size_t msg_len);
 int api_sim_snmp_save(const char *name, char *msg, size_t msg_len);
+// The same save in the simulator's worker task (MCP: never in the caller's task, audit M11).
+// Waits at most wait_ms; *pending = true when it is still running then (0 is returned): poll
+// api_sim_snmp_info_json() ("saving", then "last_save"). Busy (503) while one is running.
+int api_sim_snmp_save_async(const char *name, uint32_t wait_ms, bool *pending, char *msg, size_t msg_len);
 int api_sim_snmp_discard(const char *name, char *msg, size_t msg_len);
 int api_sim_snmp_reindex(const char *name, char *msg, size_t msg_len);
 // {enabled?, writable?, live_uptime?, description?}

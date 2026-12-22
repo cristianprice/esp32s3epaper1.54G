@@ -222,6 +222,7 @@ static esp_err_t sim_start(void)
 {
     snmp_sim_config_t c;
     snmp_sim_default_config(&c);   // /sdcard/snmp, 3 MB index budget, 256 KB cache, 4 open files
+    c.worker_stack = 8192;         // PSRAM; the worker also runs MCP saves (file write + re-index)
     c.uptime_cs = uptime_cs;
     snmp_sim_err_t serr = snmp_sim_init(&c);
     if (serr != SNMP_SIM_OK) {

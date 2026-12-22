@@ -114,6 +114,8 @@ typedef struct {
     bool     enabled, writable, live_uptime;
     bool     conflict;
     bool     reindexing;          /* a background re-index is running or queued */
+    bool     saving;              /* a snmp_sim_save_async() save is queued or running */
+    int      last_save;           /* snmp_sim_err_t of the last finished async save, -1 = none */
     bool     flagged;             /* named like the real community: never served */
     bool     both_formats;        /* <name>.snmprec and <name>.walk both exist; snmprec used */
     uint32_t oid_count;           /* unique OIDs in the file */
@@ -190,6 +192,11 @@ snmp_sim_err_t snmp_sim_edit_set(const char *name, const uint32_t *oid, size_t o
 snmp_sim_err_t snmp_sim_edit_delete(const char *name, const uint32_t *oid, size_t oid_len);
 /* Merge the overlay into the file (.tmp, fsync, rename), keeping the file's format. */
 snmp_sim_err_t snmp_sim_save(const char *name);
+/* The same save, run by the background worker (callers with small or shared stacks: MCP in the
+ * 8080 server task). Waits at most wait_ms: then *pending = true and SNMP_SIM_OK, and the save
+ * goes on (snmp_sim_info(): saving, then last_save). SNMP_SIM_ERR_BUSY while one is queued or
+ * running for this dataset. Without the background worker it saves in the caller. */
+snmp_sim_err_t snmp_sim_save_async(const char *name, uint32_t wait_ms, bool *pending);
 snmp_sim_err_t snmp_sim_discard(const char *name);
 snmp_sim_err_t snmp_sim_reindex(const char *name, bool wait);
 /* -1 = keep. Writes <name>.json. description NULL = keep. */

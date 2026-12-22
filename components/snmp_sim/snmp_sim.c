@@ -35,6 +35,10 @@ typedef struct {
     bool     known;
     int64_t  known_mtime, known_size;
     sim_overlay_t ov;
+    /* save in the worker (snmp_sim_save_async), lock */
+    bool     save_req, saving;
+    uint32_t save_seq, save_done;  /* requests made / finished */
+    snmp_sim_err_t save_err;       /* result of the last finished one */
 } ds_t;
 
 typedef struct {
@@ -584,6 +588,31 @@ static void rescan_locked(void)
 
 /* ---------------- worker ---------------- */
 
+static snmp_sim_err_t save_impl(ds_t *d, const char *name, bool in_worker);
+
+/* Saves queued by snmp_sim_save_async(), one at a time, in this task. */
+static void run_saves(void)
+{
+    for (int i = 0; i < SNMP_SIM_MAX_DATASETS && !G->stop; i++) {
+        ds_t *d = &G->ds[i];
+        if (!d->used) continue;
+        ssp_mutex_lock(d->lock, UINT32_MAX);
+        bool go = d->save_req && !d->saving;
+        if (go) d->saving = true;
+        char name[sizeof d->name];
+        memcpy(name, d->name, sizeof name);
+        ssp_mutex_unlock(d->lock);
+        if (!go) continue;
+        snmp_sim_err_t e = save_impl(d, name, true);
+        ssp_mutex_lock(d->lock, UINT32_MAX);
+        d->save_err = e;
+        d->save_done = d->save_seq;
+        d->save_req = false;
+        d->saving = false;
+        ssp_mutex_unlock(d->lock);
+    }
+}
+
 static void worker(void *arg)
 {
     (void)arg;
@@ -598,6 +627,7 @@ static void worker(void *arg)
             rescan();
         }
         if (G->storage) run_all_pending();
+        if (G->storage) run_saves();
     }
     G->worker_running = false;
     ssp_task_exit();
@@ -1171,6 +1201,41 @@ snmp_sim_err_t snmp_sim_save(const char *name)
 {
     ds_t *d = find_ds(name);
     if (!d || d->flagged) return SNMP_SIM_ERR_NO_DATASET;
+    return save_impl(d, name, false);
+}
+
+snmp_sim_err_t snmp_sim_save_async(const char *name, uint32_t wait_ms, bool *pending)
+{
+    *pending = false;
+    ds_t *d = find_ds(name);
+    if (!d || d->flagged) return SNMP_SIM_ERR_NO_DATASET;
+    if (!G->cfg.background) return save_impl(d, name, false);
+    if (!ssp_mutex_lock(d->lock, LONG_WAIT)) return SNMP_SIM_ERR_BUSY;
+    if (d->save_req) {   /* queued or running: one save per dataset at a time */
+        ssp_mutex_unlock(d->lock);
+        return SNMP_SIM_ERR_BUSY;
+    }
+    uint32_t seq = ++d->save_seq;
+    d->save_req = true;
+    ssp_mutex_unlock(d->lock);
+    ssp_event_signal(G->ev);
+    uint32_t t0 = ssp_now_ms();
+    for (;;) {
+        ssp_mutex_lock(d->lock, UINT32_MAX);
+        bool done = d->save_done == seq;
+        snmp_sim_err_t e = d->save_err;
+        ssp_mutex_unlock(d->lock);
+        if (done) return e;
+        if (ssp_now_ms() - t0 >= wait_ms) {
+            *pending = true;
+            return SNMP_SIM_OK;
+        }
+        ssp_sleep_ms(10);
+    }
+}
+
+static snmp_sim_err_t save_impl(ds_t *d, const char *name, bool in_worker)
+{
     sim_index_t *ix;
     ds_t *dd;
     snmp_sim_err_t err = lookup_begin(name, true, &dd, &ix, LONG_WAIT);
@@ -1185,7 +1250,13 @@ snmp_sim_err_t snmp_sim_save(const char *name)
     if (changed && d->ov.n) {
         if (!d->req) d->conflict = true;
         lookup_end(d);
-        if (snmp_sim_reindex(name, true) != SNMP_SIM_OK) return SNMP_SIM_ERR_BUSY;
+        if (in_worker) {
+            /* the worker would wait for itself in snmp_sim_reindex(wait): index here */
+            snmp_sim_reindex(name, false);
+            run_pending(d);
+        } else if (snmp_sim_reindex(name, true) != SNMP_SIM_OK) {
+            return SNMP_SIM_ERR_BUSY;
+        }
         err = lookup_begin(name, true, &dd, &ix, LONG_WAIT);
         if (err) return err;
         if (d->busy || d->req) {
@@ -1317,6 +1388,8 @@ static void fill_info(ds_t *d, snmp_sim_info_t *in)
     in->live_uptime = d->live_uptime;
     in->conflict = d->conflict;
     in->reindexing = d->req || d->busy;
+    in->saving = d->save_req;
+    in->last_save = d->save_done ? (int)d->save_err : -1;
     in->flagged = d->flagged;
     in->both_formats = d->both_formats;
     if (d->idx) {
