@@ -97,6 +97,7 @@ bool sa_kv_get(const char *key, void *buf, size_t *len)
 
 bool sa_kv_set(const char *key, const void *buf, size_t len)
 {
+    sa_fake.kv_writes++;
     if (strlen(key) > 15) {
         return false;   /* NVS key limit */
     }

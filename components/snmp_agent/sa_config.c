@@ -301,7 +301,7 @@ void snmp_agent_get_config(snmp_agent_config_t *out)
     sa_unlock();
 }
 
-esp_err_t snmp_agent_set_config(const snmp_agent_config_t *cfg, char *msg, size_t n)
+static esp_err_t check_cfg(const snmp_agent_config_t *cfg, char *msg, size_t n)
 {
     sa_oid_t ent;
     uint8_t eid[SNMP_AGENT_ENGINE_ID_MAX], elen;
@@ -330,13 +330,78 @@ esp_err_t snmp_agent_set_config(const snmp_agent_config_t *cfg, char *msg, size_
         set_msg(msg, n, "at least one of v2c and v3 must stay enabled");
         return ESP_ERR_INVALID_ARG;
     }
+    return ESP_OK;
+}
+
+static bool cfg_same(const snmp_agent_config_t *a, const snmp_agent_config_t *b)
+{
+    return a->v2c_enabled == b->v2c_enabled && a->v3_enabled == b->v3_enabled && !strcmp(a->community, b->community) &&
+           !strcmp(a->enterprise_oid, b->enterprise_oid) && !strcmp(a->engine_id_hex, b->engine_id_hex) &&
+           !strcmp(a->sys_name, b->sys_name) && !strcmp(a->sys_contact, b->sys_contact) &&
+           !strcmp(a->sys_location, b->sys_location);
+}
+
+/* Copies src into dst when they differ; true if it did. */
+static bool put_text(char *dst, size_t cap, const char *src)
+{
+    if (!src || !strcmp(dst, src)) {
+        return false;
+    }
+    copy(dst, cap, src);
+    return true;
+}
+
+/* Audit M8: a request applies everything in RAM first, then writes each NVS blob at most once,
+ * and only when its content changed (flash wear). */
+esp_err_t sa_config_apply(const snmp_agent_config_t *cfg, const sa_alias_update_t *al, char *msg, size_t n)
+{
+    if (cfg) {
+        esp_err_t err = check_cfg(cfg, msg, n);
+        if (err != ESP_OK) {
+            return err;
+        }
+    }
+    for (int i = 0; al && i < SNMP_AGENT_IF_COUNT; i++) {
+        if (al->if_alias[i] && !sa_validate_text(al->if_alias[i], SNMP_AGENT_IF_ALIAS_MAX, true)) {
+            set_msg(msg, n, "interfaces: alias 0..64 printable characters");
+            return ESP_ERR_INVALID_ARG;
+        }
+    }
+    for (int i = 0; al && i < SNMP_AGENT_ENT_ROWS; i++) {
+        if ((al->ent_alias[i] && !sa_validate_text(al->ent_alias[i], SNMP_AGENT_ENT_STR_MAX, true)) ||
+            (al->ent_asset[i] && !sa_validate_text(al->ent_asset[i], SNMP_AGENT_ENT_STR_MAX, true))) {
+            set_msg(msg, n, "entities: alias and asset_id 0..32 printable characters");
+            return ESP_ERR_INVALID_ARG;
+        }
+    }
     sa_lock();
-    g_sa.cfg = *cfg;
-    apply_derived();
-    save_cfg();
+    if (cfg && !cfg_same(&g_sa.cfg, cfg)) {
+        g_sa.cfg = *cfg;
+        apply_derived();
+        save_cfg();
+    }
+    bool alias_changed = false;
+    for (int i = 0; al && i < SNMP_AGENT_IF_COUNT; i++) {
+        alias_changed |= put_text(g_sa.if_alias[i], sizeof(g_sa.if_alias[0]), al->if_alias[i]);
+    }
+    for (int i = 0; al && i < SNMP_AGENT_ENT_ROWS; i++) {
+        alias_changed |= put_text(g_sa.ent_alias[i], sizeof(g_sa.ent_alias[0]), al->ent_alias[i]);
+        alias_changed |= put_text(g_sa.ent_asset[i], sizeof(g_sa.ent_asset[0]), al->ent_asset[i]);
+    }
+    if (alias_changed) {
+        save_alias();
+    }
     sa_unlock();
     set_msg(msg, n, "");
     return ESP_OK;
+}
+
+esp_err_t snmp_agent_set_config(const snmp_agent_config_t *cfg, char *msg, size_t n)
+{
+    if (!cfg) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    return sa_config_apply(cfg, NULL, msg, n);
 }
 
 void snmp_agent_get_sys_descr(char *out, size_t len)
@@ -364,11 +429,9 @@ esp_err_t snmp_agent_set_if_alias(int if_index, const char *alias)
     if (!sa_validate_text(alias, SNMP_AGENT_IF_ALIAS_MAX, true)) {
         return ESP_ERR_INVALID_ARG;
     }
-    sa_lock();
-    copy(g_sa.if_alias[if_index - 1], sizeof(g_sa.if_alias[0]), alias);
-    save_alias();
-    sa_unlock();
-    return ESP_OK;
+    sa_alias_update_t al = { 0 };
+    al.if_alias[if_index - 1] = alias;
+    return sa_config_apply(NULL, &al, NULL, 0);
 }
 
 esp_err_t snmp_agent_get_if_alias(int if_index, char *out, size_t len)
@@ -391,16 +454,10 @@ esp_err_t snmp_agent_set_entity_alias(int idx, const char *alias, const char *as
         (asset && !sa_validate_text(asset, SNMP_AGENT_ENT_STR_MAX, true))) {
         return ESP_ERR_INVALID_ARG;
     }
-    sa_lock();
-    if (alias) {
-        copy(g_sa.ent_alias[idx - 1], sizeof(g_sa.ent_alias[0]), alias);
-    }
-    if (asset) {
-        copy(g_sa.ent_asset[idx - 1], sizeof(g_sa.ent_asset[0]), asset);
-    }
-    save_alias();
-    sa_unlock();
-    return ESP_OK;
+    sa_alias_update_t al = { 0 };
+    al.ent_alias[idx - 1] = alias;
+    al.ent_asset[idx - 1] = asset;
+    return sa_config_apply(NULL, &al, NULL, 0);
 }
 
 esp_err_t snmp_agent_get_entity_alias(int idx, char *alias, size_t alen, char *asset, size_t slen)

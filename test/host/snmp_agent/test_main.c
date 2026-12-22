@@ -890,6 +890,57 @@ static void test_json(void)
     snmp_agent_get_config(&cfg);
     CHECK(!strcmp(cfg.sys_location, "Rack 4"));
 
+    /* audit M8: capped arrays; one NVS write per changed blob and request, none when unchanged */
+    char big[2048];
+    int p = snprintf(big, sizeof(big), "{\"interfaces\":[{\"if_index\":1,\"alias\":\"a\"},"
+                                       "{\"if_index\":2,\"alias\":\"b\"}],\"entities\":[");
+    for (int i = 1; i <= 18; i++) {
+        p += snprintf(big + p, sizeof(big) - (size_t)p, "%s{\"index\":%d,\"alias\":\"e%d\",\"asset_id\":\"A%d\"}",
+                      i > 1 ? "," : "", i, i, i);
+    }
+    snprintf(big + p, sizeof(big) - (size_t)p, "]}");
+    int w0 = sa_fake.kv_writes;
+    in = cJSON_Parse(big);
+    CHECK_EQ(snmp_agent_json_set_config(in, msg, sizeof(msg)), ESP_OK);
+    CHECK_EQ(sa_fake.kv_writes - w0, 1);   /* the alias blob only: the config did not change */
+    w0 = sa_fake.kv_writes;
+    CHECK_EQ(snmp_agent_json_set_config(in, msg, sizeof(msg)), ESP_OK);
+    CHECK_EQ(sa_fake.kv_writes - w0, 0);   /* same values again: no write at all */
+    cJSON_Delete(in);
+    CHECK(!strcmp(get_str("1.3.6.1.2.1.47.1.1.1.1.15.18"), "A18"));
+    CHECK(!strcmp(get_str("1.3.6.1.2.1.31.1.1.1.18.2"), "b"));
+    in = cJSON_Parse("{\"sys_location\":\"Rack 5\",\"entities\":[{\"index\":3,\"alias\":\"x\"}]}");
+    w0 = sa_fake.kv_writes;
+    CHECK_EQ(snmp_agent_json_set_config(in, msg, sizeof(msg)), ESP_OK);
+    CHECK_EQ(sa_fake.kv_writes - w0, 2);   /* config and aliases, once each */
+    cJSON_Delete(in);
+    in = cJSON_Parse("{\"interfaces\":[{\"if_index\":1,\"alias\":\"a\"},{\"if_index\":2,\"alias\":\"b\"},"
+                     "{\"if_index\":1,\"alias\":\"c\"}]}");
+    w0 = sa_fake.kv_writes;
+    CHECK_EQ(snmp_agent_json_set_config(in, msg, sizeof(msg)), ESP_ERR_INVALID_ARG);
+    CHECK(strstr(msg, "at most 2") != NULL);
+    cJSON_Delete(in);
+    p = snprintf(big, sizeof(big), "{\"sys_location\":\"never\",\"entities\":[");
+    for (int i = 0; i < 19; i++) {
+        p += snprintf(big + p, sizeof(big) - (size_t)p, "%s{\"index\":1,\"alias\":\"z\"}", i ? "," : "");
+    }
+    snprintf(big + p, sizeof(big) - (size_t)p, "]}");
+    in = cJSON_Parse(big);
+    CHECK_EQ(snmp_agent_json_set_config(in, msg, sizeof(msg)), ESP_ERR_INVALID_ARG);
+    CHECK(strstr(msg, "at most 18") != NULL);
+    cJSON_Delete(in);
+    CHECK_EQ(sa_fake.kv_writes - w0, 0);
+    snmp_agent_get_config(&cfg);
+    CHECK(!strcmp(cfg.sys_location, "Rack 5"));
+    /* the single-row setters skip unchanged values too */
+    w0 = sa_fake.kv_writes;
+    CHECK_EQ(snmp_agent_set_if_alias(2, "b"), ESP_OK);
+    CHECK_EQ(snmp_agent_set_entity_alias(3, "x", NULL), ESP_OK);
+    CHECK_EQ(snmp_agent_set_config(&cfg, msg, sizeof(msg)), ESP_OK);
+    CHECK_EQ(sa_fake.kv_writes - w0, 0);
+    CHECK_EQ(snmp_agent_set_if_alias(2, "c"), ESP_OK);
+    CHECK_EQ(sa_fake.kv_writes - w0, 1);
+
     in = cJSON_Parse("{\"name\":\"ops\",\"auth\":\"sha\",\"priv\":\"aes128\",\"auth_pass\":\"authpass1\","
                      "\"priv_pass\":\"privpass1\",\"access\":\"rw\",\"view\":\"core-switch\"}");
     CHECK_EQ(snmp_agent_json_add_user(in, msg, sizeof(msg)), ESP_OK);

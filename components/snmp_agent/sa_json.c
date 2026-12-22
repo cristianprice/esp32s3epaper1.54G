@@ -134,6 +134,13 @@ esp_err_t snmp_agent_json_set_config(const cJSON *in, char *msg, size_t n)
         msgf(msg, n, "'interfaces' must be an array of {if_index, alias}");
         return ESP_ERR_INVALID_ARG;
     }
+    /* audit M8: at most one entry per row (each used to rewrite the alias blob in flash) */
+    if (cJSON_GetArraySize(ifs) > SNMP_AGENT_IF_COUNT) {
+        msgf(msg, n, "'interfaces': at most 2 entries (if_index 1 and 2)");
+        return ESP_ERR_INVALID_ARG;
+    }
+    sa_alias_update_t al;
+    memset(&al, 0, sizeof(al));
     cJSON_ArrayForEach(e, ifs) {
         const cJSON *ix = cJSON_GetObjectItemCaseSensitive(e, "if_index");
         const char *a = jstr(e, "alias");
@@ -142,9 +149,14 @@ esp_err_t snmp_agent_json_set_config(const cJSON *in, char *msg, size_t n)
             msgf(msg, n, "interfaces: {if_index: 1|2, alias: 0..64 characters}");
             return ESP_ERR_INVALID_ARG;
         }
+        al.if_alias[ix->valueint - 1] = a;
     }
     if (ents && !cJSON_IsArray(ents)) {
         msgf(msg, n, "'entities' must be an array of {index, alias, asset_id}");
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (cJSON_GetArraySize(ents) > SNMP_AGENT_ENT_ROWS) {
+        msgf(msg, n, "'entities': at most 18 entries (index 1..18)");
         return ESP_ERR_INVALID_ARG;
     }
     cJSON_ArrayForEach(e, ents) {
@@ -156,19 +168,15 @@ esp_err_t snmp_agent_json_set_config(const cJSON *in, char *msg, size_t n)
             msgf(msg, n, "entities: {index: 1..18, alias and asset_id: 0..32 characters}");
             return ESP_ERR_INVALID_ARG;
         }
+        if (a) {
+            al.ent_alias[ix->valueint - 1] = a;
+        }
+        if (s) {
+            al.ent_asset[ix->valueint - 1] = s;
+        }
     }
-    esp_err_t err = snmp_agent_set_config(&c, msg, n);
-    if (err != ESP_OK) {
-        return err;
-    }
-    cJSON_ArrayForEach(e, ifs) {
-        snmp_agent_set_if_alias(cJSON_GetObjectItemCaseSensitive(e, "if_index")->valueint, jstr(e, "alias"));
-    }
-    cJSON_ArrayForEach(e, ents) {
-        snmp_agent_set_entity_alias(cJSON_GetObjectItemCaseSensitive(e, "index")->valueint, jstr(e, "alias"),
-                                    jstr(e, "asset_id"));
-    }
-    return ESP_OK;
+    /* one validation, one RAM update, at most one write per NVS blob (and none if unchanged) */
+    return sa_config_apply(&c, &al, msg, n);
 }
 
 /* ------------------------------------------------------------------ users */

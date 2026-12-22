@@ -177,6 +177,15 @@ bool sa_engine_id_from_hex(const char *hex, uint8_t *out, uint8_t *len);
 void sa_hex(const uint8_t *p, size_t n, char *out);   /* out: 2n + 1 */
 const sa_user_t *sa_user_find(const char *name);       /* lock held */
 bool sa_user_usable(const sa_user_t *u);                /* keys match the engine ID */
+/* Alias changes of one request (NULL = keep). */
+typedef struct {
+    const char *if_alias[SNMP_AGENT_IF_COUNT];
+    const char *ent_alias[SNMP_AGENT_ENT_ROWS];
+    const char *ent_asset[SNMP_AGENT_ENT_ROWS];
+} sa_alias_update_t;
+/* Validates cfg (NULL = keep) and al (NULL = none) first, then applies both in RAM and writes
+ * each NVS blob once, only if it changed. */
+esp_err_t sa_config_apply(const snmp_agent_config_t *cfg, const sa_alias_update_t *al, char *msg, size_t n);
 
 /* sa_usm.c (RFC 3414 / 3826) */
 /* false (key zeroed, nothing cached) when key derivation failed (out of memory) */
