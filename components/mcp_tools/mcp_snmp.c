@@ -3,6 +3,7 @@
 // snmp_api.h, the same functions the REST routes use.
 #include <stdio.h>
 #include <string.h>
+#include "audio_svc.h"
 #include "esp_log.h"
 #include "mcp_snmp.h"
 #include "mcp_tools.h"
@@ -110,6 +111,9 @@ static esp_err_t t_send_trap(const cJSON *args, mcp_result_t *res)
     cJSON *o = snmp_agent_json_send_trap(args, err, sizeof err);
     if (o == NULL) {
         return mcp_result_error(res, "%s", err[0] ? err : "out of memory");
+    }
+    if (cJSON_GetNumberValue(cJSON_GetObjectItem(o, "sent")) > 0) {
+        audio_svc_alert(AUDIO_ALERT_TRAP_SENT);   // never blocks; silent unless that alert is enabled
     }
     mcp_result_json(res, o);
     return ESP_OK;
