@@ -441,15 +441,18 @@ static esp_err_t put_file_async(httpd_req_t *req)
         }
         return ESP_FAIL;
     }
+    sd_write_begin(v);  // one write-hook bracket for remove + rename (SNMP simulator datasets)
     if (exists) {
         err = sd_remove(v);
         if (err != ESP_OK) {
+            sd_write_end(v);
             sd_remove(tmp);
             sd_error(req, err, v);
             return ESP_OK;
         }
     }
     err = sd_rename(tmp, v);
+    sd_write_end(v);
     if (err != ESP_OK) {
         sd_error(req, err, v);
         return ESP_OK;

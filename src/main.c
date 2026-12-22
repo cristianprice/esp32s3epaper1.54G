@@ -21,6 +21,9 @@
 #include "sd_service.h"
 #include "ftp_server.h"
 #include "http_sim.h"
+#include "mcp_snmp.h"
+#include "snmp_agent.h"
+#include "snmp_api.h"
 #include "nvs_flash.h"
 #include "sensors.h"
 #include "sys_info.h"
@@ -216,6 +219,10 @@ void app_main(void)
     mcp_server_set_call_hook(audio_on_mcp_call);
 
     ESP_ERROR_CHECK(net_services_init());
+    err = snmp_agent_init();  // NVS load, snmpEngineBoots++ (writes NVS: internal app_main stack)
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "SNMP agent init: %s", esp_err_to_name(err));
+    }
     const bool force_ap = boot_held_at_start();
     ESP_ERROR_CHECK(wifi_manager_start(force_ap, on_wifi, NULL));
     err = net_services_start();
@@ -231,6 +238,8 @@ void app_main(void)
     ESP_ERROR_CHECK(mcp_tools_register_core());
     ESP_ERROR_CHECK(mcp_tools_register_sd());
     ESP_ERROR_CHECK(mcp_tools_register_display());
+    ESP_ERROR_CHECK(device_api_register_snmp_rest());
+    ESP_ERROR_CHECK(mcp_tools_register_snmp());
     ESP_ERROR_CHECK(mcp_tools_register_http_sim());
     ESP_ERROR_CHECK(mcp_server_register_http());
     ESP_ERROR_CHECK(http_server_start());
@@ -238,6 +247,12 @@ void app_main(void)
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "FTP server: %s", esp_err_to_name(err));
     }
+    api_snmp_start();          // SNMP simulator, dataset resolver, SD hooks (before the agent starts)
+    err = snmp_agent_start();  // UDP 161, after Wi-Fi, SD, sensors, FTP and display have started
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "SNMP agent: %s", esp_err_to_name(err));
+    }
+
     ESP_ERROR_CHECK(board_buttons_start(on_button));
     boot_reset_watch();
     http_sim_start_when_online();

@@ -1,0 +1,47 @@
+/* SNMP tab and the SNMP part of the Simulation tab. Built on the shared primitives in
+   app.css (.row, .stack, .actions, --ctl-h, card columns via main[data-tab=snmp]).
+   Classes of our own: .field, .list/.list-row, .badge, .sub, .mono. */
+/* Fields: the label text above its control (label wraps a single control; .field a .row) */
+.snmp label:not(.check), .snmp .field { display: flex; flex-direction: column; gap: 3px; min-width: 0;
+                                        font-size: 13px; color: var(--muted); }
+.snmp .field > .lbl { font-size: 13px; color: var(--muted); }
+.snmp .row > label:has(> input[type=number]) { flex: 0 0 auto; }
+.snmp input[type=number] { width: 96px; flex: none; }
+.snmp input[type=text], .snmp input[type=password], .snmp input[type=number], .snmp select,
+.snmp button { height: var(--ctl-h); padding-top: 0; padding-bottom: 0; font-size: 14px; }
+.snmp button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; white-space: nowrap; flex: none; }
+.snmp .acts button { height: calc(var(--ctl-h) - 8px); }
+.snmp label.check { min-height: var(--ctl-h); }
+.list { display: flex; flex-direction: column; min-width: 0; }
+.list-row { display: grid; grid-template-columns: var(--cols); gap: 8px; align-items: center; padding: 6px 0;
+            border-bottom: 1px solid var(--line); font-size: 14px; min-width: 0; }
+.list-row > * { min-width: 0; }
+.list-row > .acts { justify-content: flex-end; }
+.list-row.head { color: var(--muted); font-size: 12px; padding-top: 0; }
+.list-row.edited { background: color-mix(in srgb, var(--accent2) 8%, transparent); }
+.ell { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; }
+.wrap { overflow-wrap: anywhere; }
+.badge { display: inline-flex; align-items: center; height: 20px; padding: 0 7px; border-radius: 10px; font-size: 11px;
+         border: 1px solid var(--line); color: var(--muted); white-space: nowrap; }
+.badge.ok { color: var(--ok); border-color: var(--ok); }
+.badge.warn { color: var(--warn); border-color: var(--warn); }
+.badge.err { color: var(--err); border-color: var(--err); }
+.sub { border: 1px solid var(--line); border-radius: 8px; padding: 10px; }
+.snmp-users { --cols: minmax(0, 1.3fr) minmax(0, 1fr) minmax(0, .7fr) minmax(0, 1fr) 217px; }
+.snmp-ents { --cols: 35px minmax(0, 1.4fr) minmax(0, 1fr) minmax(0, 1fr); }
+.snmp-vbs { --cols: minmax(0, 2fr) minmax(0, 1fr) minmax(0, 1.5fr) 91px; }
+.snmp-res { --cols: minmax(0, 1.5fr) minmax(0, .8fr) minmax(0, .7fr) minmax(0, 2fr); }
+.sim-ds { --cols: minmax(0, 1.6fr) 70px 70px minmax(0, 1fr) 56px 49px 49px 133px; }
+.sim-oids { --cols: minmax(0, 1.4fr) minmax(0, .7fr) minmax(0, 2fr) 133px; }
+.sim-msgs { --cols: 56px 70px minmax(0, 1fr); }
+@media (max-width: 640px) {
+  .snmp-users { --cols: minmax(0, 1fr) minmax(0, 1fr); }
+  .snmp-ents { --cols: 28px minmax(0, 1fr) minmax(0, 1fr); }
+  .sim-ds { --cols: minmax(0, 1fr) minmax(0, 1fr); }
+  .sim-oids { --cols: minmax(0, 1fr) minmax(0, 1fr); }
+  .snmp-users > .list-row > .acts, .sim-ds > .list-row > .acts, .sim-oids > .list-row > .acts { grid-column: 1 / -1; }
+  .snmp-res { --cols: minmax(0, 1fr) minmax(0, 1fr); }
+  .snmp-vbs { --cols: minmax(0, 1fr) minmax(0, 1fr); }
+  .opt { display: none; }
+}
