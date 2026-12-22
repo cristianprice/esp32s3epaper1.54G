@@ -6,6 +6,18 @@ Branch `int/snmp`, cut from `main` at `d1609ea`. It contains:
 
 It was built only, never flashed.
 
+**Main is already merged in.** `origin/main` at `db72f07` (phases 0-9, http_sim, audio) was
+merged into this branch (`505fa87`, conflicts resolved as listed in section 2a). While main stays
+at `db72f07`, merging `int/snmp` into main is a **fast-forward** (`git merge --ff-only int/snmp`,
+or `--no-ff` for a merge commit without conflicts). After the merge:
+1. `rm -f sdkconfig.esp32s3epaper154g` and do a **full clean build** (`rm -rf .pio`): `MIB2_STATS`
+   changes `struct netif`.
+2. Flash, then run section 5 in order: **`07_sd_row.sh` before the dataset tests**, and
+   **`06_ifindex_wifi.sh` part A only** (no `AP=1`).
+3. Look at the SNMP and Simulation tabs at about 1280 px and 400 px: the SNMP card layout changed
+   in the merge (main's `main[data-tab=snmp]` columns instead of the branch's `.masonry`) and has
+   not been looked at since.
+
 ## 1. What is wired
 
 | Area | Where | Notes |
@@ -35,7 +47,7 @@ It was built only, never flashed.
 - `sd_service_on_event()` maps SD insert/remove to `snmp_sim_set_storage_available()`.
 - `snmp_agent_set_app_hooks()`:
   - `image_path` comes from `display_svc_get_image()`;
-  - `audio_state` returns 0, which ssAudioState reports as `unknown(1)`.
+  - `audio_state` maps `audio_svc_get_state()` mode to ssAudioState (see "Audio" below).
 
 **Upload protocol (`sd_service/sd_hooks.c` plus a few lines in `sd_service.c`):**
 - `sd_service_set_write_hook("/snmp", ...)` makes these calls run the hooks:
@@ -52,58 +64,56 @@ It was built only, never flashed.
 - FTP STOR/APPE/DELE/RNFR+RNTO, REST PUT/DELETE/move and MCP `sd_write`/`sd_delete`/`sd_move`
   are all covered with no change to their code.
 
-### Audio (for `int/audio`)
+### Audio (wired after merging main)
 
-`hook_audio_state()` in `device_api/snmp_api.c` returns 0. When `audio_svc` is merged, make it
-return the audio service state:
-
-| Value | State |
-|---|---|
-| 1 | idle |
-| 2 | recording |
-| 3 | playing |
-| 4 | paused |
-
-That is one function body plus `audio_svc` in `device_api`'s `PRIV_REQUIRES`. Nothing else
-changes.
-
-The audio service may also want an SD event listener. `sd_service` has 4 slots, and 3 are
-taken after this merge: `http_sim`, `snmp_agent` and the simulator glue. The glue logs a
-warning if none is left.
+- `hook_audio_state()` in `device_api/snmp_api.c` calls `audio_svc_get_state()` and returns
+  1 idle, 2 recording, 3 playing, 4 paused; the agent reports `ssAudioState` as that + 1
+  (`idle(2) recording(3) playing(4) paused(5)`). Live listen without a recording (`monitoring`)
+  reports idle. Only the mode is exposed: the hook returns an int and the private MIB has only
+  `ssAudioState` (no file or elapsed time objects). The 0.6 KB state copy is a one-time PSRAM
+  allocation, because the first poll runs on app_main's 4 KB stack. Before `audio_svc` has
+  started, the state reads idle.
+- **trap_sent alert** (`AUDIO_ALERT_TRAP_SENT`, audio INTEGRATION.md): `POST /api/snmp/trap`
+  (`snmp_api.c`) and MCP `snmp_send_trap` (`mcp_snmp.c`) call `audio_svc_alert()` once per
+  request when at least one receiver got the notification (`"sent" > 0`). It never blocks, and it
+  is silent while recording or monitoring, or when the alert is disabled. The default mask `0xfe`
+  enables it.
+- **SD event listeners:** `sd_service` has 8 slots (main `74dce80`). After the merge 5 are used:
+  `http_sim`, `audio_svc`, `main.c` (SD beeps), `snmp_agent` and the simulator glue.
 
 ## 2. Web UI and merging with main
 
 - **SNMP tab:** `70_snmp.js`, built from the helpers in `64_snmp_common.js`.
-  - Cards: Agent, System, SNMPv3 engine, Interfaces (in a `.masonry` block), v3 users, Entities, Send trap, Counters.
+  - Cards: Agent, System, SNMPv3 engine, Interfaces, v3 users, Entities, Send trap, Counters,
+    appended straight to `main`. They flow in main's CSS columns: `main[data-tab=snmp]` is in
+    the 3-column selector in `app.css` (2 below 900 px, 1 below 560 px), like Status and Audio.
+    The last four cards are `.wide` (span all columns).
   - Labels sit above controls. A control and its button share one `.row`. Number inputs are
     96 px wide. Lists use grid columns with `px` widths, so header and rows line up.
 - **Simulation tab, SNMP section:** `65_sim_snmp.js`.
   - It registers `App.simSection({id: "snmp", order: 10, title: "SNMP datasets"})`, the same
     contract as main's `60_sim.js`.
-  - If `App.simSection` or the `sim` tab is missing (as on this branch), it defines the same
-    frame itself. After the merge, main's `60_sim.js` wins and this file only adds its section.
-- **`90_later.js`:** this branch removes the `sim` and `snmp` placeholders.
-  - Main replaced the `sim` line with an `App.simSection({id: "snmp", ...})` placeholder.
-  - **On merge, delete that placeholder and the `laterTab("snmp", ...)` line.** 90 sorts after
-    65 and 70, so otherwise it replaces the real section and tab. The conflict is in this file
-    only; keep just the audio line (or nothing, once `int/audio` is in).
-- **CSS:** `build_web.py` now appends `web/css/*.css` to `app.css`. `70_snmp.css` defines the
-  primitives this tree lacked, scoped under `.snmp` where possible:
-  - `--ctl-h`, `--gap`, `--gap-lg`, `[hidden]`, `.stack`, `.actions`, `.masonry` (3/2/1
-    columns at 900 and 560 px, `break-inside: avoid`), label-above-control, and
-    `h3.sect` (copied from main).
-
-  Once main's shared versions are in `app.css`, drop the duplicates. If main names the masonry
-  container something other than `.masonry`, rename it in `70_snmp.js`.
+  - Its fallback frame (when `App.simSection` or the `sim` tab is missing) is now unused:
+    main's `60_sim.js` defines both.
+- **`90_later.js`:** resolved in the merge. Main's `App.simSection({id: "snmp"})` placeholder
+  and the `laterTab("snmp")` line are gone, and so is the audio placeholder (main has
+  `50_audio.js`). The file is now only its header comment.
+- **CSS:** main's shared primitives in `app.css` won. `70_snmp.css` lost its copies of
+  `--ctl-h`/`--gap`/`--gap-lg`, `[hidden]`, `h3.sect`, `.masonry`, `.stack`, `.actions` and the
+  `.snmp .row` rules that duplicated main's `.row`. It keeps only its own classes (`.field`,
+  `.list`/`.list-row`, `.badge`, `.sub`, `.mono`, `.ell`, `.wrap`, `.opt`, column templates);
+  none of them exists in `app.css` or `50_audio.css`. `build_web.py` is main's version (same
+  `web/css/*.css` bundling).
 - **Checked against a mock of the REST API** in Chrome at 1280 px and 400 px (in an iframe), and
   at 800 px:
   - no horizontal scroll (only the scrollable tab bar overflows);
   - no console errors;
   - list columns aligned.
 
-  On the device, look again at both tabs at both widths.
+  That check was before the merge. **On the device, look again at both tabs at both widths:**
+  the card flow now comes from main's columns.
 
-## 2a. Shared files touched (lines vs `d1609ea`, from `git diff --stat`)
+## 2a. Shared files touched (lines vs `d1609ea`, from `git diff --stat`, before the merge of main)
 
 | File | Change |
 |---|---|
@@ -125,27 +135,38 @@ warning if none is left.
 `device_api.h`, `mcp_tools.h`, `rest.c` and `mcp_tools.c` are untouched: the new functions
 are in new headers, so they don't collide with main's http_sim edits.
 
-Expected conflicts:
-- `src/main.c`: the include block and the registration block. Keep both sides. Main's
-  `http_sim_start_when_online()` stays last; the SNMP start block is before it.
-- `src/CMakeLists.txt`: the REQUIRES line (`http_sim` and `snmp_agent`).
-- `sdkconfig.defaults`: both sides append at the end.
-- `README.md`.
-- `90_later.js`: see section 2.
+**Merge of main (`505fa87`): conflicts and how they were resolved**
+
+| File | Resolution |
+|---|---|
+| `components/web_ui/web/js/90_later.js` | Main's SNMP sim-section and SNMP tab placeholders removed (see section 2) |
+| `components/web_ui/web/css/70_snmp.css`, `app.css`, `70_snmp.js` | Not textual conflicts. Duplicates dropped, `snmp` added to main's 3-column selector, `.masonry` wrapper removed |
+| `tools/build_web.py` | Main's line (same logic, different comment) |
+| `src/CMakeLists.txt`, `device_api/CMakeLists.txt`, `mcp_tools/CMakeLists.txt` | Union of SRCS and REQUIRES (`http_sim`, `audio_svc`, `lwip`, `snmp_agent`, `snmp_sim`) |
+| `src/main.c` | Includes from both sides. Order: `audio_svc_start()` right after `sd_service_start()`, then `snmp_agent_init()` after `net_services_init()`; SNMP REST/MCP registration after `mcp_tools_register_http_sim()`; `api_snmp_start()` + `snmp_agent_start()` after `ftp_server_start()`, before buttons and `http_sim_start_when_online()`. Main's `on_wifi` first-boot-beep logic kept |
+| `sdkconfig.defaults` | Union: `CONFIG_ESP_HTTPS_SERVER_ENABLE` (main), then `CONFIG_LWIP_STATS`, `CONFIG_MBEDTLS_DES_C` |
+| `README.md` | Both sides: status rows, web-tab text (SNMP and Simulation sections), the SNMP and HTTP(S) simulator sections, components, Changes. Socket table: main's measured rows plus SNMP = 30 of 32 |
+| `sd_service` | Auto-merged: main's `LISTENERS_MAX` 8 and the branch's write hooks |
 
 ## 3. Build
 
-| | `d1609ea` | `int/snmp` | Delta |
+After the merge of main (`d07af16`; the later commits change only tests and docs). The baseline is
+`db72f07` built from a `git archive` copy with the same toolchain.
+
+| | `db72f07` (main) | `int/snmp` | Delta |
 |---|---|---|---|
-| Image (`esp_idf_size`) | 1,389,909 B | 1,555,121 B | +165,212 B |
-| DIRAM static (`.data` + `.bss`) | 53,800 B | 57,848 B | +4,048 B (`.bss` +2,560, `.data` +1,488) |
-| DIRAM total incl. `.text` | 132,355 B | 136,403 B | +4,048 B |
+| Image (`esp_idf_size`) | 1,661,957 B | 1,822,353 B | +160,396 B |
+| DIRAM static (`.data` + `.bss`) | 59,352 B | 63,408 B | +4,056 B (`.bss` +2,568, `.data` +1,488) |
+| DIRAM total incl. `.text` | 139,335 B | 143,391 B | +4,056 B |
 | IRAM | 16,384 (full) | 16,384 | 0 |
+| Flash code / data | 1,225,174 / 314,728 B | 1,338,010 / 360,800 B | +112,836 / +46,072 B |
+
+Before the merge, against `d1609ea`: image +165,212 B, DIRAM static +4,048 B.
 
 - **Clean build:** `rm -rf .pio sdkconfig.esp32s3epaper154g; pio run`, with **0 warnings**
   in the whole log.
-- **Flash:** 1,142,706 B code and 291,496 B data. Part of the flash growth is the web app,
-  which went from 14.8 KB to 25.1 KB gzipped.
+  Done again after the merge (`.pio` and `sdkconfig.esp32s3epaper154g` deleted): 0 warnings;
+  the `db72f07` baseline build also has 0.
 
 ## 4. Memory, tasks, sockets (estimates; measure on the board)
 
@@ -191,7 +212,8 @@ Check `heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL)` and the stack high-
 
 **Sockets:** SNMP uses one UDP netconn on 161 (a raw PCB, not a socket), plus one BSD UDP socket
 only during a `send_trap` call (calls are serialized). The README budget already has 2 for
-SNMP: 16 in use + 10 for http_sim + 2 = **28 of 32**. It fits.
+SNMP: main's socket table after http_sim is 28 of 32 at most (measured 23), + 2 for SNMP =
+**30 of 32**. It fits.
 
 **SD file handles:** `snmp_sim` uses up to 4 dataset files, plus 1 for the builder and 1 for a
 save. That is 6 of the 12 that `SD_MAX_FILES` allows in total. These handles are stdio
@@ -216,12 +238,13 @@ REBOOT=1 ./04_readonly.sh  # snmpset -> notWritable (v2c, v3 ro and rw); snmp_se
 ./07_sd_row.sh         # run BEFORE the dataset tests (REST unmount/mount; MANUAL=1 for a real card pull):
                        # 18 -> 17 rows, entLastChangeTime moves, ssSdPresent false, row 7 back
 ./05_hc_counters.sh    # ~20 MB download: ifHCOutOctets.1 grows by >= that, ifInOctets.1 == HC mod 2^32
-./06_ifindex_wifi.sh   # station re-join (persist=false, wifi.txt): ifIndex/ifDescr stable, ifLastChange
-                       # moved, HC counters continuous. AP=1 adds station -> soft-AP -> USB reset (see risks)
-./08_traps.sh          # snmptrapd on :16162 from /tmp/sa/x: v2c trap, v2c inform (acked), v3 trap with
+./06_ifindex_wifi.sh   # PART A ONLY (do not set AP=1): station re-join (persist=false, wifi.txt):
+                       # ifIndex/ifDescr stable, ifLastChange moved, HC counters continuous.
+                       # AP=1 (station -> soft-AP) does not come back without a USB reset (see risks)
+./08_traps.sh          # snmptrapd on :16162 from ~/epd_tools/snmp/sa/x: v2c trap, v2c inform (acked), v3 trap with
                        # agent user, v3 inform SHA/AES (acked), timeout with 4 attempts, 25 receivers
                        # paced (traps_paced grows), REST trap in the worker, varbinds decoded in the log
-./09_datasets.sh       # FTP-copies /tmp/snmp_sim_realdata/* to /sdcard/snmp, waits for "ready",
+./09_datasets.sh       # FTP-copies ~/epd_tools/snmp/realdata/* to /sdcard/snmp, waits for "ready",
                        # snmpbulkwalk -c <name> each one and diffs it with the source (ds_compare.py);
                        # snmptable through a dataset; public = real agent; unknown community times out;
                        # public.snmprec flagged
@@ -258,21 +281,27 @@ REBOOT=1 ./04_readonly.sh  # snmpset -> notWritable (v2c, v3 ro and rw); snmp_se
   - The SNMP tab and the Simulation tab at about 1280 px and 400 px. Check alignment, that
     there is no horizontal scroll, and that the console shows no errors.
   - Upload a `.snmprec` from the Simulation tab, browse it, edit a value, and save.
+- **What the user must listen to:** the `trap_sent` alert is on by default (`alerts 0xfe` in the
+  boot log). During `08_traps.sh` the speaker gives one short 1.5 kHz beep per trap or inform
+  request with at least one receiver reached. The all-timeout case (`inform-dead`) must stay
+  silent. No beep while a recording or live listen is running.
+- **`ssAudioState`:** `snmpget -v2c -c public $D EPAPER154G-MIB::ssAudioState.0` gives `idle(2)`.
+  It gives `playing(4)` while `POST /api/audio/play` plays a file and `recording(3)` while
+  recording (it is sampled once a second).
 
-### Host tools (recreate if `/tmp` was cleared)
+### Host tools (in `~/epd_tools/snmp`, outside `/tmp`, so they survive reboots)
 
-- **snmptrapd:**
+Installed on 192.168.1.247, and `env.sh` points there (`TOOLS=${TOOLS:-$HOME/epd_tools/snmp}`):
 
-  ```sh
-  mkdir -p /tmp/sa && cd /tmp/sa
-  apt download snmptrapd libnetsnmptrapd40t64
-  for f in *.deb; do dpkg -x $f x; done
-  ```
+| Path | What |
+|---|---|
+| `~/epd_tools/snmp/sa/x/usr/sbin/snmptrapd` | net-snmp 5.9.4 snmptrapd, unpacked without root (`apt download snmptrapd libnetsnmptrapd40t64`, `dpkg -x`). `08_traps.sh` sets `LD_LIBRARY_PATH=$X/usr/lib/x86_64-linux-gnu` itself (`SAX=` or `SNMPTRAPD=` override) |
+| `~/epd_tools/snmp/snmpvenv` | venv with `snmpsim-lextudio` (source of the recordings, and the snmpsim responder) |
+| `~/epd_tools/snmp/realdata` | The five recordings: `linux-full-walk`, `winxp-full-walk`, `eaton-9PX-partial-walk` (`.snmprec`), `linux-netsnmp.walk`, `winxp-netsnmp.walk`. Used by `09`-`12` (`REAL=` override) and by `make -C test/host/snmp_sim test` |
+| `~/epd_tools/snmp/setup.sh` | Recreates all three (not in git) |
 
-  `08_traps.sh` sets `LD_LIBRARY_PATH` itself. It needs UDP 16162 reachable on the host
-  (`sudo ufw status`).
-- **Recordings:** the venv and the copy commands are in the header of `09_datasets.sh`
-  (`/tmp/snmpvenv` with `snmpsim-lextudio`, then `/tmp/snmp_sim_realdata`).
+- `08_traps.sh` needs UDP 16162 reachable on the host (`sudo ufw status`).
+- Host trap tests: `cd test/host/snmp_agent && make test && SNMPTRAPD=~/epd_tools/snmp/sa/x/usr/sbin/snmptrapd LD_LIBRARY_PATH=~/epd_tools/snmp/sa/x/usr/lib/x86_64-linux-gnu make tools`.
 - **MIBs:** `~/workspace/snmp_mibs_files/MIBS/*` plus the repo `docs/` (set by `env.sh`).
 - **Wi-Fi password:** read from `~/epd_tools/wifi.txt` by `mcp.py` at run time. It is never
   printed.
@@ -317,8 +346,8 @@ REBOOT=1 ./04_readonly.sh  # snmpset -> notWritable (v2c, v3 ro and rw); snmp_se
   - New datasets therefore appear a moment after the upload ends, not synchronously.
   - A held dataset (upload in progress) is no longer dropped when its file is briefly missing,
     as between REST PUT's remove and rename.
-  - Host tests (`test/host/snmp_sim`) were **not** re-run after this change, by instruction.
-    Run `make test` there once.
+  - Host tests re-run after the merge of main: `make -C test/host/snmp_sim test` with the real
+    recordings, 29,111 checks and 0 failures (the 5 recordings walk back byte-identical).
 - **MCP `snmp_send_trap` runs inline** in the httpd or mcp task and blocks the MCP lock for up
   to receivers × (retries + 1) × timeout. REST does not.
 - **The FATFS overwrite window.** An FTP STOR over a dataset holds it for the whole upload: no

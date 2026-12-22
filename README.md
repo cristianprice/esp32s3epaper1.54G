@@ -408,7 +408,7 @@ station `wlan0`, 2 = soft-AP `ap0`, 64-bit counters), ENTITY-MIB (the board's ha
 card row only while a card is mounted), ENTITY-SENSOR-MIB (temperature, humidity, battery
 voltage, RSSI), and the private `EPAPER154G-MIB` (`docs/EPAPER154G-MIB.txt`, enterprise 99999,
 configurable). Traps and informs are sent only on request (`snmp_send_trap`,
-`POST /api/snmp/trap`). v3 passwords are write-only: only keys localized to the engine ID are
+`POST /api/snmp/trap`; each one that reaches a receiver plays the `trap_sent` alert beep). v3 passwords are write-only: only keys localized to the engine ID are
 stored; changing the engine ID flags users `needs_password`. `snmpEngineBoots` counts boots.
 
 ```sh
@@ -1026,3 +1026,7 @@ when the table has no `ota_0` partition.
   `/snmp` follow the simulator's upload protocol); REST `/api/snmp*` (trap sends in an async
   worker) and `/api/sim/snmp*`; 16 MCP tools; SNMP tab and the SNMP section of the Simulation
   tab; `build_web.py` bundles `web/css/*.css`.
+- **Phases 10 and 11: merged with main (audio, HTTP(S) simulator)**: the SNMP tab uses the
+  shared `app.css` card columns (3 like Status and Audio) and primitives; `ssAudioState` reports
+  the audio service (idle, recording, playing, paused); a trap or inform that reached a receiver
+  plays the `trap_sent` alert beep (REST and MCP). Host test tools moved to `~/epd_tools/snmp`.
