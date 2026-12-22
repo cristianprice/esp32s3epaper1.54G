@@ -5,8 +5,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/queue.h"
@@ -17,6 +19,9 @@
 static const char *TAG = "http";
 
 #define RECV_TIMEOUT_RETRIES 5
+// Whole-body deadline (slow-drip clients): BODY_TIME_BASE_S plus 1 s per BODY_MIN_RATE bytes.
+#define BODY_TIME_BASE_S     30
+#define BODY_MIN_RATE        2048
 
 static httpd_handle_t s_server;
 static httpd_uri_t s_pending[HTTP_SERVER_MAX_ROUTES];
@@ -167,10 +172,18 @@ esp_err_t http_recv_body(httpd_req_t *req, size_t max, char **out, size_t *len)
     }
     size_t got = 0;
     int timeouts = 0;
+    const int64_t deadline = esp_timer_get_time() + ((int64_t)BODY_TIME_BASE_S + (int64_t)(n / BODY_MIN_RATE)) * 1000000;
     while (got < n) {
         int r = httpd_req_recv(req, buf + got, n - got);
         if (r == HTTPD_SOCK_ERR_TIMEOUT && ++timeouts <= RECV_TIMEOUT_RETRIES) {
             continue;
+        }
+        if (r > 0 && esp_timer_get_time() > deadline) {
+            http_psram_free(buf);
+            ESP_LOGW(TAG, "%s: body too slow (%u/%u B), closing", req->uri, (unsigned)got, (unsigned)n);
+            // httpd would drain the rest of the body in its own task: cut the connection instead.
+            shutdown(httpd_req_to_sockfd(req), SHUT_RDWR);
+            return ESP_FAIL;
         }
         if (r <= 0) {
             http_psram_free(buf);

@@ -22,6 +22,7 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <sys/socket.h>
 #include "esp_http_server.h"
 #include "esp_log.h"
 #include "esp_random.h"
@@ -40,6 +41,9 @@ static const char *TAG = "mcp_http";
 #define INFLIGHT_BUDGET ((size_t)CONFIG_MCP_MAX_INFLIGHT_KB * 1024)
 #define INLINE_MAX      ((size_t)CONFIG_MCP_INLINE_MAX_KB * 1024)
 #define RECV_TIMEOUT_RETRIES 5
+/* Whole-body deadline (slow-drip clients): BODY_TIME_BASE_S plus 1 s per BODY_MIN_RATE bytes. */
+#define BODY_TIME_BASE_S     30
+#define BODY_MIN_RATE        2048
 #define EXEC_BUSY       ((size_t)-1)
 #define DRAIN_MAX       ((size_t)4 * 1024 * 1024)   // refused bodies up to this are read and dropped
 #define DRAIN_CHUNK     ((size_t)16 * 1024)
@@ -152,10 +156,17 @@ static esp_err_t recv_body(httpd_req_t *req, char *buf, size_t len)
 {
     size_t got = 0;
     int timeouts = 0;
+    const int64_t deadline = esp_timer_get_time() + ((int64_t)BODY_TIME_BASE_S + (int64_t)(len / BODY_MIN_RATE)) * 1000000;
     while (got < len) {
         int n = httpd_req_recv(req, buf + got, len - got);
         if (n == HTTPD_SOCK_ERR_TIMEOUT && ++timeouts <= RECV_TIMEOUT_RETRIES) {
             continue;
+        }
+        if (n > 0 && esp_timer_get_time() > deadline) {
+            ESP_LOGW(TAG, "body too slow (%u/%u B), closing", (unsigned)got, (unsigned)len);
+            /* httpd would drain the rest of the body in its own task: cut the connection instead. */
+            shutdown(httpd_req_to_sockfd(req), SHUT_RDWR);
+            return ESP_FAIL;
         }
         if (n <= 0) {
             ESP_LOGW(TAG, "recv failed at %u/%u B (%d)", (unsigned)got, (unsigned)len, n);
