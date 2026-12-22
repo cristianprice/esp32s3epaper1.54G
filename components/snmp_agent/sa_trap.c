@@ -639,7 +639,7 @@ static bool get_cred(const snmp_agent_trap_receiver_t *rc, cred_t *c, char *err,
         }
         sa_lock();
         const sa_user_t *u = sa_user_find(rc->user);
-        bool ok = u && sa_user_usable(u);
+        bool ok = u && sa_user_keys_ok(u);   /* outbound only: no usmUserTable limit */
         if (ok) {
             c->auth = u->auth;
             c->priv = u->priv;

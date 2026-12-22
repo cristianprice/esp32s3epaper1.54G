@@ -176,7 +176,12 @@ void sa_engine_id_auto(uint32_t pen, const uint8_t mac[6], uint8_t out[12], uint
 bool sa_engine_id_from_hex(const char *hex, uint8_t *out, uint8_t *len);
 void sa_hex(const uint8_t *p, size_t n, char *out);   /* out: 2n + 1 */
 const sa_user_t *sa_user_find(const char *name);       /* lock held */
-bool sa_user_usable(const sa_user_t *u);                /* keys match the engine ID */
+bool sa_user_keys_ok(const sa_user_t *u);               /* keys match the engine ID */
+/* engine ID + name fit lwIP's usmUserTable index (SNMP_AGENT_USM_INDEX_MAX) */
+bool sa_user_name_fits(size_t name_len, size_t eid_len);
+/* Visible to lwIP (and so able to authenticate): keys match and the name fits. Every lwIP USM
+ * callback goes through this one check. */
+bool sa_user_usable(const sa_user_t *u);
 /* Alias changes of one request (NULL = keep). */
 typedef struct {
     const char *if_alias[SNMP_AGENT_IF_COUNT];

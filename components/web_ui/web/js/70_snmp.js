@@ -156,7 +156,8 @@ App.tab({
         el("span", { class: "opt" }, "Access"), el("span", { class: "opt" }, "View"), el("span", {}, ""));
       const rows = S.users.map(u => el("div", { class: "list-row" },
         el("span", { class: "ell", title: u.name }, u.name),
-        u.needs_password ? el("span", {}, el("span", { class: "badge warn", title: "keys belong to another engine ID: set new passwords" }, "needs password"))
+        u.name_too_long ? el("span", {}, el("span", { class: "badge warn", title: "engine ID + name longer than 30 bytes: disabled; remove it and add a shorter name" }, "name too long"))
+        : u.needs_password ? el("span", {}, el("span", { class: "badge warn", title: "keys belong to another engine ID: set new passwords" }, "needs password"))
           : el("span", { class: "ell" }, `${level(u)}`, el("span", { class: "muted" },
             u.auth !== "none" ? ` ${u.auth.toUpperCase()}${u.priv !== "none" ? "/" + u.priv.toUpperCase() : ""}` : "")),
         el("span", { class: "opt" }, u.access),

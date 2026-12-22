@@ -200,6 +200,7 @@ cJSON *snmp_agent_json_users(void)
         cJSON_AddStringToObject(o, "access", u[i].rw ? "rw" : "ro");
         cJSON_AddStringToObject(o, "view", u[i].view);
         cJSON_AddBoolToObject(o, "needs_password", u[i].needs_password);
+        cJSON_AddBoolToObject(o, "name_too_long", u[i].name_too_long);
         cJSON_AddItemToArray(a, o);
     }
     return a;

@@ -1,6 +1,7 @@
 /* Agent configuration (NVS namespace "snmp"), engine ID and boots, v3 users with localized
  * keys, ifAlias and entity aliases. Portable: storage goes through sa_kv_*. */
 #include <ctype.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -61,6 +62,16 @@ static void set_msg(char *msg, size_t n, const char *text)
 {
     if (msg && n) {
         snprintf(msg, n, "%s", text);
+    }
+}
+
+__attribute__((format(printf, 3, 4))) static void set_msgf(char *msg, size_t n, const char *fmt, ...)
+{
+    if (msg && n) {
+        va_list ap;
+        va_start(ap, fmt);
+        vsnprintf(msg, n, fmt, ap);
+        va_end(ap);
     }
 }
 
@@ -181,12 +192,25 @@ const sa_user_t *sa_user_find(const char *name)
     return NULL;
 }
 
-bool sa_user_usable(const sa_user_t *u)
+bool sa_user_keys_ok(const sa_user_t *u)
 {
     if (u->auth == SNMP_AGENT_AUTH_NONE) {
         return true;   /* no keys */
     }
     return u->key_eid_len == g_sa.eid_len && !memcmp(u->key_eid, g_sa.eid, g_sa.eid_len);
+}
+
+bool sa_user_name_fits(size_t name_len, size_t eid_len)
+{
+    return name_len >= 1 && name_len + eid_len <= SNMP_AGENT_USM_INDEX_MAX;
+}
+
+bool sa_user_usable(const sa_user_t *u)
+{
+    /* Security (H6): a longer name would overflow lwIP's usmUserTable walk on any read of
+     * 1.3.6.1.6.3.15.1.2.2. Users stored before this limit, or made too long by a later
+     * engine ID change, stay stored but disabled (name_too_long). */
+    return sa_user_keys_ok(u) && sa_user_name_fits(strnlen(u->name, sizeof(u->name)), g_sa.eid_len);
 }
 
 /* ------------------------------------------------------------------ persistence */
@@ -318,6 +342,26 @@ static esp_err_t check_cfg(const snmp_agent_config_t *cfg, char *msg, size_t n)
     }
     if (cfg->engine_id_hex[0] && !sa_engine_id_from_hex(cfg->engine_id_hex, eid, &elen)) {
         set_msg(msg, n, "engine_id: 5..32 bytes as hex (not all 00 or FF), or empty for automatic");
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!cfg->engine_id_hex[0]) {
+        sa_engine_id_auto(0, g_sa.board.mac_sta, eid, &elen);   /* only the length matters here */
+    }
+    /* an engine ID change must leave room for every existing user name (H6) */
+    sa_lock();
+    const char *too_long = NULL;
+    for (int i = 0; i < SNMP_AGENT_MAX_USERS && !too_long; i++) {
+        const sa_user_t *u = &g_sa.users[i];
+        if (u->used && sa_user_name_fits(strnlen(u->name, sizeof(u->name)), g_sa.eid_len) &&
+            !sa_user_name_fits(strnlen(u->name, sizeof(u->name)), elen)) {
+            too_long = u->name;
+            set_msgf(msg, n, "engine_id: %u bytes leaves room for v3 user names of at most %d characters; "
+                     "rename or remove user '%s' first",
+                     (unsigned)elen, SNMP_AGENT_USM_INDEX_MAX - (int)elen, u->name);
+        }
+    }
+    sa_unlock();
+    if (too_long) {
         return ESP_ERR_INVALID_ARG;
     }
     if (!sa_validate_text(cfg->sys_name, SNMP_AGENT_SYS_STR_MAX, true) ||
@@ -538,7 +582,8 @@ static void user_out(const sa_user_t *u, snmp_agent_user_t *o)
     o->priv = (snmp_agent_priv_t)u->priv;
     o->rw = u->rw;
     copy(o->view, sizeof(o->view), u->view);
-    o->needs_password = !sa_user_usable(u);
+    o->needs_password = !sa_user_keys_ok(u);
+    o->name_too_long = !sa_user_name_fits(strnlen(u->name, sizeof(u->name)), g_sa.eid_len);
 }
 
 size_t snmp_agent_list_users(snmp_agent_user_t *out, size_t max)
@@ -580,6 +625,14 @@ static esp_err_t check_user(const snmp_agent_user_t *u, char *msg, size_t n)
         set_msg(msg, n, "name: 1..32 characters [A-Za-z0-9._-]");
         return ESP_ERR_INVALID_ARG;
     }
+    sa_lock();
+    uint8_t elen = g_sa.eid_len;
+    sa_unlock();
+    if (!sa_user_name_fits(strlen(u->name), elen)) {
+        set_msgf(msg, n, "name: at most %d characters with this %u-byte engine ID (engine ID + name <= %d bytes)",
+                 SNMP_AGENT_USM_INDEX_MAX - (int)elen, (unsigned)elen, SNMP_AGENT_USM_INDEX_MAX);
+        return ESP_ERR_INVALID_ARG;
+    }
     if (u->auth > SNMP_AGENT_AUTH_SHA || u->priv > SNMP_AGENT_PRIV_AES) {
         set_msg(msg, n, "auth must be none|md5|sha, priv none|des|aes");
         return ESP_ERR_INVALID_ARG;
@@ -599,9 +652,9 @@ static esp_err_t check_user(const snmp_agent_user_t *u, char *msg, size_t n)
 static esp_err_t make_user(const snmp_agent_user_t *u, const char *ap, const char *pp, const sa_user_t *old,
                            sa_user_t *out, char *msg, size_t n)
 {
-    bool keep_auth = (!ap || !*ap) && old && old->auth == u->auth && sa_user_usable(old);
+    bool keep_auth = (!ap || !*ap) && old && old->auth == u->auth && sa_user_keys_ok(old);
     /* the privacy key depends on the priv password and the auth hash, not on the auth password */
-    bool keep_priv = (!pp || !*pp) && old && old->priv == u->priv && old->auth == u->auth && sa_user_usable(old);
+    bool keep_priv = (!pp || !*pp) && old && old->priv == u->priv && old->auth == u->auth && sa_user_keys_ok(old);
     if (u->auth != SNMP_AGENT_AUTH_NONE && !keep_auth && !valid_pass(ap)) {
         set_msg(msg, n, "auth password: 8..64 characters");
         return ESP_ERR_INVALID_ARG;

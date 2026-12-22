@@ -277,7 +277,8 @@ static esp_err_t t_sim_configure(const cJSON *args, mcp_result_t *res)
     "\"alias\":{\"type\":\"string\",\"maxLength\":32},\"asset_id\":{\"type\":\"string\",\"maxLength\":32}}}}"
 
 #define USER_PROPS                                                                                                \
-    "\"name\":{\"type\":\"string\",\"maxLength\":32},"                                                            \
+    "\"name\":{\"type\":\"string\",\"maxLength\":32,\"description\":\"engine ID + name <= 30 bytes "              \
+    "(19 characters with the automatic engine ID)\"},"                                                            \
     "\"auth\":{\"type\":\"string\",\"enum\":[\"none\",\"md5\",\"sha\"]},"                                         \
     "\"priv\":{\"type\":\"string\",\"enum\":[\"none\",\"des\",\"aes\"],\"description\":\"needs auth\"},"          \
     "\"auth_pass\":{\"type\":\"string\",\"minLength\":8,\"maxLength\":64},"                                       \

@@ -53,6 +53,10 @@ extern "C" {
 #define SNMP_AGENT_ENT_ROWS        18     // entPhysicalIndex 1..18
 #define SNMP_AGENT_IF_COUNT        2      // ifIndex 1 = wlan0 (station), 2 = ap0 (soft-AP)
 #define SNMP_AGENT_ENGINE_ID_MAX   32
+// A v3 user name plus the engine ID may be at most this long (bytes). lwIP's usmUserTable walk
+// builds each row index in a 32-entry array (2 length arcs + engine ID + name), so a longer
+// pair would overflow its stack. With the automatic 11-byte engine ID: names up to 19 characters.
+#define SNMP_AGENT_USM_INDEX_MAX   30
 #define SNMP_AGENT_PASS_MIN        8
 #define SNMP_AGENT_PASS_MAX        64
 #define SNMP_AGENT_OID_STR_MAX     160
@@ -118,6 +122,8 @@ typedef struct {
     bool rw;                                       // only matters for writable datasets
     char view[SNMP_AGENT_NAME_MAX + 1];            // "device" (real MIBs) or a dataset name
     bool needs_password;                           // output only: keys belong to another engine ID
+    bool name_too_long;                            // output only: engine ID + name > SNMP_AGENT_USM_INDEX_MAX
+                                                   // bytes; the user is disabled until renamed
 } snmp_agent_user_t;
 
 size_t snmp_agent_list_users(snmp_agent_user_t *out, size_t max);

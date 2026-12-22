@@ -24,7 +24,8 @@ cJSON *snmp_agent_json_config(void);
 esp_err_t snmp_agent_json_set_config(const cJSON *in, char *msg, size_t msg_len);
 
 // [{"name","auth":"none|md5|sha","priv":"none|des|aes","level":"authPriv","access":"ro|rw",
-//   "view":"device|<dataset>","needs_password":false}]  (passwords are never returned)
+//   "view":"device|<dataset>","needs_password":false,"name_too_long":false}]  (passwords are never
+//   returned; name_too_long: engine ID + name > 30 bytes, the user is disabled)
 cJSON *snmp_agent_json_users(void);
 
 // {"name","auth","priv","auth_pass","priv_pass","access","view"}

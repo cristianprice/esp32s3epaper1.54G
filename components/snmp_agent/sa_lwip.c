@@ -403,7 +403,8 @@ err_t snmpv3_get_username(char *username, u8_t index)
     for (int i = 0; i < SNMP_AGENT_MAX_USERS; i++) {
         const sa_user_t *u = &g_sa.users[i];
         if (u->used && sa_user_usable(u) && k++ == index) {
-            strcpy(username, u->name);
+            /* lwIP's buffer is char username[32] (snmp_snmpv2_usm.c); usable names are shorter */
+            snprintf(username, 32, "%s", u->name);
             err = ERR_OK;
             break;
         }
