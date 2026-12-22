@@ -110,13 +110,17 @@ Every handler is a thin wrapper around `snmp_agent_json.h`, the same way `ftp_ap
 | `POST /api/snmp/users` | `{name,auth,priv,auth_pass,priv_pass,access,view}` | `snmp_agent_json_add_user()`; with `"update":true` use `snmp_agent_json_update_user()` |
 | `DELETE /api/snmp/users?name=` | | `snmp_agent_remove_user()` |
 | `GET /api/snmp/engine` | | `snmp_agent_json_engine()` |
-| `POST /api/snmp/trap` | same object as the MCP tool | `snmp_agent_json_send_trap()`; NULL means 400 + err |
+| `POST /api/snmp/trap` | same object as the MCP tool, plus `wait_ms` | `snmp_agent_json_trap_submit()` in an async worker: `ESP_OK` 200 (`state` done) or 202 (queued/running), `ESP_ERR_INVALID_ARG` 400, `ESP_ERR_INVALID_STATE` 503 |
+| `GET /api/snmp/trap?job=` | | `snmp_agent_json_trap_status()`; `ESP_ERR_NOT_FOUND` 404 |
 
 - A changed `engine_id`, or a changed `enterprise_oid` while the engine ID is automatic, flags
   every user with keys `needs_password`. The web UI should show that and ask for new passwords.
-- `POST /api/snmp/trap` blocks while informs wait: up to receivers × (retries + 1) × timeout.
-  It runs in the httpd task. Use the async worker for it, as the SD transfers do, if that
-  matters.
+- Traps run as jobs in the agent's `snmp_trap` task (audit H3): `snmp_agent_json_trap_submit()`
+  waits at most `wait_ms` (≤ 5 s), never longer, and the job is polled afterwards. One call is
+  capped at 60 s (`SNMP_AGENT_TRAP_CALL_MAX_MS`); no lock is held across inform waits.
+  `snmp_agent_json_send_trap()` stays as the synchronous form for host tools.
+- `snmp_agent_set_trap_done_hook()`: called in the `snmp_trap` task when a job ends (the
+  firmware plays the `trap_sent` beep from it).
 
 ## 5. MCP (`mcp_tools`, new `mcp_snmp.c` with `mcp_tools_register_snmp()`)
 
@@ -129,7 +133,8 @@ Every handler is a thin wrapper around `snmp_agent_json.h`, the same way `ftp_ap
 | `snmp_update_user` | `{name, ...}`; omitted fields are kept, omitted passwords keep the keys | `snmp_agent_json_update_user()` |
 | `snmp_remove_user` | `{name}` | `snmp_agent_remove_user()` |
 | `snmp_get_engine` | `{}` | `snmp_agent_json_engine()` plus `snmp_agent_json_counters()` |
-| `snmp_send_trap` | see the schema below | `snmp_agent_json_send_trap()`; NULL means `mcp_result_error(res, "%s", err)` |
+| `snmp_send_trap` | see the schema below, plus `wait_ms` (default 3000) | `snmp_agent_json_trap_submit()`; an error means `mcp_result_error(res, "%s", err)` |
+| `snmp_trap_status` | `{job}` | `snmp_agent_json_trap_status()` |
 
 `snmp_send_trap` input schema (the full contract is documented in `snmp_agent_json.h`):
 
@@ -273,8 +278,8 @@ Runtime allocations, PSRAM first:
 - **Sockets: 2 for SNMP.**
   - One UDP netconn on 161. It is a raw PCB and does not count against
     `CONFIG_LWIP_MAX_SOCKETS`.
-  - One BSD UDP socket, open only during a `send_trap` call. Calls are serialised, so there is
-    never more than one.
+  - One BSD UDP socket, open only during a `send_trap` call. REST and MCP calls run one at a
+    time in the `snmp_trap` task, so there is never more than one from them.
 - **CPU.**
   - The 1 s poll runs one `tcpip_api_call`, plus service getters.
   - Requests are answered from cached state. MIB callbacks never touch I2C or ADC.

@@ -408,7 +408,10 @@ station `wlan0`, 2 = soft-AP `ap0`, 64-bit counters), ENTITY-MIB (the board's ha
 card row only while a card is mounted), ENTITY-SENSOR-MIB (temperature, humidity, battery
 voltage, RSSI), and the private `EPAPER154G-MIB` (`docs/EPAPER154G-MIB.txt`, enterprise 99999,
 configurable). Traps and informs are sent only on request (`snmp_send_trap`,
-`POST /api/snmp/trap`; each one that reaches a receiver plays the `trap_sent` alert beep). v3 passwords are write-only: only keys localized to the engine ID are
+`POST /api/snmp/trap`). Each request runs as a trap job in the agent's `snmp_trap` task: the
+call waits at most 5 s (MCP: 3 s by default, `wait_ms` 0..5000) and then answers with the job,
+which you poll; at most 4 jobs are queued or running, and one job takes at most 60 s. A job
+that reached at least one receiver plays the `trap_sent` alert beep when it ends. v3 passwords are write-only: only keys localized to the engine ID are
 stored; changing the engine ID flags users `needs_password`. `snmpEngineBoots` counts boots.
 
 ```sh
@@ -421,21 +424,25 @@ snmpwalk -v3 -l authPriv -u ops -a SHA -A <auth pass> -x AES -X <priv pass> sims
 | Method and path | Purpose |
 |---|---|
 | `GET /api/snmp` | `{"config", "counters", "engine"}` |
-| `POST /api/snmp` | Partial config: `versions` (`v2c`, `v3`), `community`, `enterprise_oid`, `engine_id` (hex, `""` = automatic), `sys_name`, `sys_contact`, `sys_location`, `interfaces[{if_index, alias}]`, `entities[{index, alias, asset_id}]` |
+| `POST /api/snmp` | Partial config: `versions` (`v2c`, `v3`), `community`, `enterprise_oid`, `engine_id` (hex, `""` = automatic), `sys_name`, `sys_contact`, `sys_location`, `interfaces[{if_index, alias}]` (at most 2), `entities[{index, alias, asset_id}]` (at most 18). Saved to NVS only when something changed |
 | `GET /api/snmp/users` | v3 users: name, auth, priv, level, access, view, needs_password (never passwords) |
 | `POST /api/snmp/users` | Add `{"name","auth":"none\|md5\|sha","priv":"none\|des\|aes","auth_pass","priv_pass","access":"ro\|rw","view":"device\|<dataset>"}`; with `"update": true` change an existing user (omitted passwords keep the keys) |
 | `DELETE /api/snmp/users?name=` | Remove a user |
 | `GET /api/snmp/engine` | Engine ID, boots, engine time, max message size |
-| `POST /api/snmp/trap` | Send a trap or inform (same object as MCP `snmp_send_trap`); runs in an HTTP worker, so informs waiting for acks do not hold the web app |
+| `POST /api/snmp/trap` | Send a trap or inform (same object as MCP `snmp_send_trap`, plus optional `wait_ms` 0..5000, default 5000). `200` with the result and `"job", "state": "done"` when it finished within the wait; otherwise `202` with `{"job", "state": "queued\|running", "pending", "results"}` (unfinished receivers `"status": "pending"`); `503` when 4 jobs are queued or running |
+| `GET /api/snmp/trap?job=` | Poll a trap job: same object, `state` `queued`, `running`, `done` or `error`; `404` once it is gone (the last 8 finished jobs are kept) |
 
 MCP: `snmp_get_config`, `snmp_set_config`, `snmp_list_users`, `snmp_add_user`,
-`snmp_update_user`, `snmp_remove_user`, `snmp_get_engine`, `snmp_send_trap`.
+`snmp_update_user`, `snmp_remove_user`, `snmp_get_engine`, `snmp_send_trap`,
+`snmp_trap_status` (`{"job": <id>}`, poll a trap job).
 
 ```sh
 curl -d '{"name":"ops","auth":"sha","auth_pass":"authpass1","priv":"aes","priv_pass":"privpass1"}' \
   http://simstation-154g.local:8080/api/snmp/users
 curl -d '{"oid":"linkUp","varbinds":["ifOperStatus.1"],"receivers":[{"host":"192.168.1.10","version":"v2c","inform":true}]}' \
   http://simstation-154g.local:8080/api/snmp/trap
+# an answer with "state":"running" (HTTP 202): poll the job until "state" is "done"
+curl 'http://simstation-154g.local:8080/api/snmp/trap?job=1'
 ```
 
 ## SNMP simulation (`/sdcard/snmp`)
@@ -465,10 +472,10 @@ snmptable -v2c -c core-switch simstation-154g.local IF-MIB::ifTable
 |---|---|
 | `GET /api/sim/snmp` | Datasets: name, file, format, state, oid_count, index_mode, warnings/errors, overlay_count, enabled, writable, flagged |
 | `GET /api/sim/snmp/{name}` | One dataset plus its first 50 parse messages (line, level, text) |
-| `GET /api/sim/snmp/{name}/walk?oid=&prefix=&max=&raw=` | Up to `max` (1..1000, default 100) OIDs after `oid`, limited to the `prefix` subtree; rows `{oid, type, value, edit_type, edited}`; page with `oid=<next>` while `more` |
+| `GET /api/sim/snmp/{name}/walk?oid=&prefix=&max=&raw=` | Up to `max` (1..1000, default 100; 200 with `raw`) OIDs after `oid`, limited to the `prefix` subtree, and about 256 KB of JSON per page; rows `{oid, type, value, edit_type, edited}`; page with `oid=<next>` while `more` |
 | `POST /api/sim/snmp/{name}/set` | `{"oid","type","value"}` live edit (overlay), type `i s x n o a c u t C` or a name |
 | `POST /api/sim/snmp/{name}/delete` | `{"oid"}` |
-| `POST /api/sim/snmp/{name}/save`, `.../discard`, `.../reindex` | Write the edits to the file, drop them, re-read the file |
+| `POST /api/sim/snmp/{name}/save`, `.../discard`, `.../reindex` | Write the edits to the file (in an HTTP worker; `503` when both are busy), drop them, re-read the file |
 | `POST /api/sim/snmp/{name}/configure` | `{"enabled","writable","live_uptime","description"}` (writes the sidecar) |
 
 MCP: `snmp_sim_list`, `snmp_sim_info`, `snmp_sim_walk`, `snmp_sim_set`, `snmp_sim_delete`,
@@ -1030,3 +1037,10 @@ when the table has no `ota_0` partition.
   shared `app.css` card columns (3 like Status and Audio) and primitives; `ssAudioState` reports
   the audio service (idle, recording, playing, paused); a trap or inform that reached a receiver
   plays the `trap_sent` alert beep (REST and MCP). Host test tools moved to `~/epd_tools/snmp`.
+- **Phases 10 and 11: hardening (audit)**: traps and informs run as jobs in the agent's
+  `snmp_trap` task, REST and MCP wait at most 5 s and return the job (`GET /api/snmp/trap?job=`,
+  MCP `snmp_trap_status`), no lock is held across inform waits, one call takes at most 60 s;
+  uploads to `/snmp` never wait for an index build; `interfaces`/`entities` arrays capped and the
+  config written to NVS once per request, only when changed; v3 key derivation checks every
+  step (no wrong key is ever cached or saved); dataset walks stop at about 256 KB per page; REST
+  dataset saves run in an HTTP worker.

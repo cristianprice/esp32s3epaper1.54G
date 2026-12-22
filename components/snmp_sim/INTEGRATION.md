@@ -196,8 +196,9 @@ sd_service_on_event(sim_sd_event, NULL);
   - the writers are FTP `STOR`/`DELE`/`RNFR`+`RNTO`, the web upload, and MCP `sd_write` (every
     chunk sequence) and delete/rename;
   - before opening the file: `snmp_sim_file_begin_write("/sdcard/snmp/<file>")`. It closes
-    `snmp_sim`'s handles on the file, waits for a running index build of it, and holds the
-    dataset; requests get no response meanwhile.
+    `snmp_sim`'s handles on the file and holds the dataset; requests get no response meanwhile.
+    It never waits: a running index build of the file stops within a few hundred records and
+    is requeued, and a running save does not rename over the file (audit M7).
   - after closing it, also on error: `snmp_sim_file_end_write(path)`. It re-scans the directory,
     so new datasets appear at once, and re-indexes the dataset; with unsaved edits the dataset
     goes to `conflict`.

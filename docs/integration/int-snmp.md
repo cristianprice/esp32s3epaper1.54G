@@ -18,6 +18,59 @@ or `--no-ff` for a merge commit without conflicts). After the merge:
    in the merge (main's `main[data-tab=snmp]` columns instead of the branch's `.masonry`) and has
    not been looked at since.
 
+## 0. Hardening (audit `docs/hardening/audit.md`, commits after `bee09d0`)
+
+Built only (`pio run`, 0 warnings), host tests green; **not flashed**. One commit per item:
+
+| Item | Commit | What changed | Visible to clients |
+|---|---|---|---|
+| M10 | `ff65f8e` | v3 key derivation checks every hash step (`mbedtls_md_setup`/`starts`/`update`/`finish`, `mbedtls_md_hmac`); on failure nothing is cached or saved | add/update user answers `507` (`ESP_ERR_NO_MEM`, "out of memory while deriving the keys; nothing was changed"); a trap receiver reports "key derivation failed" |
+| M8 | `18ac9ff` | `interfaces[]` at most 2 and `entities[]` at most 18 entries; a request is applied in RAM, then each NVS blob (`cfg`, `alias`) is written once and only if it changed | `400` for longer arrays |
+| M7 | `09df21d` | the `/snmp` write hook never waits: a running index build stops within a few hundred records, drops what it read and is requeued; a save never renames over a file being uploaded (answers busy, keeps the edits) | none (uploads no longer stall httpd/FTP for up to 60 s) |
+| H3 | `b04f0e6` | traps and informs run as **jobs** in a new `snmp_trap` task; REST/MCP wait at most 5 s; no lock across inform waits; 60 s wall-clock cap per call; at most 4 jobs queued or running; `trap_sent` beep from the job's completion hook | **new trap job API, see below** |
+| M12 | `636e7aa` | trap varbind reads no longer hold `sa_req_lock` across dataset lookups | none |
+| L11 | `269abf6` (agent task), in `b04f0e6` (trap waits) | no busy loop after a socket receive error | none |
+| M9 | `e224467` | `GET /api/sim/snmp/<name>/walk` and MCP `snmp_sim_walk` stop at about 256 KB of JSON per page (`more: true`, continue from `next`); at most 200 rows with `raw` | pages can be shorter than `max` |
+| M11 | `50aead9` | `POST /api/sim/snmp/<name>/save` runs in an HTTP async worker | `503` when both workers are busy (was: ran in httpd) |
+| L10 | `1cd8779` | index ids taken atomically | none |
+
+**Left (not SNMP-only, or not small):** H4 (internal RAM, board-wide), L7 (big stack locals),
+L8 (MIB structs to flash/PSRAM), L9 (unchecked cJSON parents), L12 (GETBULK cost, `DS_SKIP_MAX`),
+L13 (NVS writes under `sa_lock`), M13 (global overlay budget). MCP `snmp_sim_save` still runs in
+the MCP caller's task (httpd for small bodies); only the REST route moved.
+
+### Trap job API (H3): what clients and the board tests must handle
+
+- `POST /api/snmp/trap` (same body as before, plus optional `"wait_ms"` 0..5000, default 5000).
+  It waits in an HTTP async worker (with both workers busy: in httpd, but with wait 0).
+  - Finished within the wait: **200**, the old result plus `"job": <id>, "state": "done"`.
+  - Not finished: **202 Accepted**, `{"job", "state": "queued"|"running", "trap_oid", "uptime": 0,
+    "sent", "acked", "failed" (finished receivers only), "pending": <n>, "results": [...]}`;
+    unfinished receivers have `"status": "pending"`.
+  - `400` invalid request (also a live varbind that does not exist, when that is found within
+    the wait); `503` when 4 jobs are queued or running ("busy ... retry later").
+- `GET /api/snmp/trap?job=<id>`: the job in the same shape (`200`); a job that failed on a live
+  varbind: `{"job","state":"error","error"}`; `404` for an unknown job (the last 8 are kept).
+- MCP `snmp_send_trap`: same, `wait_ms` default **3000** (max 5000). New tool
+  **`snmp_trap_status {job}`** (17 SNMP tools now).
+- One call (all receivers) is capped at **60 s** (`SNMP_AGENT_TRAP_CALL_MAX_MS`); receivers left
+  then report `"error"`/`"timeout"` with "call time limit (60 s) reached".
+- Jobs run one after another in the `snmp_trap` task (10 KB PSRAM stack, priority 4, started on
+  the first trap; `SNMP_AGENT_STACK_INTERNAL=1` puts it in internal RAM like `snmp_agent`).
+- The web app's "Send" polls the job every second until it is done (`70_snmp.js`, a few lines).
+- `trap_sent` beep: once per finished job with at least one receiver reached, from the job's
+  completion hook (`snmp_agent_set_trap_done_hook`, set in `api_snmp_start`), so long jobs beep
+  when they end, even if nobody polls.
+
+`08_traps.sh` was updated for this: `send()` polls `snmp_trap_status` while a job runs; new checks
+for MCP `wait_ms: 0` (pending results, then done), REST `202` within the 5 s wait plus polling
+with `GET /api/snmp/trap?job=`, `404` for an unknown job, and `503` for a 5th queued job.
+
+**Host tests:** `make -C test/host/snmp_agent test` (363 checks: key derivation OOM injection,
+NVS write counts, jobs, queue limit, lock-free concurrent send, call cap), `make tools` against
+snmptrapd (12 wire cases), `make -C test/host/snmp_sim test` (29,126 checks, real recordings,
+plus an upload during a running index build with the worker).
+
 ## 1. What is wired
 
 | Area | Where | Notes |
@@ -27,8 +80,8 @@ or `--no-ff` for a merge commit without conflicts). After the merge:
 | Boot | `src/main.c` | `snmp_agent_init()` right after `net_services_init()`. `device_api_register_snmp_rest()` and `mcp_tools_register_snmp()` before `mcp_server_register_http()`. `api_snmp_start()` then `snmp_agent_start()` after `ftp_server_start()` |
 | Simulator glue | `components/device_api/snmp_api.c` (`api_snmp_start`) | See the list after this table |
 | Upload protocol | `components/sd_service/sd_hooks.c` (new) plus a few lines in `sd_service.c` | See the list after this table |
-| REST | `device_api/snmp_api.c`, `device_api/sim_snmp_api.c`, header `device_api/include/snmp_api.h` | `/api/snmp`, `/api/snmp/users`, `/api/snmp/engine`, `/api/snmp/trap`; `/api/sim/snmp`, `/api/sim/snmp/{name}`, `/api/sim/snmp/{name}/walk`, `POST /api/sim/snmp/{name}/{set,delete,save,discard,reindex,configure}`. `POST /api/snmp/trap` runs in an `http_try_async` worker (inline only if both workers are busy) |
-| MCP | `mcp_tools/mcp_snmp.c`, header `mcp_tools/include/mcp_snmp.h` | 16 tools: `snmp_get_config`, `snmp_set_config`, `snmp_list_users`, `snmp_add_user`, `snmp_update_user`, `snmp_remove_user`, `snmp_get_engine`, `snmp_send_trap`, `snmp_sim_list`, `snmp_sim_info`, `snmp_sim_walk`, `snmp_sim_set`, `snmp_sim_delete`, `snmp_sim_save`, `snmp_sim_discard`, `snmp_sim_configure` |
+| REST | `device_api/snmp_api.c`, `device_api/sim_snmp_api.c`, header `device_api/include/snmp_api.h` | `/api/snmp`, `/api/snmp/users`, `/api/snmp/engine`, `/api/snmp/trap`; `/api/sim/snmp`, `/api/sim/snmp/{name}`, `/api/sim/snmp/{name}/walk`, `POST /api/sim/snmp/{name}/{set,delete,save,discard,reindex,configure}`, `GET /api/snmp/trap?job=`. `POST /api/snmp/trap` queues a trap job and waits up to 5 s in an `http_try_async` worker (section 0); `save` runs in a worker too |
+| MCP | `mcp_tools/mcp_snmp.c`, header `mcp_tools/include/mcp_snmp.h` | 17 tools: `snmp_get_config`, `snmp_set_config`, `snmp_list_users`, `snmp_add_user`, `snmp_update_user`, `snmp_remove_user`, `snmp_get_engine`, `snmp_send_trap`, `snmp_trap_status`, `snmp_sim_list`, `snmp_sim_info`, `snmp_sim_walk`, `snmp_sim_set`, `snmp_sim_delete`, `snmp_sim_save`, `snmp_sim_discard`, `snmp_sim_configure` |
 | Web | `web/js/64_snmp_common.js`, `web/js/70_snmp.js`, `web/js/65_sim_snmp.js`, `web/css/70_snmp.css`, `tools/build_web.py` | See section 2 |
 
 **Simulator glue (`device_api/snmp_api.c`, `api_snmp_start`):**
@@ -73,9 +126,10 @@ or `--no-ff` for a merge commit without conflicts). After the merge:
   `ssAudioState` (no file or elapsed time objects). The 0.6 KB state copy is a one-time PSRAM
   allocation, because the first poll runs on app_main's 4 KB stack. Before `audio_svc` has
   started, the state reads idle.
-- **trap_sent alert** (`AUDIO_ALERT_TRAP_SENT`, audio INTEGRATION.md): `POST /api/snmp/trap`
-  (`snmp_api.c`) and MCP `snmp_send_trap` (`mcp_snmp.c`) call `audio_svc_alert()` once per
-  request when at least one receiver got the notification (`"sent" > 0`). It never blocks, and it
+- **trap_sent alert** (`AUDIO_ALERT_TRAP_SENT`, audio INTEGRATION.md): the trap job completion
+  hook in `snmp_api.c` (`on_trap_done`, runs in the `snmp_trap` task) calls `audio_svc_alert()`
+  once per finished job when at least one receiver got the notification (`sent > 0`), for REST
+  and MCP alike. It never blocks, and it
   is silent while recording or monitoring, or when the alert is disabled. The default mask `0xfe`
   enables it.
 - **SD event listeners:** `sd_service` has 8 slots (main `74dce80`). After the merge 5 are used:
@@ -177,12 +231,13 @@ Before the merge, against `d1609ea`: image +165,212 B, DIRAM static +4,048 B.
 | `snmp_agent` | 5 | 10 KB PSRAM | always |
 | `snmp_sim` worker | 3 | 6 KB PSRAM | always |
 | `snmp_sim_init` | 5 | 6 KB PSRAM | about 100 ms at boot |
+| `snmp_trap` (trap jobs) | 4 | 10 KB PSRAM | from the first trap request on |
 
 - Neither PSRAM-stack task writes flash or NVS:
   - `snmpEngineBoots` is written by `snmp_agent_init()` in app_main;
   - user and config saves happen in the httpd or mcp task, which have internal stacks.
-- Trap sends from REST run in an HTTP async worker (6 KB PSRAM stack). Trap sends from MCP run
-  in the httpd or mcp task (internal).
+- Trap sends run in the `snmp_trap` task (PSRAM stack, no flash or NVS). REST waits for them in
+  an HTTP async worker, MCP in its caller's task, each at most 5 s.
 
 **PSRAM:**
 
@@ -194,6 +249,7 @@ Before the merge, against `d1609ea`: image +165,212 B, DIRAM static +4,048 B.
 | Indexes | up to 3 MB; a re-index of the largest dataset peaks at about 2 × its size |
 | Builder and save buffers, while running | about 85 KB |
 | Each `send_trap` call | about 5 KB, plus 0.4 KB per receiver |
+| Trap job table | 8 slots × about 0.2 KB, plus each kept job's request and results (up to about 30 KB for 50 receivers and 30 varbinds) |
 | `sd_hooks` nesting table | 2 KB |
 
 **Internal RAM:**
@@ -211,7 +267,7 @@ Check `heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL)` and the stack high-
 - after `09_datasets.sh`.
 
 **Sockets:** SNMP uses one UDP netconn on 161 (a raw PCB, not a socket), plus one BSD UDP socket
-only during a `send_trap` call (calls are serialized). The README budget already has 2 for
+only during a `send_trap` call (jobs run one at a time in the `snmp_trap` task). The README budget already has 2 for
 SNMP: main's socket table after http_sim is 28 of 32 at most (measured 23), + 2 for SNMP =
 **30 of 32**. It fits.
 
@@ -243,7 +299,9 @@ REBOOT=1 ./04_readonly.sh  # snmpset -> notWritable (v2c, v3 ro and rw); snmp_se
                        # AP=1 (station -> soft-AP) does not come back without a USB reset (see risks)
 ./08_traps.sh          # snmptrapd on :16162 from ~/epd_tools/snmp/sa/x: v2c trap, v2c inform (acked), v3 trap with
                        # agent user, v3 inform SHA/AES (acked), timeout with 4 attempts, 25 receivers
-                       # paced (traps_paced grows), REST trap in the worker, varbinds decoded in the log
+                       # paced (traps_paced grows), trap jobs: MCP wait_ms 0 + snmp_trap_status, REST 202
+                       # within 5 s + GET ?job= polling, 404 unknown job, 503 for a 5th queued job;
+                       # varbinds decoded in the log
 ./09_datasets.sh       # FTP-copies ~/epd_tools/snmp/realdata/* to /sdcard/snmp, waits for "ready",
                        # snmpbulkwalk -c <name> each one and diffs it with the source (ds_compare.py);
                        # snmptable through a dataset; public = real agent; unknown community times out;
@@ -282,9 +340,10 @@ REBOOT=1 ./04_readonly.sh  # snmpset -> notWritable (v2c, v3 ro and rw); snmp_se
     there is no horizontal scroll, and that the console shows no errors.
   - Upload a `.snmprec` from the Simulation tab, browse it, edit a value, and save.
 - **What the user must listen to:** the `trap_sent` alert is on by default (`alerts 0xfe` in the
-  boot log). During `08_traps.sh` the speaker gives one short 1.5 kHz beep per trap or inform
-  request with at least one receiver reached. The all-timeout case (`inform-dead`) must stay
-  silent. No beep while a recording or live listen is running.
+  boot log). During `08_traps.sh` the speaker gives one short 1.5 kHz beep per trap job with at
+  least one receiver reached, when the job ends (an inform job can beep seconds after the HTTP
+  answer). The all-timeout jobs (closed port 16999) must stay silent. No beep while a recording
+  or live listen is running.
 - **`ssAudioState`:** `snmpget -v2c -c public $D EPAPER154G-MIB::ssAudioState.0` gives `idle(2)`.
   It gives `playing(4)` while `POST /api/audio/play` plays a file and `recording(3)` while
   recording (it is sampled once a second).
@@ -313,8 +372,8 @@ Installed on 192.168.1.247, and `env.sh` points there (`TOOLS=${TOOLS:-$HOME/epd
   - If authPriv walks or v3 informs fail on the board:
     - build with `-DSNMP_AGENT_STACK_INTERNAL=1` (in `snmp_agent/CMakeLists.txt`
       `target_compile_definitions`). It costs 10 KB of internal RAM.
-    - For REST traps, make `post_trap()` call `post_trap_run()` directly (the httpd task, which
-      has an internal stack). The web app then blocks during informs.
+    - The same switch moves the `snmp_trap` task (trap jobs, v3 informs) to internal RAM
+      (10 KB).
 - **STA → AP → STA cannot come back by itself.** A bogus SSID with `persist=false` drops the
   device into its soft-AP fallback. The fallback's retry uses the current (bogus) config, not
   the saved one, so it never rejoins. `wifi_manager` `probe_station()` copies `s_cfg`.
@@ -348,8 +407,9 @@ Installed on 192.168.1.247, and `env.sh` points there (`TOOLS=${TOOLS:-$HOME/epd
     as between REST PUT's remove and rename.
   - Host tests re-run after the merge of main: `make -C test/host/snmp_sim test` with the real
     recordings, 29,111 checks and 0 failures (the 5 recordings walk back byte-identical).
-- **MCP `snmp_send_trap` runs inline** in the httpd or mcp task and blocks the MCP lock for up
-  to receivers × (retries + 1) × timeout. REST does not.
+- **Trap jobs** (H3): MCP `snmp_send_trap` still waits up to `wait_ms` (3 s) in its caller's task
+  (httpd for small bodies). A client that needs the whole result polls `snmp_trap_status`; at
+  most 4 jobs can be queued or running, and the last 8 finished ones are kept.
 - **The FATFS overwrite window.** An FTP STOR over a dataset holds it for the whole upload: no
   answers until the upload ends and the re-index finishes. That is by design; `12` measures it.
 - **The index budget peak** (3 MB, about 2 × at re-index) is in PSRAM. Lower `index_budget` in
