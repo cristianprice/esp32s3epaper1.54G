@@ -955,3 +955,9 @@ when the table has no `ota_0` partition.
   server task, so a slow request (a long recordings listing) used to drop frames on the
   device (41 of 2011 in 20 s under web load). With the 32 KB ring: 0 dropped, 15,940
   samples/s; the page still trims its own buffer above 600 ms, so latency does not grow.
+- **Phase 9: no start-up click in recordings; amplifier pins logged**: each microphone open
+  began with a full-scale step (0 dBFS, 92 clipped samples) that decayed over about 250 ms
+  into every recording and the live stream; the first 250 ms after an input open are now
+  dropped (recordings start at the room's noise floor, about -60 dBFS RMS at 30 dB gain). The
+  log shows the driven levels of PA_CTRL (GPIO46) and the codec rail (GPIO42) whenever the
+  output or input opens and when the output closes.

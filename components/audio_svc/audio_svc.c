@@ -27,6 +27,7 @@
 #include "freertos/task.h"
 #include "nvs.h"
 #include "sd_service.h"
+#include "soc/gpio_reg.h"
 
 static const char *TAG = "audio";
 
@@ -51,6 +52,8 @@ static const char *TAG = "audio";
 #define HW_OUT_VOL          85             // esp_codec_dev 0..100; user volume is in software
 #define MIC_SLOT            0              // ES8311 ADC data on the left slot (no_dac_ref)
 #define BEEP_FIFO           4
+#define IN_SETTLE_MS        250            // input dropped after each open: the ADC starts with a
+                                           // full-scale step that decays over ~250 ms
 #define NVS_NS              "audio"
 
 // ---- commands ----
@@ -140,6 +143,7 @@ static float s_mic_gain = AUDIO_DEFAULT_MIC_GAIN;
 static int32_t s_vol_q16;
 static audio_alert_cfg_t s_alerts;
 static bool s_nvs_dirty;
+static uint32_t s_in_settle;            // input frames still to drop after an open
 static int64_t s_nvs_dirty_ms;
 static uint64_t s_play_samples, s_rec_frames, s_rec_max_frames;
 static uint32_t s_underruns, s_overruns;
@@ -438,10 +442,21 @@ static esp_err_t codec_power_up(void)
     return ESP_OK;
 }
 
+// Driven output levels (output register: these pins are output-only, so gpio_get_level()
+// would read 0): GPIO42 low = codec/amplifier rail on, GPIO46 high = amplifier enabled.
+static void log_pa(const char *what)
+{
+    const uint32_t out1 = REG_READ(GPIO_OUT1_REG);
+    ESP_LOGI(TAG, "%s: PA_CTRL GPIO%d=%lu, rail GPIO%d=%lu (0 = on)", what, BOARD_PA_CTRL,
+             (unsigned long)((out1 >> (BOARD_PA_CTRL - 32)) & 1), BOARD_AUDIO_PWR,
+             (unsigned long)((out1 >> (BOARD_AUDIO_PWR - 32)) & 1));
+}
+
 static void codec_close(void)
 {
     if (s_out_open) {
         esp_codec_dev_close(s_play_dev);     // amplifier off
+        log_pa("output closed");
     }
     if (s_in_open) {
         esp_codec_dev_close(s_rec_dev);
@@ -469,12 +484,15 @@ static esp_err_t codec_open(bool out, uint32_t rate)
     if (out) {
         esp_codec_dev_set_out_vol(s_play_dev, HW_OUT_VOL);
         s_out_open = true;
+        log_pa("output open");
     } else {
         esp_codec_dev_set_in_gain(s_rec_dev, s_mic_gain);
         // es8311_enable() switches the amplifier on in BOTH mode whatever the direction:
         // keep it off while only the microphone is used (no hiss, no feedback, less current)
         s_gpio_if->set(BOARD_PA_CTRL, false);
         s_in_open = true;
+        s_in_settle = rate * IN_SETTLE_MS / 1000;
+        log_pa("input open");
     }
     s_rate = rate;
     state_lock();
@@ -1019,6 +1037,10 @@ static void pump_capture(void)
     }
     if (esp_codec_dev_read(s_rec_dev, s_in, (int)(n * 2 * sizeof(int16_t))) != ESP_CODEC_DEV_OK) {
         vTaskDelay(pdMS_TO_TICKS(5));
+        return;
+    }
+    if (s_in_settle) {
+        s_in_settle = s_in_settle > n ? s_in_settle - (uint32_t)n : 0;
         return;
     }
     au_pick_slot(s_in, n, MIC_SLOT, s_mono);
