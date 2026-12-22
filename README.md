@@ -933,3 +933,9 @@ when the table has no `ota_0` partition.
 - **Phase 9: no Wi-Fi beep at boot**: the "Wi-Fi connected" alert skips the first connection
   after boot (it beeped at every power-up); reconnects and "Wi-Fi lost" still beep. README
   marks the audio features as implemented but not yet verified on the device.
+- **Phase 9: live listen starts again**: ESP-IDF 5.5 no longer calls a WebSocket URI handler
+  for the handshake, so the live session never opened (socket connected, no frames). It now
+  starts in the post-handshake callback (`CONFIG_HTTPD_WS_POST_HANDSHAKE_CB_SUPPORT`). The
+  live socket sends without blocking, with a 500 ms deadline per write; a failed send drops the
+  session without a close frame, so a listener that stops reading holds the server task for
+  about 1 s at most (it was up to 10 s: the server's send timeout).

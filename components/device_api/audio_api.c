@@ -3,20 +3,29 @@
 // queues a command for the audio task and waits for its answer (bounded by
 // AUDIO_CMD_TIMEOUT_MS), so nothing here blocks on I2S or the card for long.
 //
-// Live listen: the handshake opens an audio_svc live session and hands it to one parked
-// sender task (PSRAM stack: sockets only). The sender reads 20 ms frames and sends two per
+// Live listen: the handshake (ws_post_handshake_cb: ESP-IDF 5.5 does not call the handler for
+// the handshake itself) opens an audio_svc live session and hands it to one parked sender task (PSRAM stack: sockets only). The sender reads 20 ms frames and sends two per
 // binary message through httpd_queue_work(), so every send runs in the server task, after a
 // check that the socket still carries the same session (a closed fd may be reused). The
 // session id is also the socket's session context, whose free function closes the audio
 // session when the socket goes away for any reason (close frame, reset, LRU purge).
+// A listener that stops reading must not hold the server task: the socket's send function is
+// non-blocking with a deadline (LIVE_SEND_DEADLINE_MS per header or payload write; a partial
+// write never returns as a success), and a send that fails drops the session without a close
+// frame. A blocking send with SO_SNDTIMEO was tried first: lwIP returns partial writes after
+// each timeout, so httpd kept going and held the server task for 4 s.
+#include <errno.h>
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/select.h>
+#include <sys/socket.h>
 #include "audio_api.h"
 #include "device_api.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/idf_additions.h"
 #include "freertos/queue.h"
@@ -35,6 +44,7 @@ static const char *TAG = "audio_api";
 #define LIVE_PRIO        5
 #define LIVE_PER_MSG     2         // 20 ms frames per WebSocket message
 #define LIVE_WAIT_MS     200
+#define LIVE_SEND_DEADLINE_MS 500 // per write: a stalled listener holds the server task ~1 s at most
 
 // ---- JSON ----
 
@@ -583,7 +593,7 @@ typedef struct {
     uint32_t id;               // audio_svc live session of this socket
 } live_ctx_t;
 
-typedef enum { LIVE_SEND, LIVE_CHECK, LIVE_CLOSE } live_op_t;
+typedef enum { LIVE_SEND, LIVE_CHECK, LIVE_CLOSE, LIVE_DROP } live_op_t;
 
 typedef struct {
     int fd;
@@ -631,6 +641,8 @@ static void live_work(void *arg)
         httpd_ws_frame_t f = { .final = true, .type = HTTPD_WS_TYPE_CLOSE };
         httpd_ws_send_frame_async(s_work.hd, s_work.fd, &f);
         httpd_sess_trigger_close(s_work.hd, s_work.fd);
+    } else if (ours && s_work.op == LIVE_DROP) {
+        httpd_sess_trigger_close(s_work.hd, s_work.fd);   // stalled or broken: no close frame
     }
     xSemaphoreGive(s_live_done);
 }
@@ -660,6 +672,7 @@ static void live_task(void *arg)
         int n = 0;
         uint32_t msgs = 0;
         bool replaced = false;
+        bool send_failed = false;
         for (;;) {
             const int r = audio_svc_live_read(j.id, s_live_buf + n * AUDIO_LIVE_FRAME_SAMPLES, LIVE_WAIT_MS);
             if (r < 0) {
@@ -676,6 +689,7 @@ static void live_task(void *arg)
                 continue;
             }
             if (live_do(&j, LIVE_SEND, s_live_buf, (size_t)n * AUDIO_LIVE_FRAME_SAMPLES * sizeof(int16_t)) != ESP_OK) {
+                send_failed = true;
                 break;
             }
             msgs++;
@@ -684,9 +698,9 @@ static void live_task(void *arg)
         if (!replaced) {
             audio_svc_live_close(j.id);
         }
-        live_do(&j, LIVE_CLOSE, NULL, 0);   // only if the socket still carries this session
+        live_do(&j, send_failed ? LIVE_DROP : LIVE_CLOSE, NULL, 0);   // only if the socket still carries it
         ESP_LOGI(TAG, "live: session %lu ended after %lu messages%s", (unsigned long)j.id, (unsigned long)msgs,
-                 replaced ? " (closed or replaced)" : "");
+                 replaced ? " (closed or replaced)" : send_failed ? " (send failed or timed out)" : "");
     }
 }
 
@@ -700,30 +714,64 @@ static esp_err_t ws_text_and_close(httpd_req_t *req, const char *text)
     return ESP_OK;
 }
 
+// Send function of a live socket: all or nothing within the deadline (see the top).
+static int live_send(httpd_handle_t hd, int fd, const char *buf, size_t len, int flags)
+{
+    (void)hd;
+    const int64_t deadline = esp_timer_get_time() + LIVE_SEND_DEADLINE_MS * 1000LL;
+    size_t done = 0;
+    while (done < len) {
+        const int n = send(fd, buf + done, len - done, flags | MSG_DONTWAIT);
+        if (n > 0) {
+            done += (size_t)n;
+            continue;
+        }
+        if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+            return HTTPD_SOCK_ERR_FAIL;
+        }
+        const int64_t left = deadline - esp_timer_get_time();
+        if (left <= 0) {
+            return HTTPD_SOCK_ERR_TIMEOUT;
+        }
+        fd_set w;
+        FD_ZERO(&w);
+        FD_SET(fd, &w);
+        struct timeval tv = { .tv_sec = (time_t)(left / 1000000), .tv_usec = (suseconds_t)(left % 1000000) };
+        select(fd + 1, NULL, &w, NULL, &tv);
+    }
+    return (int)len;
+}
+
+// Called once the 101 reply has gone out: errors are reported as a text frame + close.
+static esp_err_t ws_live_open(httpd_req_t *req)
+{
+    char q[8] = "";
+    const bool force = http_query_str(req, "force", q, sizeof q) && (q[0] == '1' || q[0] == 't');
+    uint32_t id = 0;
+    esp_err_t err = audio_svc_live_open(force, &id);
+    if (err != ESP_OK) {
+        char msg[96];
+        snprintf(msg, sizeof msg, "{\"error\":\"%s\"}", audio_svc_err_str(err));
+        return ws_text_and_close(req, msg);
+    }
+    live_ctx_t *c = heap_caps_malloc(sizeof(*c), MALLOC_CAP_SPIRAM);
+    const live_job_t j = { .fd = httpd_req_to_sockfd(req), .id = id };
+    if (c == NULL || xQueueSend(s_live_q, &j, 0) != pdTRUE) {
+        heap_caps_free(c);
+        audio_svc_live_close(id);
+        return ws_text_and_close(req, "{\"error\":\"out of memory\"}");
+    }
+    httpd_sess_set_send_override(req->handle, j.fd, live_send);
+    c->id = id;
+    req->sess_ctx = c;
+    req->free_ctx = live_free_ctx;
+    return ESP_OK;
+}
+
 static esp_err_t ws_live(httpd_req_t *req)
 {
     if (req->method == HTTP_GET) {
-        // The 101 reply has already gone out: errors are reported as a text frame + close.
-        char q[8] = "";
-        const bool force = http_query_str(req, "force", q, sizeof q) && (q[0] == '1' || q[0] == 't');
-        uint32_t id = 0;
-        esp_err_t err = audio_svc_live_open(force, &id);
-        if (err != ESP_OK) {
-            char msg[96];
-            snprintf(msg, sizeof msg, "{\"error\":\"%s\"}", audio_svc_err_str(err));
-            return ws_text_and_close(req, msg);
-        }
-        live_ctx_t *c = heap_caps_malloc(sizeof(*c), MALLOC_CAP_SPIRAM);
-        const live_job_t j = { .fd = httpd_req_to_sockfd(req), .id = id };
-        if (c == NULL || xQueueSend(s_live_q, &j, 0) != pdTRUE) {
-            heap_caps_free(c);
-            audio_svc_live_close(id);
-            return ws_text_and_close(req, "{\"error\":\"out of memory\"}");
-        }
-        c->id = id;
-        req->sess_ctx = c;
-        req->free_ctx = live_free_ctx;
-        return ESP_OK;
+        return ESP_OK;              // the handshake: handled by ws_live_open
     }
     // Data frames from the client (keep-alive text, anything): read and ignore.
     httpd_ws_frame_t f = { 0 };
@@ -781,7 +829,8 @@ esp_err_t device_api_register_audio_rest(void)
             first = err;
         }
     }
-    const httpd_uri_t ws = { .uri = "/api/audio/live", .method = HTTP_GET, .handler = ws_live, .is_websocket = true };
+    const httpd_uri_t ws = { .uri = "/api/audio/live", .method = HTTP_GET, .handler = ws_live, .is_websocket = true,
+                             .ws_post_handshake_cb = ws_live_open };
     esp_err_t err = http_server_register(&ws);
     return first == ESP_OK ? err : first;
 }
