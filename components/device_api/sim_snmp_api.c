@@ -76,6 +76,10 @@ static void add_info(cJSON *o, const snmp_sim_info_t *in)
     cJSON_AddBoolToObject(o, "live_uptime", in->live_uptime);
     cJSON_AddBoolToObject(o, "conflict", in->conflict);
     cJSON_AddBoolToObject(o, "reindexing", in->reindexing);
+    cJSON_AddBoolToObject(o, "saving", in->saving);
+    if (in->last_save >= 0) {   // the last background save (MCP snmp_sim_save)
+        cJSON_AddStringToObject(o, "last_save", snmp_sim_err_str((snmp_sim_err_t)in->last_save));
+    }
     cJSON_AddBoolToObject(o, "flagged", in->flagged);
     cJSON_AddBoolToObject(o, "both_formats", in->both_formats);
     cJSON_AddStringToObject(o, "description", in->description);
@@ -94,10 +98,18 @@ cJSON *api_sim_snmp_list_json(void)
     const size_t n = snmp_sim_list(list, SNMP_SIM_MAX_DATASETS);
     cJSON *o = cJSON_CreateObject();
     cJSON *arr = cJSON_AddArrayToObject(o, "datasets");
+    if (arr == NULL) {   // audit L9: no rows into a parent that does not exist
+        cJSON_Delete(o);
+        heap_caps_free(list);
+        return NULL;
+    }
     for (size_t i = 0; i < n; i++) {
         cJSON *d = cJSON_CreateObject();
-        add_info(d, &list[i]);
-        cJSON_AddItemToArray(arr, d);
+        if (cJSON_AddItemToArray(arr, d)) {
+            add_info(d, &list[i]);
+        } else {
+            cJSON_Delete(d);
+        }
     }
     cJSON_AddStringToObject(o, "dir", "/snmp");
     heap_caps_free(list);
@@ -121,15 +133,24 @@ int api_sim_snmp_info_json(const char *name, cJSON **out, char *msg, size_t msg_
         return fail(e, msg, msg_len, name);
     }
     cJSON *o = cJSON_CreateObject();
+    cJSON *arr = cJSON_AddArrayToObject(o, "messages");
+    if (arr == NULL) {   // audit L9
+        cJSON_Delete(o);
+        heap_caps_free(in);
+        heap_caps_free(msgs);
+        return fail(SNMP_SIM_ERR_NO_MEM, msg, msg_len, "info");
+    }
     add_info(o, in);
     const size_t n = snmp_sim_messages(name, msgs, SNMP_SIM_MSG_MAX);
-    cJSON *arr = cJSON_AddArrayToObject(o, "messages");
     for (size_t i = 0; i < n; i++) {
         cJSON *m = cJSON_CreateObject();
+        if (!cJSON_AddItemToArray(arr, m)) {
+            cJSON_Delete(m);
+            continue;
+        }
         cJSON_AddNumberToObject(m, "line", msgs[i].line);
         cJSON_AddStringToObject(m, "level", msgs[i].error ? "error" : "warning");
         cJSON_AddStringToObject(m, "text", msgs[i].text);
-        cJSON_AddItemToArray(arr, m);
     }
     heap_caps_free(in);
     heap_caps_free(msgs);
@@ -178,6 +199,10 @@ static void add_row(walk_ctx_t *c, const uint32_t *oid, size_t oid_len, const sn
     snmp_sim_oid_format(oid, oid_len, c->oid_text, OID_TEXT_MAX);
     snmp_sim_value_to_text(val, c->text, TEXT_MAX);
     cJSON *r = cJSON_CreateObject();
+    if (!cJSON_AddItemToArray(c->arr, r)) {   // audit L9: the row would leak
+        cJSON_Delete(r);
+        r = NULL;   // the cJSON_Add* below are no-ops
+    }
     cJSON_AddStringToObject(r, "oid", c->oid_text);
     cJSON_AddStringToObject(r, "type", snmp_sim_type_name(val->type));
     cJSON_AddNumberToObject(r, "tag", val->type);
@@ -192,7 +217,6 @@ static void add_row(walk_ctx_t *c, const uint32_t *oid, size_t oid_len, const sn
             heap_caps_free(s);
         }
     }
-    cJSON_AddItemToArray(c->arr, r);
     memcpy(c->last, c->oid_text, OID_TEXT_MAX);
     c->count++;
     c->bytes += strlen(c->oid_text) + strlen(c->text) + (c->raw && raw ? raw_len : 0) + 96;
@@ -260,11 +284,21 @@ int api_sim_snmp_walk_json(const char *name, const char *oid, const char *prefix
     c.prefix = pfx;
     c.prefix_len = pfx_len;
     c.arr = cJSON_CreateArray();
+    if (c.arr == NULL) {
+        ret = fail(SNMP_SIM_ERR_NO_MEM, msg, msg_len, "walk");
+        goto done;
+    }
     // The subtree root itself, when it is an object (a walk starts after its start OID).
     if (pfx_len && start_len == pfx_len && memcmp(start, pfx, pfx_len * sizeof(uint32_t)) == 0 &&
         snmp_sim_get(name, start, start_len, val) == SNMP_SIM_OK) {
         add_row(&c, start, start_len, val, NULL, 0);
-        cJSON_ReplaceItemInObject(cJSON_GetArrayItem(c.arr, 0), "edited", cJSON_CreateFalse());
+        cJSON *row = cJSON_GetArrayItem(c.arr, 0);
+        if (row != NULL) {
+            cJSON *f = cJSON_CreateFalse();
+            if (!cJSON_ReplaceItemInObject(row, "edited", f)) {
+                cJSON_Delete(f);
+            }
+        }
     }
     uint32_t got = 0;
     snmp_sim_err_t e = SNMP_SIM_OK;
@@ -277,6 +311,11 @@ int api_sim_snmp_walk_json(const char *name, const char *oid, const char *prefix
         goto done;
     }
     cJSON *o = cJSON_CreateObject();
+    if (o == NULL) {   // never "ok" without a result (MCP would answer with nothing)
+        cJSON_Delete(c.arr);
+        ret = fail(SNMP_SIM_ERR_NO_MEM, msg, msg_len, "walk");
+        goto done;
+    }
     cJSON_AddStringToObject(o, "name", name);
     cJSON_AddItemToObject(o, "oids", c.arr);
     cJSON_AddNumberToObject(o, "count", c.count);
@@ -354,6 +393,16 @@ int api_sim_snmp_delete(const char *name, const char *oid, char *msg, size_t msg
 int api_sim_snmp_save(const char *name, char *msg, size_t msg_len)
 {
     snmp_sim_err_t e = snmp_sim_save(name);
+    return e == SNMP_SIM_OK ? SNMP_SIM_OK : fail(e, msg, msg_len, name);
+}
+
+int api_sim_snmp_save_async(const char *name, uint32_t wait_ms, bool *pending, char *msg, size_t msg_len)
+{
+    snmp_sim_err_t e = snmp_sim_save_async(name, wait_ms, pending);
+    if (e == SNMP_SIM_ERR_BUSY) {
+        snprintf(msg, msg_len, "%s: busy (a save or re-index of this dataset is running; poll snmp_sim_info)", name);
+        return (int)e;
+    }
     return e == SNMP_SIM_OK ? SNMP_SIM_OK : fail(e, msg, msg_len, name);
 }
 

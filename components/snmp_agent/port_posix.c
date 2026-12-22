@@ -20,7 +20,7 @@
 
 sa_fake_t sa_fake;
 
-static pthread_mutex_t s_lock, s_req, s_trap;
+static pthread_mutex_t s_lock, s_req, s_trap, s_save;
 static pthread_once_t s_once = PTHREAD_ONCE_INIT;
 static struct timespec s_t0;
 
@@ -32,6 +32,7 @@ static void init_once(void)
     pthread_mutex_init(&s_lock, &a);
     pthread_mutex_init(&s_req, &a);
     pthread_mutex_init(&s_trap, &a);
+    pthread_mutex_init(&s_save, &a);
     clock_gettime(CLOCK_MONOTONIC, &s_t0);
 }
 
@@ -41,6 +42,8 @@ void sa_req_lock(void) { pthread_once(&s_once, init_once); pthread_mutex_lock(&s
 void sa_req_unlock(void) { pthread_mutex_unlock(&s_req); }
 void sa_trap_lock(void) { pthread_once(&s_once, init_once); pthread_mutex_lock(&s_trap); }
 void sa_trap_unlock(void) { pthread_mutex_unlock(&s_trap); }
+void sa_save_lock(void) { pthread_once(&s_once, init_once); pthread_mutex_lock(&s_save); }
+void sa_save_unlock(void) { pthread_mutex_unlock(&s_save); }
 
 int64_t sa_now_us(void)
 {
@@ -146,8 +149,24 @@ bool sa_worker_start(void (*fn)(void *), void *arg)
     return true;
 }
 
-void *sa_malloc_big(size_t n) { return malloc(n); }
-void *sa_calloc_big(size_t n, size_t size) { return calloc(n, size); }
+/* sa_posix_big: set while a "big" (PSRAM on the device) allocation runs, so a malloc wrapper
+ * (test/host/snmp_agent/test_alloc.c, -Wl,--wrap=malloc) can tell the device's heap classes
+ * apart: everything else that allocates here is internal RAM on the device. */
+__thread volatile int sa_posix_big;   /* volatile: GCC assumes malloc reads no user globals */
+void *sa_malloc_big(size_t n)
+{
+    sa_posix_big++;
+    void *p = malloc(n);
+    sa_posix_big--;
+    return p;
+}
+void *sa_calloc_big(size_t n, size_t size)
+{
+    sa_posix_big++;
+    void *p = calloc(n, size);
+    sa_posix_big--;
+    return p;
+}
 void sa_free(void *p) { free(p); }
 
 /* ------------------------------------------------------------------ key/value store */
@@ -240,14 +259,14 @@ void *sa_hash_begin(int alg)
             return NULL;
         }
     }
-    hash_t *h = calloc(1, sizeof(*h));
+    hash_t *h = sa_calloc_big(1, sizeof(*h));   /* PSRAM on the device, as port_idf.c */
     if (!h) {
         return NULL;
     }
     h->c = EVP_MD_CTX_new();
     if (!h->c || EVP_DigestInit_ex(h->c, alg == SA_HASH_MD5 ? EVP_md5() : EVP_sha1(), NULL) != 1) {
         EVP_MD_CTX_free(h->c);
-        free(h);
+        sa_free(h);
         return NULL;
     }
     return h;
@@ -271,7 +290,7 @@ bool sa_hash_end(void *p, uint8_t out[20])
     unsigned n = 0;
     bool ok = !h->bad && EVP_DigestFinal_ex(h->c, out, &n) == 1;
     EVP_MD_CTX_free(h->c);
-    free(h);
+    sa_free(h);
     if (!ok) {
         memset(out, 0, 20);
     }

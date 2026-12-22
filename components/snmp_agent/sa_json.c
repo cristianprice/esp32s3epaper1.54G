@@ -54,25 +54,36 @@ static bool take_bool(const cJSON *o, const char *k, bool *dst, char *msg, size_
 
 cJSON *snmp_agent_json_config(void)
 {
-    snmp_agent_config_t c;
-    snmp_agent_get_config(&c);
+    /* the 0.9 KB copy in PSRAM, not on the caller's stack (httpd, audit L7) */
+    snmp_agent_config_t *c = sa_malloc_big(sizeof(*c));
+    cJSON *o = c ? cJSON_CreateObject() : NULL;
+    if (!o) {
+        sa_free(c);
+        return NULL;
+    }
+    snmp_agent_get_config(c);
     char buf[SNMP_AGENT_OID_STR_MAX];
-    cJSON *o = cJSON_CreateObject();
     cJSON *v = cJSON_AddObjectToObject(o, "versions");
     cJSON_AddBoolToObject(v, "v1", false);
-    cJSON_AddBoolToObject(v, "v2c", c.v2c_enabled);
-    cJSON_AddBoolToObject(v, "v3", c.v3_enabled);
-    cJSON_AddStringToObject(o, "community", c.community);
-    cJSON_AddStringToObject(o, "enterprise_oid", c.enterprise_oid);
+    cJSON_AddBoolToObject(v, "v2c", c->v2c_enabled);
+    cJSON_AddBoolToObject(v, "v3", c->v3_enabled);
+    cJSON_AddStringToObject(o, "community", c->community);
+    cJSON_AddStringToObject(o, "enterprise_oid", c->enterprise_oid);
     snmp_agent_get_sys_object_id(buf, sizeof(buf));
     cJSON_AddStringToObject(o, "sys_object_id", buf);
     snmp_agent_get_sys_descr(buf, sizeof(buf));
     cJSON_AddStringToObject(o, "sys_descr", buf);
-    cJSON_AddStringToObject(o, "sys_name", c.sys_name);
-    cJSON_AddStringToObject(o, "sys_contact", c.sys_contact);
-    cJSON_AddStringToObject(o, "sys_location", c.sys_location);
-    cJSON_AddStringToObject(o, "engine_id", c.engine_id_hex);
+    cJSON_AddStringToObject(o, "sys_name", c->sys_name);
+    cJSON_AddStringToObject(o, "sys_contact", c->sys_contact);
+    cJSON_AddStringToObject(o, "sys_location", c->sys_location);
+    cJSON_AddStringToObject(o, "engine_id", c->engine_id_hex);
     cJSON *ifs = cJSON_AddArrayToObject(o, "interfaces");
+    cJSON *ents = cJSON_AddArrayToObject(o, "entities");
+    sa_free(c);
+    if (!ifs || !ents) {   /* audit L9: never add children to a parent that does not exist */
+        cJSON_Delete(o);
+        return NULL;
+    }
     for (int i = 1; i <= SNMP_AGENT_IF_COUNT; i++) {
         char alias[SNMP_AGENT_IF_ALIAS_MAX + 1];
         snmp_agent_get_if_alias(i, alias, sizeof(alias));
@@ -82,7 +93,6 @@ cJSON *snmp_agent_json_config(void)
         cJSON_AddStringToObject(e, "alias", alias);
         cJSON_AddItemToArray(ifs, e);
     }
-    cJSON *ents = cJSON_AddArrayToObject(o, "entities");
     for (int i = 1; i <= SNMP_AGENT_ENT_ROWS; i++) {
         char alias[SNMP_AGENT_ENT_STR_MAX + 1], asset[SNMP_AGENT_ENT_STR_MAX + 1];
         snmp_agent_get_entity_alias(i, alias, sizeof(alias), asset, sizeof(asset));
@@ -96,18 +106,17 @@ cJSON *snmp_agent_json_config(void)
     return o;
 }
 
-esp_err_t snmp_agent_json_set_config(const cJSON *in, char *msg, size_t n)
+static esp_err_t set_config_with(const cJSON *in, snmp_agent_config_t *c, char *msg, size_t n)
 {
     if (!cJSON_IsObject(in)) {
         msgf(msg, n, "expected a JSON object");
         return ESP_ERR_INVALID_ARG;
     }
-    snmp_agent_config_t c;
-    snmp_agent_get_config(&c);
+    snmp_agent_get_config(c);
     const cJSON *ver = cJSON_GetObjectItemCaseSensitive(in, "versions");
     if (ver) {
-        if (!cJSON_IsObject(ver) || !take_bool(ver, "v2c", &c.v2c_enabled, msg, n) ||
-            !take_bool(ver, "v3", &c.v3_enabled, msg, n)) {
+        if (!cJSON_IsObject(ver) || !take_bool(ver, "v2c", &c->v2c_enabled, msg, n) ||
+            !take_bool(ver, "v3", &c->v3_enabled, msg, n)) {
             if (!cJSON_IsObject(ver)) {
                 msgf(msg, n, "'versions' must be an object {v2c, v3}");
             }
@@ -118,12 +127,12 @@ esp_err_t snmp_agent_json_set_config(const cJSON *in, char *msg, size_t n)
             return ESP_ERR_INVALID_ARG;
         }
     }
-    if (!take_str(in, "community", c.community, sizeof(c.community), msg, n) ||
-        !take_str(in, "enterprise_oid", c.enterprise_oid, sizeof(c.enterprise_oid), msg, n) ||
-        !take_str(in, "engine_id", c.engine_id_hex, sizeof(c.engine_id_hex), msg, n) ||
-        !take_str(in, "sys_name", c.sys_name, sizeof(c.sys_name), msg, n) ||
-        !take_str(in, "sys_contact", c.sys_contact, sizeof(c.sys_contact), msg, n) ||
-        !take_str(in, "sys_location", c.sys_location, sizeof(c.sys_location), msg, n)) {
+    if (!take_str(in, "community", c->community, sizeof(c->community), msg, n) ||
+        !take_str(in, "enterprise_oid", c->enterprise_oid, sizeof(c->enterprise_oid), msg, n) ||
+        !take_str(in, "engine_id", c->engine_id_hex, sizeof(c->engine_id_hex), msg, n) ||
+        !take_str(in, "sys_name", c->sys_name, sizeof(c->sys_name), msg, n) ||
+        !take_str(in, "sys_contact", c->sys_contact, sizeof(c->sys_contact), msg, n) ||
+        !take_str(in, "sys_location", c->sys_location, sizeof(c->sys_location), msg, n)) {
         return ESP_ERR_INVALID_ARG;
     }
     /* aliases: validate all first */
@@ -176,7 +185,19 @@ esp_err_t snmp_agent_json_set_config(const cJSON *in, char *msg, size_t n)
         }
     }
     /* one validation, one RAM update, at most one write per NVS blob (and none if unchanged) */
-    return sa_config_apply(&c, &al, msg, n);
+    return sa_config_apply(c, &al, msg, n);
+}
+
+esp_err_t snmp_agent_json_set_config(const cJSON *in, char *msg, size_t n)
+{
+    snmp_agent_config_t *c = sa_malloc_big(sizeof(*c));   /* PSRAM, not the httpd stack (audit L7) */
+    if (!c) {
+        msgf(msg, n, "out of memory");
+        return ESP_ERR_NO_MEM;
+    }
+    esp_err_t err = set_config_with(in, c, msg, n);
+    sa_free(c);
+    return err;
 }
 
 /* ------------------------------------------------------------------ users */
@@ -188,11 +209,19 @@ static const char *level_of(const snmp_agent_user_t *u)
 
 cJSON *snmp_agent_json_users(void)
 {
-    snmp_agent_user_t u[SNMP_AGENT_MAX_USERS];
+    snmp_agent_user_t *u = sa_malloc_big(SNMP_AGENT_MAX_USERS * sizeof(*u));   /* 0.6 KB: PSRAM (L7) */
+    cJSON *a = u ? cJSON_CreateArray() : NULL;
+    if (!a) {
+        sa_free(u);
+        return NULL;
+    }
     size_t n = snmp_agent_list_users(u, SNMP_AGENT_MAX_USERS);
-    cJSON *a = cJSON_CreateArray();
     for (size_t i = 0; i < n; i++) {
         cJSON *o = cJSON_CreateObject();
+        if (!cJSON_AddItemToArray(a, o)) {
+            cJSON_Delete(o);
+            continue;
+        }
         cJSON_AddStringToObject(o, "name", u[i].name);
         cJSON_AddStringToObject(o, "auth", snmp_agent_auth_name(u[i].auth));
         cJSON_AddStringToObject(o, "priv", snmp_agent_priv_name(u[i].priv));
@@ -201,8 +230,8 @@ cJSON *snmp_agent_json_users(void)
         cJSON_AddStringToObject(o, "view", u[i].view);
         cJSON_AddBoolToObject(o, "needs_password", u[i].needs_password);
         cJSON_AddBoolToObject(o, "name_too_long", u[i].name_too_long);
-        cJSON_AddItemToArray(a, o);
     }
+    sa_free(u);
     return a;
 }
 
@@ -511,11 +540,14 @@ static void put_results(cJSON *out, const trap_call_t *c, uint32_t uptime, size_
         const snmp_agent_trap_receiver_t *rc = &c->rc[k];
         const snmp_agent_trap_result_t *res = &c->res[k];
         cJSON *o = cJSON_CreateObject();
+        if (!cJSON_AddItemToArray(arr, o)) {   /* no array (out of memory): o would leak (L9) */
+            cJSON_Delete(o);
+            o = NULL;   /* the cJSON_Add* below are no-ops; the counts stay right */
+        }
         cJSON_AddStringToObject(o, "host", rc->host);
         cJSON_AddNumberToObject(o, "port", rc->port);
         cJSON_AddStringToObject(o, "version", rc->v3 ? "v3" : "v2c");
         cJSON_AddBoolToObject(o, "inform", rc->inform);
-        cJSON_AddItemToArray(arr, o);
         if (k >= done) {
             cJSON_AddStringToObject(o, "status", "pending");
             continue;
@@ -609,11 +641,18 @@ static void job_progress(void *ctx, size_t done)
     sa_unlock();
 }
 
+/* Long-lived resources of the worker, made once when it starts (at boot, see
+ * snmp_agent_json_trap_start): the UDP socket (lwIP's mailbox queue and this task's netconn
+ * semaphore are internal RAM) and the message buffers (PSRAM). A job then allocates nothing
+ * in internal RAM, so nothing of it stays behind between other allocations (fragmentation). */
 static void job_worker(void *arg)
 {
     (void)arg;
+    int sock = sa_trap_socket_open();
+    uint8_t *work = sa_malloc_big(SA_TRAP_WORK_SIZE);
     for (;;) {
         sa_sig_take(s_job_wake, 1000);
+        sa_trap_socket_drain(sock);   /* late acks of finished jobs, strays */
         for (;;) {
             job_t *j = NULL;
             sa_lock();
@@ -632,7 +671,16 @@ static void job_worker(void *arg)
             /* a running slot is never reused or freed, so its call is read without the lock */
             char err[sizeof(j->err)] = "";
             uint32_t uptime = 0;
-            esp_err_t e = sa_trap_run(&j->call.req, j->call.res, &uptime, err, sizeof(err), job_progress, j);
+            if (sock < 0) {
+                sock = sa_trap_socket_open();   /* none at boot (no free socket): retry per job */
+            }
+            if (!work) {
+                work = sa_malloc_big(SA_TRAP_WORK_SIZE);
+            }
+            /* sock < 0 / work NULL: sa_trap_run makes and frees its own for this job */
+            esp_err_t e = sa_trap_run(&j->call.req, j->call.res, &uptime, err, sizeof(err), job_progress, j, sock,
+                                      work);
+            sa_trap_socket_drain(sock);
             int sent = 0, acked = 0, failed = 0;
             for (size_t k = 0; e == ESP_OK && k < j->call.req.nreceivers; k++) {
                 bool good = result_good(&j->call.res[k]);
@@ -660,9 +708,14 @@ static void job_worker(void *arg)
     }
 }
 
-/* Allocates the table and starts the worker on first use. */
+/* Allocates the table and starts the worker: at boot (snmp_agent_json_trap_start), else on
+ * first use. */
 static bool jobs_ready(void)
 {
+    sa_trap_lock();   /* creates the trap and save mutexes now, not at the first job or config write */
+    sa_trap_unlock();
+    sa_save_lock();
+    sa_save_unlock();
     sa_lock();
     bool ok = s_jobs != NULL;
     if (!ok) {
@@ -687,6 +740,11 @@ static bool jobs_ready(void)
     }
     sa_unlock();
     return ok;
+}
+
+esp_err_t snmp_agent_json_trap_start(void)
+{
+    return jobs_ready() ? ESP_OK : ESP_ERR_NO_MEM;
 }
 
 static job_t *job_find(uint32_t id)
@@ -819,6 +877,9 @@ esp_err_t snmp_agent_json_trap_submit(const cJSON *args, int wait_ms, cJSON **ou
     } else if (j) {
         *out = job_json(j);
         e = *out ? ESP_OK : ESP_ERR_NO_MEM;
+        if (!*out && err && n) {
+            snprintf(err, n, "out of memory for the answer; job %u was queued: poll it", (unsigned)id);
+        }
     } else {
         msgf(err, n, "trap job result no longer available");
         e = ESP_ERR_NOT_FOUND;

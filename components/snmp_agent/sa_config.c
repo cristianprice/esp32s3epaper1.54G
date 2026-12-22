@@ -215,36 +215,86 @@ bool sa_user_usable(const sa_user_t *u)
 
 /* ------------------------------------------------------------------ persistence */
 
-static void save_cfg(void)
+/* Audit L13: NVS writes take tens to hundreds of ms, and the SNMP task takes sa_lock for every
+ * request, so they happen after sa_unlock(). Each writer first takes sa_save_lock(), then
+ * sa_lock(): it changes RAM and copies the blob under both, and writes it with only the save
+ * lock held, so writes reach NVS in the order the changes were made (never an older blob
+ * over a newer one). Audit L7: the blobs (about 1 KB each) are in PSRAM, not on the caller's
+ * stack (httpd, mcp), and are allocated before anything changes (no memory: nothing changes). */
+typedef struct {
+    cfg_blob_t *cfg;
+    alias_blob_t *alias;
+    user_blob_t *user;
+    bool want_cfg, want_alias, want_user;   /* set under sa_lock when the blob must be written */
+    int user_slot;
+} pend_t;
+
+static bool pend_alloc(pend_t *p, bool cfg, bool alias, bool user)
 {
-    cfg_blob_t b = { .ver = CFG_VER, .cfg = g_sa.cfg };
-    sa_kv_set("cfg", &b, sizeof(b));
+    memset(p, 0, sizeof(*p));
+    p->cfg = cfg ? sa_calloc_big(1, sizeof(*p->cfg)) : NULL;
+    p->alias = alias ? sa_calloc_big(1, sizeof(*p->alias)) : NULL;
+    p->user = user ? sa_calloc_big(1, sizeof(*p->user)) : NULL;
+    if ((cfg && !p->cfg) || (alias && !p->alias) || (user && !p->user)) {
+        sa_free(p->user);
+        sa_free(p->alias);
+        sa_free(p->cfg);
+        return false;
+    }
+    return true;
 }
 
-static void save_alias(void)
+/* sa_lock held */
+static void pend_cfg(pend_t *p)
 {
-    alias_blob_t *b = sa_calloc_big(1, sizeof(*b));
-    if (!b) {
-        return;
-    }
-    b->ver = ALIAS_VER;
-    memcpy(b->if_alias, g_sa.if_alias, sizeof(b->if_alias));
-    memcpy(b->ent_alias, g_sa.ent_alias, sizeof(b->ent_alias));
-    memcpy(b->ent_asset, g_sa.ent_asset, sizeof(b->ent_asset));
-    sa_kv_set("alias", b, sizeof(*b));
-    sa_free(b);
+    p->cfg->ver = CFG_VER;
+    p->cfg->cfg = g_sa.cfg;
+    p->want_cfg = true;
 }
 
-static void save_user(int slot)
+/* sa_lock held */
+static void pend_alias(pend_t *p)
 {
-    char key[16];
-    snprintf(key, sizeof(key), "u%d", slot & 7);
-    if (!g_sa.users[slot].used) {
-        sa_kv_erase(key);
-        return;
+    p->alias->ver = ALIAS_VER;
+    memcpy(p->alias->if_alias, g_sa.if_alias, sizeof(p->alias->if_alias));
+    memcpy(p->alias->ent_alias, g_sa.ent_alias, sizeof(p->alias->ent_alias));
+    memcpy(p->alias->ent_asset, g_sa.ent_asset, sizeof(p->alias->ent_asset));
+    p->want_alias = true;
+}
+
+/* sa_lock held */
+static void pend_user(pend_t *p, int slot)
+{
+    p->user->ver = USER_VER;
+    p->user->user = g_sa.users[slot];
+    p->user_slot = slot;
+    p->want_user = true;
+}
+
+/* sa_save_lock held, sa_lock not held: writes what was copied, frees the blobs */
+static void pend_write(pend_t *p)
+{
+    if (p->want_cfg) {
+        sa_kv_set("cfg", p->cfg, sizeof(*p->cfg));
     }
-    user_blob_t b = { .ver = USER_VER, .user = g_sa.users[slot] };
-    sa_kv_set(key, &b, sizeof(b));
+    if (p->want_alias) {
+        sa_kv_set("alias", p->alias, sizeof(*p->alias));
+    }
+    if (p->want_user) {
+        char key[16];
+        snprintf(key, sizeof(key), "u%d", p->user_slot & 7);
+        if (p->user->user.used) {
+            sa_kv_set(key, p->user, sizeof(*p->user));
+        } else {
+            sa_kv_erase(key);
+        }
+    }
+    if (p->user) {
+        memset(p->user, 0, sizeof(*p->user));   /* localized keys */
+    }
+    sa_free(p->user);
+    sa_free(p->alias);
+    sa_free(p->cfg);
 }
 
 void sa_config_defaults(sa_state_t *s, const sa_board_t *b)
@@ -262,33 +312,34 @@ void sa_config_defaults(sa_state_t *s, const sa_board_t *b)
 
 esp_err_t sa_config_load(void)
 {
-    cfg_blob_t cb;
-    size_t len = sizeof(cb);
-    if (sa_kv_get("cfg", &cb, &len) && len == sizeof(cb) && cb.ver == CFG_VER) {
-        cb.cfg.community[SNMP_AGENT_NAME_MAX] = 0;
-        g_sa.cfg = cb.cfg;
+    /* the blobs in PSRAM, not on the 4 KB app_main stack (audit L7) */
+    pend_t b;
+    if (!pend_alloc(&b, true, true, true)) {
+        return ESP_ERR_NO_MEM;
     }
-    alias_blob_t *ab = sa_calloc_big(1, sizeof(*ab));
-    if (ab) {
-        len = sizeof(*ab);
-        if (sa_kv_get("alias", ab, &len) && len == sizeof(*ab) && ab->ver == ALIAS_VER) {
-            memcpy(g_sa.if_alias, ab->if_alias, sizeof(g_sa.if_alias));
-            memcpy(g_sa.ent_alias, ab->ent_alias, sizeof(g_sa.ent_alias));
-            memcpy(g_sa.ent_asset, ab->ent_asset, sizeof(g_sa.ent_asset));
-        }
-        sa_free(ab);
+    size_t len = sizeof(*b.cfg);
+    if (sa_kv_get("cfg", b.cfg, &len) && len == sizeof(*b.cfg) && b.cfg->ver == CFG_VER) {
+        b.cfg->cfg.community[SNMP_AGENT_NAME_MAX] = 0;
+        g_sa.cfg = b.cfg->cfg;
+    }
+    len = sizeof(*b.alias);
+    if (sa_kv_get("alias", b.alias, &len) && len == sizeof(*b.alias) && b.alias->ver == ALIAS_VER) {
+        memcpy(g_sa.if_alias, b.alias->if_alias, sizeof(g_sa.if_alias));
+        memcpy(g_sa.ent_alias, b.alias->ent_alias, sizeof(g_sa.ent_alias));
+        memcpy(g_sa.ent_asset, b.alias->ent_asset, sizeof(g_sa.ent_asset));
     }
     for (int i = 0; i < SNMP_AGENT_MAX_USERS; i++) {
         char key[16];
-        user_blob_t ub;
+        user_blob_t *ub = b.user;
         snprintf(key, sizeof(key), "u%d", i & 7);
-        len = sizeof(ub);
-        if (sa_kv_get(key, &ub, &len) && len == sizeof(ub) && ub.ver == USER_VER && ub.user.used) {
-            g_sa.users[i] = ub.user;
+        len = sizeof(*ub);
+        if (sa_kv_get(key, ub, &len) && len == sizeof(*ub) && ub->ver == USER_VER && ub->user.used) {
+            g_sa.users[i] = ub->user;
             g_sa.users[i].name[SNMP_AGENT_NAME_MAX] = 0;
             g_sa.users[i].view[SNMP_AGENT_NAME_MAX] = 0;
         }
     }
+    pend_write(&b);   /* nothing wanted: wipes and frees */
     /* snmpEngineBoots: incremented once per boot and saved (RFC 3414 2.2.2) */
     uint32_t boots = 0;
     len = sizeof(boots);
@@ -418,11 +469,17 @@ esp_err_t sa_config_apply(const snmp_agent_config_t *cfg, const sa_alias_update_
             return ESP_ERR_INVALID_ARG;
         }
     }
+    pend_t p;
+    if (!pend_alloc(&p, cfg != NULL, al != NULL, false)) {
+        set_msg(msg, n, "out of memory");
+        return ESP_ERR_NO_MEM;
+    }
+    sa_save_lock();
     sa_lock();
     if (cfg && !cfg_same(&g_sa.cfg, cfg)) {
         g_sa.cfg = *cfg;
         apply_derived();
-        save_cfg();
+        pend_cfg(&p);
     }
     bool alias_changed = false;
     for (int i = 0; al && i < SNMP_AGENT_IF_COUNT; i++) {
@@ -433,9 +490,11 @@ esp_err_t sa_config_apply(const snmp_agent_config_t *cfg, const sa_alias_update_
         alias_changed |= put_text(g_sa.ent_asset[i], sizeof(g_sa.ent_asset[0]), al->ent_asset[i]);
     }
     if (alias_changed) {
-        save_alias();
+        pend_alias(&p);
     }
     sa_unlock();
+    pend_write(&p);
+    sa_save_unlock();
     set_msg(msg, n, "");
     return ESP_OK;
 }
@@ -715,9 +774,16 @@ esp_err_t snmp_agent_add_user(const snmp_agent_user_t *u, const char *ap, const 
     }
     sa_user_t nu;
     err = make_user(u, ap, pp, NULL, &nu, msg, n);
+    pend_t p;
+    if (err == ESP_OK && !pend_alloc(&p, false, false, true)) {
+        set_msg(msg, n, "out of memory");
+        err = ESP_ERR_NO_MEM;
+    }
     if (err != ESP_OK) {
+        memset(&nu, 0, sizeof(nu));
         return err;
     }
+    sa_save_lock();
     sa_lock();
     int slot = -1;
     if (sa_user_find(u->name)) {
@@ -734,12 +800,15 @@ esp_err_t snmp_agent_add_user(const snmp_agent_user_t *u, const char *ap, const 
             set_msg(msg, n, "8 users already exist");
         } else {
             g_sa.users[slot] = nu;
-            save_user(slot);
+            pend_user(&p, slot);
             g_sa.cfg_version++;
             set_msg(msg, n, "");
         }
     }
     sa_unlock();
+    pend_write(&p);
+    sa_save_unlock();
+    memset(&nu, 0, sizeof(nu));
     return err;
 }
 
@@ -765,21 +834,31 @@ esp_err_t snmp_agent_update_user(const snmp_agent_user_t *u, const char *ap, con
     }
     sa_user_t nu;
     err = make_user(u, ap, pp, &old, &nu, msg, n);
+    pend_t p;
+    if (err == ESP_OK && !pend_alloc(&p, false, false, true)) {
+        set_msg(msg, n, "out of memory");
+        err = ESP_ERR_NO_MEM;
+    }
     if (err != ESP_OK) {
+        memset(&nu, 0, sizeof(nu));
         return err;
     }
+    sa_save_lock();
     sa_lock();
     err = ESP_ERR_NOT_FOUND;
     for (int i = 0; i < SNMP_AGENT_MAX_USERS; i++) {
         if (g_sa.users[i].used && !strcmp(g_sa.users[i].name, u->name)) {
             g_sa.users[i] = nu;
-            save_user(i);
+            pend_user(&p, i);
             g_sa.cfg_version++;
             err = ESP_OK;
             break;
         }
     }
     sa_unlock();
+    pend_write(&p);
+    sa_save_unlock();
+    memset(&nu, 0, sizeof(nu));
     set_msg(msg, n, err == ESP_OK ? "" : "no such user");
     return err;
 }
@@ -787,17 +866,24 @@ esp_err_t snmp_agent_update_user(const snmp_agent_user_t *u, const char *ap, con
 esp_err_t snmp_agent_remove_user(const char *name)
 {
     esp_err_t err = ESP_ERR_NOT_FOUND;
+    pend_t p;
+    if (!pend_alloc(&p, false, false, true)) {
+        return ESP_ERR_NO_MEM;
+    }
+    sa_save_lock();
     sa_lock();
     for (int i = 0; i < SNMP_AGENT_MAX_USERS && name; i++) {
         if (g_sa.users[i].used && !strcmp(g_sa.users[i].name, name)) {
             memset(&g_sa.users[i], 0, sizeof(g_sa.users[i]));
-            save_user(i);
+            pend_user(&p, i);   /* no longer used: erased */
             g_sa.cfg_version++;
             err = ESP_OK;
             break;
         }
     }
     sa_unlock();
+    pend_write(&p);
+    sa_save_unlock();
     return err;
 }
 

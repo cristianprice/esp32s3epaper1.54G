@@ -248,7 +248,8 @@ typedef struct {
 sim_index_t *sim_index_build(const sim_build_opts_t *o, sim_msgs_t *msgs)
 {
     uint32_t t0 = ssp_now_ms();
-    FILE *f = fopen(o->path, "rb");
+    char *fbuf;
+    FILE *f = sim_fopen_rb(o->path, &fbuf);   /* stdio buffer in PSRAM, not internal RAM */
     if (!f) {
         sim_msgs_add(msgs, true, 0, "cannot open %s", o->path);
         return NULL;
@@ -260,6 +261,7 @@ sim_index_t *sim_index_build(const sim_build_opts_t *o, sim_msgs_t *msgs)
     if (stat(o->path, &sb) != 0 || sb.st_size >= 0x7FFFFFFF) {
         sim_msgs_add(msgs, true, 0, "cannot stat file, or larger than 2 GB");
         fclose(f);
+        ssp_free(fbuf);
         return NULL;
     }
     sim_index_t *ix = ssp_calloc(1, sizeof(*ix));
@@ -404,6 +406,8 @@ sim_index_t *sim_index_build(const sim_build_opts_t *o, sim_msgs_t *msgs)
         sim_msgs_add(msgs, true, 0, "walk uses symbolic OIDs: re-record it with snmpwalk -On");
     fclose(f); /* reopened on demand by the cache */
     f = NULL;
+    ssp_free(fbuf);
+    fbuf = NULL;
     ix->path = ssp_malloc(strlen(o->path) + 1);
     if (!ix->path) {
         sim_msgs_add(msgs, true, 0, "out of memory");
@@ -436,6 +440,7 @@ fail:
         ssp_free(ix);
     }
     if (f) fclose(f);
+    ssp_free(fbuf);
     return NULL;
 }
 
@@ -443,6 +448,7 @@ void sim_index_free(sim_index_t *ix)
 {
     if (!ix) return;
     if (ix->f) fclose(ix->f);
+    ssp_free(ix->fbuf);
     ssp_free(ix->path);
     st_free(&ix->st);
     ssp_free(ix);

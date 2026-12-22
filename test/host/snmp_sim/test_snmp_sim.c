@@ -808,6 +808,102 @@ static void test_conflict(void)
     snmp_sim_deinit();
 }
 
+/* snmp_sim_save_async (MCP snmp_sim_save): the save runs in the worker, the caller waits at most
+ * wait_ms; a conflict (file replaced while edits exist) is merged by a re-index in the worker
+ * itself, which must not wait for its own queue. */
+static void wait_saved(const char *ds, snmp_sim_info_t *in)
+{
+    for (int i = 0; i < 500; i++) {
+        snmp_sim_info(ds, in);
+        if (!in->saving) return;
+        usleep(10000);
+    }
+}
+
+static void test_save_async(void)
+{
+    setup_dir("sa");
+    write_text(TMP "/sa/a.snmprec", "1.3.6.1.2.1.1.1.0|4|one\n1.3.6.1.2.1.1.5.0|4|name\n");
+    snmp_sim_config_t c = cfg_for("sa", true);
+    snmp_sim_init(&c);
+    snmp_sim_value_t v, nv;
+    CHECK(wait_value("a", "1.3.6.1.2.1.1.1.0", "one", 5000));
+    uint32_t o[16];
+    size_t n = oidp("1.3.6.1.2.1.1.5.0", o);
+    snmp_sim_value_from_text("s", "edited", &nv);
+    snmp_sim_info_t in;
+    snmp_sim_info("a", &in);
+    CHECK(!in.saving && in.last_save == -1);
+    /* within the wait: the result at once */
+    CHECK_EQ(snmp_sim_edit_set("a", o, n, &nv), SNMP_SIM_OK);
+    bool pending = true;
+    CHECK_EQ(snmp_sim_save_async("a", 5000, &pending), SNMP_SIM_OK);
+    CHECK(!pending);
+    snmp_sim_info("a", &in);
+    CHECK(!in.saving && in.last_save == SNMP_SIM_OK && in.overlay_count == 0);
+    char *t = read_all(TMP "/sa/a.snmprec", NULL);
+    CHECK(t && strcmp(t, "1.3.6.1.2.1.1.1.0|4|one\n1.3.6.1.2.1.1.5.0|4|edited\n") == 0);
+    free(t);
+    /* conflict merged in the worker; wait 0: pending, a second save is busy until it ends */
+    snmp_sim_value_from_text("s", "again", &nv);
+    CHECK_EQ(snmp_sim_edit_set("a", o, n, &nv), SNMP_SIM_OK);
+    usleep(1100000);   /* a different mtime second as well as a different size */
+    write_text(TMP "/sa/a.snmprec", "1.3.6.1.2.1.1.1.0|4|two!\n1.3.6.1.2.1.1.5.0|4|name\n1.3.6.1.2.1.1.6.0|4|room\n");
+    double t0 = now_us();
+    CHECK_EQ(snmp_sim_save_async("a", 0, &pending), SNMP_SIM_OK);
+    CHECK((now_us() - t0) / 1000 < 50);
+    if (pending) {
+        snmp_sim_info("a", &in);
+        bool busy = snmp_sim_save_async("a", 0, &pending) == SNMP_SIM_ERR_BUSY;
+        snmp_sim_info_t in2;
+        snmp_sim_info("a", &in2);
+        CHECK(busy || !in2.saving);   /* busy unless it finished in between */
+    }
+    wait_saved("a", &in);
+    CHECK(!in.saving && in.last_save == SNMP_SIM_OK && in.overlay_count == 0 && !in.conflict);
+    t = read_all(TMP "/sa/a.snmprec", NULL);
+    CHECK(t && strcmp(t, "1.3.6.1.2.1.1.1.0|4|two!\n1.3.6.1.2.1.1.5.0|4|again\n1.3.6.1.2.1.1.6.0|4|room\n") == 0);
+    free(t);
+    CHECK(get_s("a", "1.3.6.1.2.1.1.6.0", &v) == SNMP_SIM_OK && val_str(&v, "room"));
+    CHECK_EQ(snmp_sim_save_async("nope", 100, &pending), SNMP_SIM_ERR_NO_DATASET);
+    snmp_sim_deinit();
+}
+
+/* audit M13: all overlays together stay under overlay_budget bytes */
+static void test_overlay_budget(void)
+{
+    setup_dir("ob");
+    write_text(TMP "/ob/a.snmprec", "1.3.6.1.2.1.1.1.0|4|one\n");
+    write_text(TMP "/ob/b.snmprec", "1.3.6.1.2.1.1.1.0|4|two\n");
+    snmp_sim_config_t c = cfg_for("ob", false);
+    c.overlay_budget = 8 * 1024;
+    snmp_sim_init(&c);
+    snmp_sim_value_t v, big;
+    CHECK_EQ(get_s("a", "1.3.6.1.2.1.1.1.0", &v), SNMP_SIM_OK);
+    CHECK_EQ(get_s("b", "1.3.6.1.2.1.1.1.0", &v), SNMP_SIM_OK);
+    char text[1001];
+    memset(text, 'x', 1000);
+    text[1000] = 0;
+    snmp_sim_value_from_text("s", text, &big);
+    uint32_t o[16];
+    size_t n = oidp("1.3.6.1.4.1.99999.1.1", o);
+    int ok_a = 0, ok_b = 0;
+    snmp_sim_err_t e = SNMP_SIM_OK;
+    for (uint32_t i = 1; i <= 20 && e == SNMP_SIM_OK; i++) {   /* the two datasets share the budget */
+        o[n - 1] = i;
+        e = snmp_sim_edit_set(i & 1 ? "a" : "b", o, n, &big);
+        if (e == SNMP_SIM_OK && (i & 1)) ok_a++;
+        else if (e == SNMP_SIM_OK) ok_b++;
+    }
+    CHECK_EQ(e, SNMP_SIM_ERR_NO_MEM);
+    CHECK(ok_a + ok_b >= 4 && ok_a + ok_b <= 8);
+    CHECK_EQ(snmp_sim_discard("a"), SNMP_SIM_OK);
+    o[n - 1] = 99;
+    CHECK_EQ(snmp_sim_edit_set("b", o, n, &big), SNMP_SIM_OK);   /* freed budget is usable again */
+    CHECK_EQ(snmp_sim_discard("b"), SNMP_SIM_OK);
+    snmp_sim_deinit();
+}
+
 static void test_snmp_set_and_uptime(void)
 {
     setup_dir("set");
@@ -1146,6 +1242,8 @@ int main(int argc, char **argv)
     test_overlay_save(SNMP_SIM_FMT_SNMPREC, true);
     test_overlay_save(SNMP_SIM_FMT_WALK, true);
     printf("conflict\n"); test_conflict();
+    printf("async save (worker)\n"); test_save_async();
+    printf("overlay budget\n"); test_overlay_budget();
     printf("snmp set/uptime/sidecar\n"); test_snmp_set_and_uptime();
     printf("discovery\n"); test_discovery();
     printf("lru\n"); test_lru();

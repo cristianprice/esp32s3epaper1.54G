@@ -22,6 +22,9 @@ typedef struct {
 
 extern sa_fake_t sa_fake;
 
+/* > 0 while sa_malloc_big()/sa_calloc_big() allocate (PSRAM on the device); see test_alloc.c */
+extern __thread volatile int sa_posix_big;
+
 void sa_fake_reset(void);           /* default board, fake clock at 0, empty store */
 void sa_fake_kv_clear(void);
 int sa_fake_kv_count(void);

@@ -1038,8 +1038,36 @@ esp_err_t sa_trap_check(const snmp_agent_trap_t *req, char *err, size_t n)
     return ESP_OK;
 }
 
+int sa_trap_socket_open(void)
+{
+    int sock = (int)socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (sock < 0) {
+        return -1;
+    }
+    struct sockaddr_in any;
+    memset(&any, 0, sizeof(any));
+    any.sin_family = AF_INET;
+    any.sin_addr.s_addr = htonl(INADDR_ANY);
+    if (bind(sock, (struct sockaddr *)&any, sizeof(any)) != 0) {
+        close(sock);
+        return -1;
+    }
+    return sock;
+}
+
+void sa_trap_socket_drain(int sock)
+{
+    uint8_t b[16];
+    for (int i = 0; sock >= 0 && i < 64; i++) {
+        if (recv(sock, b, sizeof(b), MSG_DONTWAIT) < 0) {
+            break;   /* EAGAIN: empty */
+        }
+    }
+}
+
 esp_err_t sa_trap_run(const snmp_agent_trap_t *req, snmp_agent_trap_result_t *results, uint32_t *uptime_out,
-                      char *err, size_t n, void (*progress)(void *ctx, size_t done), void *ctx)
+                      char *err, size_t n, void (*progress)(void *ctx, size_t done), void *ctx, int sock,
+                      uint8_t *work)
 {
     if (!results) {
         ERR("no result array");
@@ -1060,24 +1088,26 @@ esp_err_t sa_trap_run(const snmp_agent_trap_t *req, snmp_agent_trap_result_t *re
     if (uptime_out) {
         *uptime_out = t.uptime;
     }
-    uint8_t *buf = sa_malloc_big(MSG_MAX * 3);
-    int sock = (int)socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    _Static_assert(SA_TRAP_WORK_SIZE == MSG_MAX * 3, "work buffer: message, PDU and receive buffer");
+    const bool own_sock = sock < 0, own_buf = work == NULL;
+    uint8_t *buf = own_buf ? sa_malloc_big(SA_TRAP_WORK_SIZE) : work;
+    if (own_sock) {
+        sock = sa_trap_socket_open();
+    }
     if (!buf || sock < 0) {
         ERR("no memory or socket");
-        sa_free(buf);
-        sa_free(t.vb);
-        if (sock >= 0) {
+        if (own_sock && sock >= 0) {
             close(sock);
         }
+        if (own_buf) {
+            sa_free(buf);
+        }
+        sa_free(t.vb);
         return ESP_ERR_NO_MEM;
     }
-    struct sockaddr_in any;
-    memset(&any, 0, sizeof(any));
-    any.sin_family = AF_INET;
-    any.sin_addr.s_addr = htonl(INADDR_ANY);
-    bind(sock, (struct sockaddr *)&any, sizeof(any));
 
-    /* No lock across the receivers (audit H3): each call has its own socket and buffers; the
+    /* No lock across the receivers (audit H3): each call has its own socket and buffers (the
+     * worker's are its own, direct callers get fresh ones); the
      * engine cache and the pacing bucket are locked only while read or updated. The whole call
      * stops at sa_trap_call_max_ms; receivers left then report "call time limit". */
     const int64_t limit = sa_now_us() + (int64_t)sa_trap_call_max_ms * 1000;
@@ -1100,8 +1130,13 @@ esp_err_t sa_trap_run(const snmp_agent_trap_t *req, snmp_agent_trap_result_t *re
             progress(ctx, i + 1);
         }
     }
-    close(sock);
-    sa_free(buf);
+    /* LIFO: the buffers allocated last go first */
+    if (own_sock) {
+        close(sock);
+    }
+    if (own_buf) {
+        sa_free(buf);
+    }
     sa_free(t.vb);
     return ESP_OK;
 }
@@ -1109,5 +1144,5 @@ esp_err_t sa_trap_run(const snmp_agent_trap_t *req, snmp_agent_trap_result_t *re
 esp_err_t snmp_agent_send_trap(const snmp_agent_trap_t *req, snmp_agent_trap_result_t *results, uint32_t *uptime_out,
                                char *err, size_t n)
 {
-    return sa_trap_run(req, results, uptime_out, err, n, NULL, NULL);
+    return sa_trap_run(req, results, uptime_out, err, n, NULL, NULL, -1, NULL);
 }

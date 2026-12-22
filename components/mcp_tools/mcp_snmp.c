@@ -117,8 +117,7 @@ static esp_err_t t_send_trap(const cJSON *args, mcp_result_t *res)
     if (e != ESP_OK) {
         return mcp_result_error(res, "%s", err[0] ? err : esp_err_to_name(e));
     }
-    mcp_result_json(res, o);
-    return ESP_OK;
+    return json_or_oom(res, o);   // never an empty result (mcp_result_json ignores NULL)
 }
 
 static esp_err_t t_trap_status(const cJSON *args, mcp_result_t *res)
@@ -133,8 +132,7 @@ static esp_err_t t_trap_status(const cJSON *args, mcp_result_t *res)
     if (e != ESP_OK) {
         return mcp_result_error(res, "%s", e == ESP_ERR_INVALID_ARG ? "job (from snmp_send_trap) required" : "out of memory");
     }
-    mcp_result_json(res, o);
-    return ESP_OK;
+    return json_or_oom(res, o);
 }
 
 // ---- simulation ----
@@ -146,7 +144,7 @@ static esp_err_t sim_done(mcp_result_t *res, int err, const char *name, const ch
     }
     char m2[MSG_LEN];
     cJSON *o = NULL;
-    if (api_sim_snmp_info_json(name, &o, m2, sizeof m2) != 0) {
+    if (api_sim_snmp_info_json(name, &o, m2, sizeof m2) != 0 || o == NULL) {
         mcp_result_text(res, "done");
         return ESP_OK;
     }
@@ -180,8 +178,7 @@ static esp_err_t t_sim_info(const cJSON *args, mcp_result_t *res)
     if (api_sim_snmp_info_json(name, &o, msg, sizeof msg) != 0) {
         return mcp_result_error(res, "%s", msg);
     }
-    mcp_result_json(res, o);
-    return ESP_OK;
+    return json_or_oom(res, o);
 }
 
 static esp_err_t t_sim_walk(const cJSON *args, mcp_result_t *res)
@@ -198,8 +195,7 @@ static esp_err_t t_sim_walk(const cJSON *args, mcp_result_t *res)
     if (err != 0) {
         return mcp_result_error(res, "%s", msg);
     }
-    mcp_result_json(res, o);
-    return ESP_OK;
+    return json_or_oom(res, o);
 }
 
 static esp_err_t t_sim_set(const cJSON *args, mcp_result_t *res)
@@ -230,6 +226,13 @@ static esp_err_t t_sim_delete(const cJSON *args, mcp_result_t *res)
     return sim_done(res, api_sim_snmp_delete(name, mcp_arg_str(args, "oid", NULL), msg, sizeof msg), name, msg);
 }
 
+// The save rewrites the file, syncs and re-indexes it (seconds for a big dataset): it runs in
+// the simulator's worker, never in this task (the 8080 server task for small MCP bodies, audit
+// M11, as REST's async worker). This call waits at most SIM_SAVE_WAIT_MS, below MCP's 2 s
+// inline lock wait, then answers with the info ("saving": true); snmp_sim_info shows
+// saving/last_save.
+#define SIM_SAVE_WAIT_MS 1500
+
 static esp_err_t t_sim_save(const cJSON *args, mcp_result_t *res)
 {
     const char *name = need_name(args, res);
@@ -237,7 +240,21 @@ static esp_err_t t_sim_save(const cJSON *args, mcp_result_t *res)
         return ESP_OK;
     }
     char msg[MSG_LEN];
-    return sim_done(res, api_sim_snmp_save(name, msg, sizeof msg), name, msg);
+    bool pending = false;
+    int err = api_sim_snmp_save_async(name, SIM_SAVE_WAIT_MS, &pending, msg, sizeof msg);
+    if (err != 0 || !pending) {
+        return sim_done(res, err, name, msg);
+    }
+    cJSON *o = NULL;
+    if (api_sim_snmp_info_json(name, &o, msg, sizeof msg) != 0 || o == NULL) {
+        mcp_result_text(res, "saving in the background; poll snmp_sim_info until saving is false");
+        return ESP_OK;
+    }
+    // "saving": true is in the info already ("state" is the dataset's own state)
+    cJSON_AddStringToObject(o, "note", "the save goes on in the background: poll snmp_sim_info until saving is "
+                                       "false, then last_save is ok or the error");
+    mcp_result_json(res, o);
+    return ESP_OK;
 }
 
 static esp_err_t t_sim_discard(const cJSON *args, mcp_result_t *res)
@@ -398,7 +415,9 @@ static const mcp_tool_t TOOLS[] = {
       t_sim_delete },
     { "snmp_sim_save",
       "Writes the live edits of a dataset into its file (.tmp, fsync, rename; keeps the file's format) and clears "
-      "the overlay. Also resolves the conflict state (file changed on the card while edits existed) by merging.",
+      "the overlay. Also resolves the conflict state (file changed on the card while edits existed) by merging. "
+      "Runs in the background: answers within about 1.5 s with the dataset info; if it shows saving: true, "
+      "poll snmp_sim_info until saving is false (last_save then says ok or the error).",
       "{\"type\":\"object\",\"properties\":{" NAME_PROP "},\"required\":[\"name\"]}", t_sim_save },
     { "snmp_sim_discard", "Drops the unsaved live edits of a dataset (also resolves a conflict in favour of the file).",
       "{\"type\":\"object\",\"properties\":{" NAME_PROP "},\"required\":[\"name\"]}", t_sim_discard },

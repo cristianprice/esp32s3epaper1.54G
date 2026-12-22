@@ -71,8 +71,10 @@ static snmp_agent_ds_result_t ds_get(const char *name, const uint32_t *oid, size
 }
 
 // snmp_sim returns OIDs of up to SNMP_SIM_OID_MAX sub-ids; lwIP takes SNMP_MAX_OBJ_ID_LEN (64).
-// OIDs that do not fit are skipped, so a walk continues past them instead of ending.
-#define DS_SKIP_MAX 256
+// OIDs that do not fit are skipped, so a walk continues past them instead of ending. At most
+// 16 in a row (audit L12: each skip is a dataset lookup under the agent's request lock, and a
+// GETBULK repeats this per repetition).
+#define DS_SKIP_MAX 16
 static snmp_agent_ds_result_t ds_next(const char *name, const uint32_t *oid, size_t oid_len, uint32_t *next,
                                       size_t *next_len, snmp_agent_value_t *out, void *ctx)
 {
@@ -222,6 +224,7 @@ static esp_err_t sim_start(void)
 {
     snmp_sim_config_t c;
     snmp_sim_default_config(&c);   // /sdcard/snmp, 3 MB index budget, 256 KB cache, 4 open files
+    c.worker_stack = 8192;         // PSRAM; the worker also runs MCP saves (file write + re-index)
     c.uptime_cs = uptime_cs;
     snmp_sim_err_t serr = snmp_sim_init(&c);
     if (serr != SNMP_SIM_OK) {
@@ -261,6 +264,11 @@ esp_err_t api_snmp_start(void)
 {
     snmp_agent_set_app_hooks(&APP_HOOKS);
     snmp_agent_set_trap_done_hook(on_trap_done, NULL);
+    // The trap worker and what it keeps (TCB, signals, UDP socket) now, with the other boot-time
+    // allocations, not in the middle of the free internal heap at the first trap.
+    if (snmp_agent_json_trap_start() != ESP_OK) {
+        ESP_LOGW(TAG, "trap worker not started (no memory): the first trap request retries");
+    }
     s_init_done = xSemaphoreCreateBinary();
     TaskHandle_t t = NULL;
     if (s_init_done == NULL ||

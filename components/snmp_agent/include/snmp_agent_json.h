@@ -72,6 +72,12 @@ cJSON *snmp_agent_json_send_trap(const cJSON *args, char *err, size_t err_len);
 #define SNMP_AGENT_TRAP_JOBS_KEPT     8    // finished jobs stay pollable until their slot is reused
 esp_err_t snmp_agent_json_trap_submit(const cJSON *args, int wait_ms, cJSON **out, char *err, size_t err_len);
 
+// Starts the "snmp_trap" worker with everything it keeps (job table, signals, the trap mutex,
+// one UDP socket, message buffers). Call once at boot, after the network stack is up: the
+// small internal allocations then sit with the other boot-time ones instead of splitting a
+// large free block at the first trap. Without it the first submit starts the worker.
+esp_err_t snmp_agent_json_trap_start(void);
+
 // The job as above; a job that failed on a live varbind: {"job","state":"error","error":"..."}.
 // ESP_ERR_NOT_FOUND for an unknown job or one whose slot was reused.
 esp_err_t snmp_agent_json_trap_status(uint32_t job, cJSON **out);

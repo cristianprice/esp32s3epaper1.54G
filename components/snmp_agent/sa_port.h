@@ -18,6 +18,10 @@ void sa_req_unlock(void);
 /* One trap/inform call at a time. */
 void sa_trap_lock(void);
 void sa_trap_unlock(void);
+/* Orders NVS writes of the configuration: taken before sa_lock and held across the write, so
+ * sa_lock is never held while NVS writes (audit L13). */
+void sa_save_lock(void);
+void sa_save_unlock(void);
 
 int64_t sa_now_us(void);              /* monotonic, since boot */
 uint32_t sa_uptime_cs(void);          /* sysUpTime (hundredths of a second since boot) */

@@ -135,6 +135,7 @@ void sim_msgs_free(sim_msgs_t *ms);
 typedef struct sim_index {
     uint32_t id;            /* cache key, unique per build */
     FILE    *f;             /* open on demand by the cache (NULL = closed) */
+    char    *fbuf;          /* f's stdio buffer (PSRAM), freed after fclose */
     char    *path;
     bool     stale;         /* reopened file no longer matches */
     snmp_sim_format_t fmt;
@@ -217,5 +218,13 @@ const sim_ov_ent_t *sim_ov_next(const sim_overlay_t *ov, const uint8_t *key, siz
 void sim_ov_clear(sim_overlay_t *ov, uint32_t max_seq); /* drop entries with seq <= max_seq */
 bool sim_ov_copy(const sim_overlay_t *src, sim_overlay_t *dst);
 void sim_ov_free(sim_overlay_t *ov);
+/* fopen(path, "rb") with a SIM_STDIO_BUF stdio buffer in PSRAM (*buf, free it after fclose):
+ * newlib's own buffer is plain malloc, so internal RAM on the device, and the cache keeps files
+ * open for long (internal heap fragmentation). Unbuffered if the buffer cannot be had. */
+#define SIM_STDIO_BUF 4096
+FILE *sim_fopen_rb(const char *path, char **buf);
+/* Bytes held by all overlays (and save snapshots) together; the cost of one more entry. */
+size_t sim_ov_bytes(void);
+size_t sim_ov_cost(size_t klen, const snmp_sim_value_t *val);
 snmp_sim_value_t *sim_value_dup(const snmp_sim_value_t *v);
 void sim_value_copy(snmp_sim_value_t *dst, const snmp_sim_value_t *src);

@@ -43,7 +43,7 @@
 
 /* ------------------------------------------------------------------ locks, time, memory */
 
-static SemaphoreHandle_t s_lock, s_req, s_trap;
+static SemaphoreHandle_t s_lock, s_req, s_trap, s_save;
 static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
 
 static SemaphoreHandle_t get_mutex(SemaphoreHandle_t *m)
@@ -69,6 +69,8 @@ void sa_req_lock(void) { xSemaphoreTakeRecursive(get_mutex(&s_req), portMAX_DELA
 void sa_req_unlock(void) { xSemaphoreGiveRecursive(s_req); }
 void sa_trap_lock(void) { xSemaphoreTakeRecursive(get_mutex(&s_trap), portMAX_DELAY); }
 void sa_trap_unlock(void) { xSemaphoreGiveRecursive(s_trap); }
+void sa_save_lock(void) { xSemaphoreTakeRecursive(get_mutex(&s_save), portMAX_DELAY); }
+void sa_save_unlock(void) { xSemaphoreGiveRecursive(s_save); }
 
 int64_t sa_now_us(void) { return esp_timer_get_time(); }
 /* same base as lwIP's sysUpTime (sys_now() / 10) */
@@ -163,7 +165,9 @@ typedef struct {
  * wrong key that gets cached and saved (audit M10). */
 void *sa_hash_begin(int alg)
 {
-    hash_t *h = calloc(1, sizeof(*h));
+    /* PSRAM like mbedTLS's own contexts (CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC): a key derivation
+     * in a trap job leaves no small internal allocation behind */
+    hash_t *h = sa_calloc_big(1, sizeof(*h));
     if (!h) {
         return NULL;
     }
@@ -171,7 +175,7 @@ void *sa_hash_begin(int alg)
     const mbedtls_md_info_t *info = mbedtls_md_info_from_type(alg == SA_HASH_MD5 ? MBEDTLS_MD_MD5 : MBEDTLS_MD_SHA1);
     if (!info || mbedtls_md_setup(&h->c, info, 0) != 0 || mbedtls_md_starts(&h->c) != 0) {
         mbedtls_md_free(&h->c);
-        free(h);
+        sa_free(h);
         return NULL;
     }
     return h;
@@ -194,7 +198,7 @@ bool sa_hash_end(void *p, uint8_t out[20])
     }
     bool ok = !h->bad && mbedtls_md_finish(&h->c, out) == 0;
     mbedtls_md_free(&h->c);
-    free(h);
+    sa_free(h);
     if (!ok) {
         memset(out, 0, 20);
     }

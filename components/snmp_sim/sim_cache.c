@@ -54,11 +54,24 @@ void sim_cache_destroy(sim_cache_t *c)
     ssp_free(c);
 }
 
+FILE *sim_fopen_rb(const char *path, char **buf)
+{
+    *buf = NULL;
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    *buf = ssp_malloc(SIM_STDIO_BUF);
+    if (*buf) setvbuf(f, *buf, _IOFBF, SIM_STDIO_BUF);
+    else setvbuf(f, NULL, _IONBF, 0);
+    return f;
+}
+
 static void close_slot(sim_cache_t *c, uint32_t i)
 {
     sim_index_t *ix = c->open[i];
     if (ix->f) fclose(ix->f);
     ix->f = NULL;
+    ssp_free(ix->fbuf);
+    ix->fbuf = NULL;
     memmove(&c->open[i], &c->open[i + 1], (c->nopen - i - 1) * sizeof(c->open[0]));
     c->nopen--;
 }
@@ -74,15 +87,18 @@ static FILE *file_of(sim_cache_t *c, sim_index_t *ix)
     }
     if (ix->stale || !ix->path) return NULL;
     if (c->nopen >= c->max_files) close_slot(c, 0);
-    FILE *f = fopen(ix->path, "rb");
+    char *fbuf;
+    FILE *f = sim_fopen_rb(ix->path, &fbuf);   /* stdio buffer in PSRAM, not internal RAM */
     if (!f) return NULL;
     struct stat st;   /* by path: FATFS fstat() has no mtime (see sim_index_build) */
     if (stat(ix->path, &st) != 0 || (uint32_t)st.st_size != ix->file_size || (int64_t)st.st_mtime != ix->mtime) {
         fclose(f);
+        ssp_free(fbuf);
         ix->stale = true; /* replaced since the index was built */
         return NULL;
     }
     ix->f = f;
+    ix->fbuf = fbuf;
     c->open[c->nopen++] = ix;
     return f;
 }

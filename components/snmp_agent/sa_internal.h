@@ -61,10 +61,10 @@ size_t sa_mib_modules(const sa_mib_module_t **out, size_t max);
 bool sa_mib_read(const uint32_t *oid, size_t len, sa_val_t *v);
 bool sa_mib_read_next(const uint32_t *oid, size_t len, sa_oid_t *next, sa_val_t *v);
 
-extern sa_mib_module_t sa_mod_interfaces;   /* 1.3.6.1.2.1.2   */
-extern sa_mib_module_t sa_mod_ifmib;        /* 1.3.6.1.2.1.31  */
-extern sa_mib_module_t sa_mod_entity;       /* 1.3.6.1.2.1.47  */
-extern sa_mib_module_t sa_mod_sensor;       /* 1.3.6.1.2.1.99  */
+extern const sa_mib_module_t sa_mod_interfaces; /* 1.3.6.1.2.1.2   */
+extern const sa_mib_module_t sa_mod_ifmib; /* 1.3.6.1.2.1.31  */
+extern const sa_mib_module_t sa_mod_entity; /* 1.3.6.1.2.1.47  */
+extern const sa_mib_module_t sa_mod_sensor; /* 1.3.6.1.2.1.99  */
 extern sa_mib_module_t sa_mod_private;      /* <enterprise>.2   */
 
 /* ------------------------------------------------------------------ interfaces (sa_mib_if.c) */
@@ -223,9 +223,21 @@ bool sa_trap_oid_parse(const char *s, sa_oid_t *o);
 
 /* sa_trap.c: pacing state is internal */
 esp_err_t sa_trap_check(const snmp_agent_trap_t *req, char *err, size_t n);   /* no live reads, no I/O */
-/* snmp_agent_send_trap() with a progress callback (receivers finished so far) */
+/* snmp_agent_send_trap() with a progress callback (receivers finished so far). sock and work
+ * are the trap worker's long-lived UDP socket and SA_TRAP_WORK_SIZE buffer (PSRAM); with
+ * sock < 0 or work NULL the call makes its own and frees them before it returns (direct
+ * callers, which may run concurrently). */
+#define SA_TRAP_WORK_SIZE (1472 * 3)
 esp_err_t sa_trap_run(const snmp_agent_trap_t *req, snmp_agent_trap_result_t *results, uint32_t *uptime_out,
-                      char *err, size_t n, void (*progress)(void *ctx, size_t done), void *ctx);
+                      char *err, size_t n, void (*progress)(void *ctx, size_t done), void *ctx, int sock,
+                      uint8_t *work);
+/* The trap worker's socket: one UDP socket bound to an ephemeral port, kept for the worker's
+ * lifetime (fragmentation: a socket per job put lwIP's mailbox queue in internal RAM between
+ * other allocations, and the first one the task's netconn semaphore). -1 if none. */
+int sa_trap_socket_open(void);
+/* Drops datagrams queued on the worker's socket (late acks, strays), so none keeps an RX
+ * buffer between jobs. Never blocks. */
+void sa_trap_socket_drain(int sock);
 extern int sa_trap_call_max_ms;   /* wall-clock cap of one call (SNMP_AGENT_TRAP_CALL_MAX_MS; tests lower it) */
 uint32_t sa_engine_time(void);
 
