@@ -280,7 +280,12 @@ sim_index_t *sim_index_build(const sim_build_opts_t *o, sim_msgs_t *msgs)
     size_t prevl = 0;
     uint32_t ordinal = 0, uniq = 0, symbolic = 0, dups = 0, skipped = 0, prev_line = 0;
     sim_rec_t rec;
+    uint32_t polled = 0;
     while (sim_rd_next(&rd, &rec)) {
+        if (o->cancel && (++polled & 255) == 0 && o->cancel(o->cancel_ctx)) {
+            sim_msgs_add(msgs, true, 0, "indexing stopped: the file is being replaced");
+            goto fail;
+        }
         if (rec.kind == SIM_RK_TOO_LONG) {
             sim_msgs_add(msgs, true, rec.line, "record longer than %d bytes, ignored", SNMP_SIM_RECORD_MAX);
             continue;

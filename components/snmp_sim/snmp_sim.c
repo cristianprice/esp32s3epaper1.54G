@@ -29,6 +29,7 @@ typedef struct {
     snmp_sim_state_t state;
     bool     conflict, req, busy;
     bool     hold;      /* file being written by an uploader */
+    bool     stale;     /* written while a build/save ran: its result is dropped (audit M7) */
     sim_msgs_t msgs;
     uint32_t last_check, last_use, build_ms;
     bool     known;
@@ -308,10 +309,22 @@ static void install(ds_t *d, sim_index_t *ix, sim_msgs_t *msgs, uint32_t clear_s
     if (free_old) idx_destroy(old);
 }
 
-/* Builds the index for d (d->busy must be set). Retries if the file changes while scanning. */
-static sim_index_t *build(ds_t *d, sim_msgs_t *msgs)
+/* An uploader started writing the file (begin_write) since the build began. */
+static bool build_cancelled(void *ctx)
+{
+    ds_t *d = ctx;
+    ssp_mutex_lock(d->lock, UINT32_MAX);
+    bool c = d->hold || d->stale;
+    ssp_mutex_unlock(d->lock);
+    return c;
+}
+
+/* Builds the index for d (d->busy must be set). Retries if the file changes while scanning.
+ * *cancelled: an uploader took the file meanwhile; the caller drops the result (see drop_build). */
+static sim_index_t *build(ds_t *d, sim_msgs_t *msgs, bool *cancelled)
 {
     char path[PATH_LEN];
+    *cancelled = false;
     ssp_mutex_lock(d->lock, UINT32_MAX);
     memcpy(path, d->path, sizeof path);
     snmp_sim_format_t fmt = d->fmt;
@@ -319,10 +332,15 @@ static sim_index_t *build(ds_t *d, sim_msgs_t *msgs)
     for (int attempt = 0; attempt < 3; attempt++) {
         sim_build_opts_t o = {
             .path = path, .fmt = fmt, .budget = budget_for(d), .sparse_step = G->cfg.sparse_step,
-            .reclaim = reclaim_cb, .reclaim_ctx = d,
+            .reclaim = reclaim_cb, .reclaim_ctx = d, .cancel = build_cancelled, .cancel_ctx = d,
         };
         sim_msgs_free(msgs);
         sim_index_t *ix = sim_index_build(&o, msgs);
+        if (build_cancelled(d)) {   /* also when it finished: it may have read a half-written file */
+            sim_index_free(ix);
+            *cancelled = true;
+            return NULL;
+        }
         if (!ix) return NULL;
         int64_t sz, mt;
         if (stat_file(path, &sz, &mt) && sz == ix->file_size && mt == ix->mtime) return ix;
@@ -331,6 +349,18 @@ static sim_index_t *build(ds_t *d, sim_msgs_t *msgs)
     }
     sim_msgs_add(msgs, true, 0, "file keeps changing while being indexed");
     return NULL;
+}
+
+/* A build that an upload overtook: nothing is installed, the dataset stays queued and is
+ * indexed again once the upload ends (end_write) or right away if it already has. */
+static void drop_build(ds_t *d)
+{
+    ssp_mutex_lock(d->lock, UINT32_MAX);
+    d->busy = false;
+    d->stale = false;
+    d->req = true;
+    ssp_mutex_unlock(d->lock);
+    if (G->cfg.background) ssp_event_signal(G->ev);
 }
 
 static void run_pending(ds_t *d)
@@ -342,11 +372,17 @@ static void run_pending(ds_t *d)
     }
     d->req = false;
     d->busy = true;
+    d->stale = false;
     if (!d->idx) d->state = SNMP_SIM_ST_INDEXING;
     ssp_mutex_unlock(d->lock);
     sim_msgs_t msgs = {0};
-    sim_index_t *ix = build(d, &msgs);
-    install(d, ix, &msgs, 0, false);
+    bool cancelled;
+    sim_index_t *ix = build(d, &msgs, &cancelled);
+    if (cancelled) {
+        drop_build(d);
+    } else {
+        install(d, ix, &msgs, 0, false);
+    }
     sim_msgs_free(&msgs);
 }
 
@@ -705,17 +741,14 @@ void snmp_sim_file_begin_write(const char *path)
         if (G->ds[i].used && strcmp(G->ds[i].path, path) == 0) d = &G->ds[i];
     ssp_mutex_unlock(G->g);
     if (d) {
+        /* Never waits (audit M7: this runs in the writer's task, which can be httpd or an FTP
+         * session). A running build notices `hold`/`stale` within a few hundred records, stops
+         * and leaves the dataset queued; whatever it read is dropped. A running save checks
+         * them before it renames its file over the dataset. */
         ssp_mutex_lock(d->lock, UINT32_MAX);
         d->hold = true;
+        if (d->busy) d->stale = true;
         ssp_mutex_unlock(d->lock);
-        /* a running build keeps its own handle until it ends: wait for it */
-        for (int i = 0; i < 6000; i++) {
-            ssp_mutex_lock(d->lock, UINT32_MAX);
-            bool busy = d->busy;
-            ssp_mutex_unlock(d->lock);
-            if (!busy) break;
-            ssp_sleep_ms(10);
-        }
     }
     sim_cache_close_path(G->cache, path);
 }
@@ -1187,9 +1220,18 @@ snmp_sim_err_t snmp_sim_save(const char *name)
         if (ssp_fsync(s.f) != 0) err = SNMP_SIM_ERR_IO;
         if (fclose(s.f) != 0) err = SNMP_SIM_ERR_IO;
         if (!err) {
-            /* FATFS: never unlink/rename a file that is still open */
-            sim_cache_close_path(G->cache, path);
-            if (ssp_replace(tmp, path) != 0) err = SNMP_SIM_ERR_IO;
+            /* Under d->lock, so an uploader's begin_write cannot slip in between the check and
+             * the rename (it waits for the rename only). An upload that already started wins:
+             * the edits stay in the overlay and the save answers busy. */
+            ssp_mutex_lock(d->lock, UINT32_MAX);
+            if (d->hold || d->stale) {
+                err = SNMP_SIM_ERR_BUSY;
+            } else {
+                /* FATFS: never unlink/rename a file that is still open */
+                sim_cache_close_path(G->cache, path);
+                if (ssp_replace(tmp, path) != 0) err = SNMP_SIM_ERR_IO;
+            }
+            ssp_mutex_unlock(d->lock);
         }
         if (err) remove(tmp);
     }
@@ -1198,13 +1240,30 @@ snmp_sim_err_t snmp_sim_save(const char *name)
 
     sim_msgs_t msgs = {0};
     sim_index_t *nix = NULL;
-    if (!err) nix = build(d, &msgs);
+    bool cancelled = false;
+    if (!err) nix = build(d, &msgs, &cancelled);
     ssp_mutex_lock(d->lock, UINT32_MAX);
     bool f = idx_unref(ix);
-    if (err) d->busy = false;
+    if (err) {
+        d->busy = false;
+        if (d->stale) { /* an upload began during the save: index it once it ends */
+            d->stale = false;
+            d->req = true;
+        }
+    }
+    if (cancelled) {
+        /* saved, then an upload took the file before the re-index: the saved edits are in the
+         * replaced file, so they leave the overlay; the upload's file is indexed next */
+        sim_ov_clear(&d->ov, snap_seq);
+        d->conflict = false;
+    }
     ssp_mutex_unlock(d->lock);
     if (f) idx_destroy(ix);
-    if (!err) install(d, nix, &msgs, snap_seq, true); /* also clears busy */
+    if (cancelled) {
+        drop_build(d);
+    } else if (!err) {
+        install(d, nix, &msgs, snap_seq, true); /* also clears busy */
+    }
     sim_msgs_free(&msgs);
     return err;
 }

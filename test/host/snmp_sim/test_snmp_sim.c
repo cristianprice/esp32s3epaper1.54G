@@ -434,6 +434,53 @@ static void test_upload_protocol(void)
     snmp_sim_deinit();
 }
 
+/* Audit M7: begin_write never waits for a running build (it runs in the writer's task); the
+ * build stops, nothing it read is installed, and the uploaded file is indexed afterwards. */
+static bool wait_value(const char *ds, const char *oid, const char *want, double max_ms)
+{
+    snmp_sim_value_t v;
+    double t0 = now_us();
+    while ((now_us() - t0) / 1000 < max_ms) {
+        if (get_s(ds, oid, &v) == SNMP_SIM_OK && val_str(&v, want)) return true;
+        usleep(20000);
+    }
+    return false;
+}
+
+static void test_upload_during_build(void)
+{
+    setup_dir("ub");
+    snmp_sim_config_t c = cfg_for("ub", true);
+    for (int round = 0; round < 2; round++) {
+        /* round 0: the upload is still running when the build stops; round 1: it has ended */
+        gen_file(TMP "/ub/u.snmprec", SNMP_SIM_FMT_SNMPREC, 20, 20000);
+        snmp_sim_init(&c);
+        CHECK_EQ(snmp_sim_reindex("u", false), SNMP_SIM_OK);
+        usleep(100000); /* the worker is indexing 400k records now */
+        snmp_sim_info_t in;
+        snmp_sim_info("u", &in);
+        CHECK(in.reindexing);
+        double t0 = now_us();
+        snmp_sim_file_begin_write(TMP "/ub/u.snmprec");
+        double dt = (now_us() - t0) / 1000;
+        printf("  upload during build (round %d): begin_write took %.2f ms\n", round, dt);
+        CHECK(dt < 50);
+        write_text(TMP "/ub/u.snmprec", "1.3.6.1.2.1.1.1.0|4|uploaded\n");
+        if (round == 0) {
+            usleep(300000);
+            snmp_sim_value_t v;
+            CHECK_EQ(get_s("u", "1.3.6.1.2.1.1.1.0", &v), SNMP_SIM_ERR_NOT_READY); /* held */
+        }
+        snmp_sim_file_end_write(TMP "/ub/u.snmprec");
+        CHECK(wait_value("u", "1.3.6.1.2.1.1.1.0", "uploaded", 10000));
+        snmp_sim_info("u", &in);
+        CHECK_EQ(in.oid_count, 1);
+        CHECK_EQ(in.errors, 0);
+        CHECK(!in.reindexing);
+        snmp_sim_deinit();
+    }
+}
+
 static void test_crlf(void)
 {
     setup_dir("crlf");
@@ -1086,6 +1133,7 @@ int main(int argc, char **argv)
     printf("crlf\n"); test_crlf();
     printf("long records\n"); test_long_records();
     printf("upload protocol\n"); test_upload_protocol();
+    printf("upload during build\n"); test_upload_during_build();
     printf("roundtrip 100k\n");
     test_roundtrip_100k(SNMP_SIM_FMT_SNMPREC, false);
     test_roundtrip_100k(SNMP_SIM_FMT_WALK, false);

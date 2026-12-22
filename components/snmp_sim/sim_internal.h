@@ -159,6 +159,10 @@ typedef struct {
      * larger budget (or the same one). */
     size_t (*reclaim)(void *ctx, size_t need);
     void    *reclaim_ctx;
+    /* Polled every few hundred records: true stops the build (NULL is returned), for example
+     * when an uploader starts replacing the file. May be NULL. */
+    bool   (*cancel)(void *ctx);
+    void    *cancel_ctx;
 } sim_build_opts_t;
 
 /* Builds an index; returns NULL on fatal errors (messages explain). */
