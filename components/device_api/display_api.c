@@ -54,6 +54,7 @@ const char *api_display_http_status(esp_err_t err)
     case ESP_ERR_INVALID_SIZE: return "413 Payload Too Large";
     case ESP_ERR_NOT_SUPPORTED: return "415 Unsupported Media Type";
     case ESP_ERR_INVALID_RESPONSE:
+    case ESP_ERR_TIMEOUT:
     case ESP_ERR_NO_MEM: return "503 Service Unavailable";
     default: return "500 Internal Server Error";
     }
@@ -434,6 +435,9 @@ static esp_err_t send_result(httpd_req_t *req, esp_err_t err, display_result_t *
 {
     esp_err_t r;
     if (err != ESP_OK) {
+        if (err == ESP_ERR_TIMEOUT) {
+            httpd_resp_set_hdr(req, "Retry-After", "5");
+        }
         r = http_send_error(req, api_display_http_status(err), "%s", res->msg[0] ? res->msg : esp_err_to_name(err));
     } else if (png) {
         r = send_png(req, res);
