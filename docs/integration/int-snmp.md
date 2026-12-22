@@ -39,6 +39,38 @@ L8 (MIB structs to flash/PSRAM), L9 (unchecked cJSON parents), L12 (GETBULK cost
 L13 (NVS writes under `sa_lock`), M13 (global overlay budget). MCP `snmp_sim_save` still runs in
 the MCP caller's task (httpd for small bodies); only the REST route moved.
 
+### 0a. Security fixes (esp32SnmpEmulator review `emu-review.md`, after `00ccf12`)
+
+The agent was ported from esp32SnmpEmulator, and the lwIP SNMP sources come from the same IDF
+5.5.6 tree. Each finding was checked against this code first. Built only (`pio run`, 0
+warnings); host tests green; **not flashed**.
+
+| Finding | Applies? | Commit | Fix | Visible to clients |
+|---|---|---|---|---|
+| C1 lwIP v3 msgAuthenticationParameters copied with the attacker's length into a 12-byte stack field (unauthenticated remote stack overflow) | yes: the component built the IDF `snmp_msg.c` unchanged | `9db6f20` | `components/snmp_agent/lwip_patched/snmp_msg.c` (IDF copy, license kept, hunks marked `SimStation PATCH`) is built instead: auth params > 12 bytes = parse error; msgUserName max 31 (32 had no NUL); contextName bounded by its own field. The other header decodes (engine IDs, priv params, community, varbinds) already pass their field size | oversize frames get no answer (`in_asn_parse_errs` +1) |
+| H1 pre-parse fails open | yes, in a different shape: a failed pre-parse fell through to the device view (e.g. a `30 84 ...` frame that only lwIP could read gave a dataset-only v3 user the real MIBs); msgGlobalData was skipped by its declared length (decoy USM block → wrong user's rw); the v3 path used the on-wire-matchable community `"\x01v3"` | `ebb61e3` | new `sa_peek.c` (portable) reads the header exactly like lwIP (sequential, lwIP length rules incl. leading-zero long forms), stricter where they could differ (exact container ends, field sizes, no NUL in names), and fails closed: malformed, other versions, unknown v2c community, > 1500 bytes → dropped. lwIP calls `SNMP_MSG_REQUEST_CHECK` (= `sa_lwip_request_check`) with the version and community/user it decoded, before any compare or lookup; a mismatch is dropped. No placeholder communities; dataset rw flag and write community reset after each packet | unknown/malformed requests: no answer; counted in `in_bad_community_names` / `in_asn_parse_errs` / `in_bad_versions` and `dropped`. Communities with a NUL byte (e.g. `public\0x`, which lwIP's `strncmp` accepted as `public`) are refused |
+| H6 usmUserTable walk overflows a 32-entry stack array when engine ID + name > 30; `strcpy` into lwIP's `username[32]` | yes: automatic engine ID is 11 bytes, names up to 32 were allowed (20+ characters overflowed on every walk of 1.3.6.1.6.3.15.1.2.2) | `64e9c5a` | engine ID + name ≤ 30 (`SNMP_AGENT_USM_INDEX_MAX`) enforced at one choke point, `sa_user_usable()`, which every lwIP USM callback uses; add/update and an engine ID change that leaves no room are refused; stored users that do not fit stay in NVS but are disabled and flagged; bounded copy | `name_too_long` in users JSON (REST/MCP) and a "name too long" badge in the web UI; add/update: `400` "name: at most 19 characters with this 11-byte engine ID"; config: `400` "engine_id: N bytes leaves room for ... rename or remove user 'x'" |
+| H4 trap sysUpTime into an 8-byte buffer | no: uptime comes from the agent clock; every value read goes into a 1024-byte `sa_val_t` (static assert ≥ lwIP's max value) | `9456366` (hardening) | `snmp_agent_read_oid` checks the lwIP value length; the trap encoder clamps to the buffer | none |
+| H5 old config freed after a failed MIB rebuild | no: agent config and users are plain structs copied under `sa_lock` (no tree, no pointers into it); snmp_sim's `install()` swaps a refcounted index under the dataset lock, a failed build installs `NULL` and keeps nothing pointing at freed data; lookups run with the dataset lock held, walks take a reference (`refs++`/`idx_unref`) | – | – | – |
+| L9 `strtoul` saturates on 32-bit (`1.3.4294967296` accepted); first OID arcs unchecked | yes (inherited `ber.c`) | `9456366` | `strtoull` + `ERANGE`; full OIDs need arc 1 ≤ 2 and arc 2 ≤ 39 under 0/1 | `400` for such OIDs in trap requests |
+| L1 v3 inform acks not authenticated, L4 authNoPriv refused for authPriv users | yes (not fixed) | – | documented: an on-path host can fake an inform ack; use the user's configured security level | – |
+
+Tests (`test/host/snmp_agent`, `commit 5191512`): `make test` (460 checks: `sa_peek` corpus,
+user limits, OID limits, 50k fuzz frames under ASan), `make lwip` (lwIP parser under ASan with
+the patched file: field limits, hook veto, differential fuzz of 200k mutated frames: every frame
+`sa_peek` accepts reaches lwIP's hook with the same version and name, 0 disagreements),
+`make lwip-unpatched` (the IDF file must make ASan report the stack-buffer-overflow).
+
+**Board, after merging and flashing:** run `python3 test/device/snmp/13_malformed.py` (raw
+UDP, needs community `public` and REST). It sends the C1 frames (×50), oversize v3 fields, a
+datagram over 1500 bytes, the old placeholder communities, the 0x84 outer-length GET/SET
+bypass, inflated msgGlobalData, v1 and invalid versions, a usmUserTable walk, a 20-character
+user over REST and 600 mutated/random frames; after each group it asserts the agent still
+answers, `engine.boots` is unchanged and sysUpTime only grew. Expected: all PASS, no reset on
+serial. Then re-run `01_users.sh`, `02_v2c.sh`, `03_v3.sh`, `09_datasets.sh` and
+`10_dataset_v3.sh`: discovery, every v3 level, dataset communities and dataset-view users must
+behave exactly as before (the test users' names are ≤ 11 characters).
+
 ### Trap job API (H3): what clients and the board tests must handle
 
 - `POST /api/snmp/trap` (same body as before, plus optional `"wait_ms"` 0..5000, default 5000).
@@ -314,6 +346,8 @@ REBOOT=1 ./04_readonly.sh  # snmpset -> notWritable (v2c, v3 ro and rw); snmp_se
 ./12_ftp_replace.sh    # FTP STOR over a dataset during a walk (walk ends; maybe a few timeouts); new file
                        # served; RNFR/RNTO away and back; REST PUT; MCP sd_write chunks + sd_move; DELE;
                        # no reboot (sysUpTime grows)
+python3 13_malformed.py  # security (section 0a): crash and bypass frames as raw UDP; no reply, no
+                       # access, no reboot (engine boots and sysUpTime checked after each group)
 ```
 
 ### Expected results and known noise

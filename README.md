@@ -413,6 +413,25 @@ call waits at most 5 s (MCP: 3 s by default, `wait_ms` 0..5000) and then answers
 which you poll; at most 4 jobs are queued or running, and one job takes at most 60 s. A job
 that reached at least one receiver plays the `trap_sent` alert beep when it ends. v3 passwords are write-only: only keys localized to the engine ID are
 stored; changing the engine ID flags users `needs_password`. `snmpEngineBoots` counts boots.
+A v3 user name plus the engine ID may be at most 30 bytes, so with the automatic 11-byte engine
+ID a name has at most 19 characters (lwIP's usmUserTable limit, see the security notes).
+
+**Security notes (SNMP).** No authentication anywhere is a design choice for the management
+plane (REST, MCP, web), but the SNMP agent itself is hardened against hostile datagrams:
+- lwIP's SNMP message parser is built from a patched copy
+  (`components/snmp_agent/lwip_patched/snmp_msg.c`, changes marked `SimStation PATCH`): the
+  upstream code copied a v3 msgAuthenticationParameters of any length into a 12-byte stack
+  field before any check, so one unauthenticated datagram could overwrite the agent task's
+  stack. Oversize v3 header fields are now parse errors.
+- Every request is pre-parsed (`sa_peek.c`) to choose the view (device or dataset) and the
+  write rights, and the pre-parse fails closed: malformed frames, SNMPv1 and unknown
+  communities are dropped (and counted). lwIP then checks that it decoded the same version and
+  community/user (`SNMP_MSG_REQUEST_CHECK`), so the two parsers can never disagree about who
+  sent a packet. Frames over 1500 bytes are dropped.
+- v3 users whose engine ID + name exceed 30 bytes are never visible to lwIP (they overflowed
+  its usmUserTable walk); older stored users like that are kept but flagged `name_too_long`.
+- Host tests: `test/host/snmp_agent` (`make test`, `make lwip`, `make lwip-unpatched`);
+  device regression: `test/device/snmp/13_malformed.py`.
 
 ```sh
 snmpwalk -v2c -c public simstation-154g.local system
@@ -425,7 +444,7 @@ snmpwalk -v3 -l authPriv -u ops -a SHA -A <auth pass> -x AES -X <priv pass> sims
 |---|---|
 | `GET /api/snmp` | `{"config", "counters", "engine"}` |
 | `POST /api/snmp` | Partial config: `versions` (`v2c`, `v3`), `community`, `enterprise_oid`, `engine_id` (hex, `""` = automatic), `sys_name`, `sys_contact`, `sys_location`, `interfaces[{if_index, alias}]` (at most 2), `entities[{index, alias, asset_id}]` (at most 18). Saved to NVS only when something changed |
-| `GET /api/snmp/users` | v3 users: name, auth, priv, level, access, view, needs_password (never passwords) |
+| `GET /api/snmp/users` | v3 users: name, auth, priv, level, access, view, needs_password, name_too_long (never passwords) |
 | `POST /api/snmp/users` | Add `{"name","auth":"none\|md5\|sha","priv":"none\|des\|aes","auth_pass","priv_pass","access":"ro\|rw","view":"device\|<dataset>"}`; with `"update": true` change an existing user (omitted passwords keep the keys) |
 | `DELETE /api/snmp/users?name=` | Remove a user |
 | `GET /api/snmp/engine` | Engine ID, boots, engine time, max message size |
@@ -1044,3 +1063,9 @@ when the table has no `ota_0` partition.
   config written to NVS once per request, only when changed; v3 key derivation checks every
   step (no wrong key is ever cached or saved); dataset walks stop at about 256 KB per page; REST
   dataset saves run in an HTTP worker.
+- **Phases 10 and 11: security (esp32SnmpEmulator review)**: patched lwIP `snmp_msg.c` (v3
+  msgAuthenticationParameters stack overflow, 32-byte user names), fail-closed request
+  pre-parse bound to lwIP's own parse (no access through malformed frames, 0x84 lengths,
+  decoy security parameters or placeholder communities), v3 engine ID + user name at most 30
+  bytes (usmUserTable stack overflow), bounded value reads and strict OID parsing; host
+  malformed-frame, ASan lwIP and differential tests; device test `13_malformed.py`.
