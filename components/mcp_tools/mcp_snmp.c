@@ -3,7 +3,6 @@
 // snmp_api.h, the same functions the REST routes use.
 #include <stdio.h>
 #include <string.h>
-#include "audio_svc.h"
 #include "esp_log.h"
 #include "mcp_snmp.h"
 #include "mcp_tools.h"
@@ -104,16 +103,35 @@ static esp_err_t t_get_engine(const cJSON *args, mcp_result_t *res)
     return ESP_OK;
 }
 
-// Blocks while informs wait for acknowledgements (receivers x (retries + 1) x timeout).
+// Queues a trap job in the SNMP agent's worker and waits at most wait_ms (default 3 s, at most
+// 5 s): small MCP calls run in the 8080 server task, which must not wait for informs (audit H3).
+// The trap_sent alert comes from the job's completion hook (snmp_api.c).
+#define TRAP_WAIT_DEFAULT_MS 3000
+
 static esp_err_t t_send_trap(const cJSON *args, mcp_result_t *res)
 {
     char err[MSG_LEN] = "";
-    cJSON *o = snmp_agent_json_send_trap(args, err, sizeof err);
-    if (o == NULL) {
-        return mcp_result_error(res, "%s", err[0] ? err : "out of memory");
+    cJSON *o = NULL;
+    esp_err_t e = snmp_agent_json_trap_submit(args, mcp_arg_int(args, "wait_ms", TRAP_WAIT_DEFAULT_MS), &o, err,
+                                              sizeof err);
+    if (e != ESP_OK) {
+        return mcp_result_error(res, "%s", err[0] ? err : esp_err_to_name(e));
     }
-    if (cJSON_GetNumberValue(cJSON_GetObjectItem(o, "sent")) > 0) {
-        audio_svc_alert(AUDIO_ALERT_TRAP_SENT);   // never blocks; silent unless that alert is enabled
+    mcp_result_json(res, o);
+    return ESP_OK;
+}
+
+static esp_err_t t_trap_status(const cJSON *args, mcp_result_t *res)
+{
+    const int job = mcp_arg_int(args, "job", 0);
+    cJSON *o = NULL;
+    esp_err_t e = job > 0 ? snmp_agent_json_trap_status((uint32_t)job, &o) : ESP_ERR_INVALID_ARG;
+    if (e == ESP_ERR_NOT_FOUND) {
+        return mcp_result_error(res, "no trap job %d (the last %d finished jobs are kept)", job,
+                                SNMP_AGENT_TRAP_JOBS_KEPT);
+    }
+    if (e != ESP_OK) {
+        return mcp_result_error(res, "%s", e == ESP_ERR_INVALID_ARG ? "job (from snmp_send_trap) required" : "out of memory");
     }
     mcp_result_json(res, o);
     return ESP_OK;
@@ -290,7 +308,9 @@ static esp_err_t t_sim_configure(const cJSON *args, mcp_result_t *res)
     "\"auth\":{\"type\":\"string\",\"enum\":[\"md5\",\"sha\"]},\"auth_pass\":{\"type\":\"string\"},"             \
     "\"priv\":{\"type\":\"string\",\"enum\":[\"des\",\"aes\"]},\"priv_pass\":{\"type\":\"string\"}}}},"          \
     "\"timeout_ms\":{\"type\":\"integer\",\"minimum\":100,\"maximum\":10000,\"default\":1000},"                  \
-    "\"retries\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":5,\"default\":3}}}"
+    "\"retries\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":5,\"default\":3},"                                \
+    "\"wait_ms\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":5000,\"default\":3000,"                          \
+    "\"description\":\"how long this call waits for the job; then poll snmp_trap_status\"}}}"
 
 #define NAME_PROP "\"name\":{\"type\":\"string\",\"description\":\"dataset name (file name without .snmprec/.walk)\"}"
 #define OID_PROP  "\"oid\":{\"type\":\"string\",\"description\":\"numeric OID, e.g. 1.3.6.1.2.1.1.5.0\"}"
@@ -332,8 +352,16 @@ static const mcp_tool_t TOOLS[] = {
       "(and priv_pass) inline, because the receiver is the authoritative engine. Varbinds are live values "
       "(real agent OIDs/names, or a simulated dataset) or typed literals; sysUpTime.0 and snmpTrapOID.0 are "
       "added. At most 50 receivers, paced to 10 notifications/s; informs retry 3 times with 1 s timeout by "
-      "default, so the call blocks up to receivers x (retries + 1) x timeout. Returns the result per receiver.",
+      "default (at most 60 s per call). The send runs as a job in the background: this call waits up to wait_ms "
+      "(3 s). Finished: the result per receiver with state 'done'. Otherwise {job, state: queued|running, "
+      "pending, results (unfinished ones 'pending')}: poll snmp_trap_status with the job id. At most 4 jobs "
+      "queued or running.",
       TRAP_SCHEMA, t_send_trap },
+    { "snmp_trap_status",
+      "State and results of a trap job from snmp_send_trap: state queued|running|done|error, sent/acked/failed, "
+      "results per receiver (pending until done). The last 8 finished jobs are kept.",
+      "{\"type\":\"object\",\"properties\":{\"job\":{\"type\":\"integer\",\"minimum\":1}},\"required\":[\"job\"]}",
+      t_trap_status },
 
     { "snmp_sim_list",
       "Simulated SNMP agents: every /sdcard/snmp/<name>.snmprec or .walk file. Query one with community <name> "

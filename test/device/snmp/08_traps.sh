@@ -28,10 +28,26 @@ sleep 1
 info "snmptrapd pid $TPID, log $DIR/trapd.log"
 
 R() { printf '{"host":"%s","port":%s,%s}' "$H" "$PORT" "$1"; }
+# state of a trap job answer ("" when the answer is an error)
+jstate() { printf '%s' "$1" | jget 'j.get("state", "")' 2>/dev/null; }
+# Traps run as jobs in the agent's snmp_trap task: snmp_send_trap waits up to 3 s (wait_ms),
+# then answers {"job", "state": "running", ...}; the job is polled with snmp_trap_status.
 send() {
-    local d=$1 args=$2 want=$3 out
-    out=$(MCP_TIMEOUT=300 mcp snmp_send_trap "$args")
-    if printf '%s' "$out" | grep -q "\"status\": \"$want\"\|\"status\":\"$want\""; then pass "$d: $want"; else fail "$d: $out"; fi
+    local d=$1 args=$2 want=$3 out st job i
+    out=$(mcp snmp_send_trap "$args")
+    for i in $(seq 1 90); do
+        st=$(jstate "$out")
+        [ "$st" = queued ] || [ "$st" = running ] || break
+        job=$(printf '%s' "$out" | jget 'j["job"]')
+        sleep 1
+        out=$(mcp snmp_trap_status "{\"job\":$job}")
+    done
+    if [ "$(jstate "$out")" = done ] &&
+       printf '%s' "$out" | grep -q "\"status\": \"$want\"\|\"status\":\"$want\""; then
+        pass "$d: $want"
+    else
+        fail "$d: $out"
+    fi
     printf '%s\n' "$out" > "$DIR/last.json"
 }
 VB='["sysName.0","ifOperStatus.1","entPhySensorValue.12",{"ref":"1.3.6.1.4.1.99999.9.1","type":"s","value":"hello"}]'
@@ -54,13 +70,45 @@ p2=$(api GET /api/snmp | jget 'j["counters"]["traps_paced"]')
 info "25 receivers took $(echo "$t1 - $t0" | bc) s; traps_paced $p1 -> $p2"
 [ "$p2" -gt "$p1" ] && pass "traps_paced grew" || fail "traps_paced did not grow"
 
-# REST runs the send in an async worker: the web app answers meanwhile
-(api POST /api/snmp/trap "{\"oid\":\"coldStart\",\"timeout_ms\":2000,\"retries\":2,\"receivers\":[{\"host\":\"$H\",\"port\":16999,\"version\":\"v2c\",\"inform\":true}]}" > "$DIR/rest.json") &
+# MCP: a job still running after wait_ms answers at once with the job, results "pending"
+out=$(mcp snmp_send_trap "{\"oid\":\"coldStart\",\"wait_ms\":0,\"timeout_ms\":1000,\"retries\":1,\"receivers\":[{\"host\":\"$H\",\"port\":16999,\"inform\":true}]}")
+contains "MCP wait_ms 0 answers with a pending job" "$out" '"status": "pending"'
+job=$(printf '%s' "$out" | jget 'j["job"]')
+sleep 3
+contains "snmp_trap_status: done, timeout" "$(mcp snmp_trap_status "{\"job\":$job}")" '"status": "timeout"'
+
+# REST: POST waits at most 5 s in an async worker, then answers 202 with the running job;
+# GET /api/snmp/trap?job=<id> polls it. The web app answers meanwhile.
+t0=$(date +%s.%N)
+(curl -sS -m 30 -o "$DIR/rest.json" -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+    --data "{\"oid\":\"coldStart\",\"timeout_ms\":2000,\"retries\":3,\"receivers\":[{\"host\":\"$H\",\"port\":16999,\"version\":\"v2c\",\"inform\":true}]}" \
+    "http://$D:8080/api/snmp/trap" > "$DIR/rest.code") &
 sleep 1
 s=$(date +%s.%N); api GET /api/snmp >/dev/null; e=$(date +%s.%N)
 wait
-info "GET /api/snmp during a 6 s inform took $(echo "$e - $s" | bc) s; trap reply: $(cat "$DIR/rest.json")"
-contains "REST trap reply" "$(cat "$DIR/rest.json")" '"timeout"'
+t1=$(date +%s.%N)
+info "POST /api/snmp/trap (an 8 s inform) answered after $(echo "$t1 - $t0" | bc) s with HTTP $(cat "$DIR/rest.code"); GET /api/snmp meanwhile took $(echo "$e - $s" | bc) s"
+[ "$(echo "$t1 - $t0 < 7" | bc)" = 1 ] && pass "POST returned within the 5 s wait" || fail "POST took $(echo "$t1 - $t0" | bc) s"
+[ "$(cat "$DIR/rest.code")" = 202 ] && pass "POST answered 202 Accepted" || fail "POST answered HTTP $(cat "$DIR/rest.code")"
+contains "REST reply is a running job" "$(cat "$DIR/rest.json")" '"state": *"running"'
+job=$(jget 'j["job"]' < "$DIR/rest.json")
+for i in $(seq 1 20); do
+    out=$(api GET "/api/snmp/trap?job=$job")
+    [ "$(jstate "$out")" = done ] && break
+    sleep 1
+done
+contains "GET /api/snmp/trap?job= reports done, timeout" "$out" '"status": *"timeout"'
+contains "unknown job: 404" "$(curl -sS -w ' %{http_code}' "http://$D:8080/api/snmp/trap?job=999999")" ' 404$'
+
+# at most 4 jobs queued or running: the 5th is refused with 503
+SLOW="{\"oid\":\"coldStart\",\"wait_ms\":0,\"timeout_ms\":1500,\"retries\":0,\"receivers\":[{\"host\":\"$H\",\"port\":16999,\"inform\":true}]}"
+codes=""
+for i in 1 2 3 4 5; do
+    codes="$codes $(curl -sS -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' --data "$SLOW" "http://$D:8080/api/snmp/trap")"
+done
+info "5 queued informs: HTTP$codes"
+contains "5th job refused while 4 are queued or running" "$codes" '503$'
+sleep 7
 
 sleep 1
 log=$(cat "$DIR/trapd.log")

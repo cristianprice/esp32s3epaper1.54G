@@ -329,11 +329,38 @@ static bool copy_value(const cJSON *v, char *dst, size_t cap)
     return true;
 }
 
-cJSON *snmp_agent_json_send_trap(const cJSON *args, char *err, size_t n)
+/* One trap call: the request and the arrays it owns (PSRAM). */
+typedef struct {
+    snmp_agent_trap_t req;
+    snmp_agent_trap_vb_t *vb;
+    snmp_agent_trap_receiver_t *rc;
+    snmp_agent_trap_result_t *res;
+} trap_call_t;
+
+static void wipe_passwords(trap_call_t *c)
 {
+    for (size_t i = 0; c->rc && i < c->req.nreceivers; i++) {
+        memset(c->rc[i].auth_pass, 0, sizeof(c->rc[i].auth_pass));
+        memset(c->rc[i].priv_pass, 0, sizeof(c->rc[i].priv_pass));
+    }
+}
+
+static void call_free(trap_call_t *c)
+{
+    wipe_passwords(c);
+    sa_free(c->vb);
+    sa_free(c->rc);
+    sa_free(c->res);
+    memset(c, 0, sizeof(*c));
+}
+
+/* JSON -> owned request; false + err (nothing allocated) on a bad request. */
+static bool parse_trap(const cJSON *args, trap_call_t *call, char *err, size_t n)
+{
+    memset(call, 0, sizeof(*call));
     if (!cJSON_IsObject(args)) {
         msgf(err, n, "expected a JSON object");
-        return NULL;
+        return false;
     }
     snmp_agent_trap_t req;
     memset(&req, 0, sizeof(req));
@@ -342,11 +369,11 @@ cJSON *snmp_agent_json_send_trap(const cJSON *args, char *err, size_t n)
     if (!oid) oid = jstr(args, "standard");
     if (!oid || strlen(oid) >= sizeof(req.trap_oid)) {
         msgf(err, n, "'oid': a notification OID or coldStart|warmStart|linkDown|linkUp|authenticationFailure");
-        return NULL;
+        return false;
     }
     snprintf(req.trap_oid, sizeof(req.trap_oid), "%s", oid);
     if (!take_str(args, "dataset", req.dataset, sizeof(req.dataset), err, n)) {
-        return NULL;
+        return false;
     }
     const cJSON *t = cJSON_GetObjectItemCaseSensitive(args, "timeout_ms");
     const cJSON *r = cJSON_GetObjectItemCaseSensitive(args, "retries");
@@ -357,21 +384,21 @@ cJSON *snmp_agent_json_send_trap(const cJSON *args, char *err, size_t n)
     const cJSON *rcvs = cJSON_GetObjectItemCaseSensitive(args, "receivers");
     if (vbs && !cJSON_IsArray(vbs)) {
         msgf(err, n, "'varbinds' must be an array");
-        return NULL;
+        return false;
     }
     if (!cJSON_IsArray(rcvs) || cJSON_GetArraySize(rcvs) < 1) {
         msgf(err, n, "'receivers' must be a non-empty array of {host, port, version, ...}");
-        return NULL;
+        return false;
     }
     int nvb = cJSON_GetArraySize(vbs), nr = cJSON_GetArraySize(rcvs);
     if (nvb > SNMP_AGENT_TRAP_MAX_VBS || nr > SNMP_AGENT_TRAP_MAX_RECEIVERS) {
         snprintf(err, n, "at most %d varbinds and %d receivers", SNMP_AGENT_TRAP_MAX_VBS, SNMP_AGENT_TRAP_MAX_RECEIVERS);
-        return NULL;
+        return false;
     }
     snmp_agent_trap_vb_t *vb = nvb ? sa_calloc_big((size_t)nvb, sizeof(*vb)) : NULL;
     snmp_agent_trap_receiver_t *rc = sa_calloc_big((size_t)nr, sizeof(*rc));
     snmp_agent_trap_result_t *res = sa_calloc_big((size_t)nr, sizeof(*res));
-    cJSON *out = NULL;
+    bool good = false;
     if ((nvb && !vb) || !rc || !res) {
         msgf(err, n, "out of memory");
         goto done;
@@ -442,46 +469,359 @@ cJSON *snmp_agent_json_send_trap(const cJSON *args, char *err, size_t n)
     req.nvb = (size_t)nvb;
     req.receivers = rc;
     req.nreceivers = (size_t)nr;
-    uint32_t uptime = 0;
-    if (snmp_agent_send_trap(&req, res, &uptime, err, n) != ESP_OK) {
-        goto done;
+    call->req = req;
+    call->vb = vb;
+    call->rc = rc;
+    call->res = res;
+    good = true;
+done:
+    if (!good) {
+        for (int k = 0; rc && k < nr; k++) {
+            memset(rc[k].auth_pass, 0, sizeof(rc[k].auth_pass));
+            memset(rc[k].priv_pass, 0, sizeof(rc[k].priv_pass));
+        }
+        sa_free(vb);
+        sa_free(rc);
+        sa_free(res);
     }
-    out = cJSON_CreateObject();
+    return good;
+}
+
+static bool result_good(const snmp_agent_trap_result_t *r)
+{
+    return !strcmp(r->status, "sent") || !strcmp(r->status, "acked");
+}
+
+/* Fills the send_trap output keys; receivers from `done` on are "pending". */
+static void put_results(cJSON *out, const trap_call_t *c, uint32_t uptime, size_t done)
+{
     sa_oid_t to;
     char buf[SNMP_AGENT_OID_STR_MAX];
     buf[0] = 0;
     /* report the numeric notification OID */
-    if (sa_trap_oid_parse(req.trap_oid, &to)) {
+    if (sa_trap_oid_parse(c->req.trap_oid, &to)) {
         sa_oid_format(&to, buf, sizeof(buf));
     }
-    cJSON_AddStringToObject(out, "trap_oid", buf[0] ? buf : req.trap_oid);
+    cJSON_AddStringToObject(out, "trap_oid", buf[0] ? buf : c->req.trap_oid);
     cJSON_AddNumberToObject(out, "uptime", uptime);
     int sent = 0, acked = 0, failed = 0;
     cJSON *arr = cJSON_AddArrayToObject(out, "results");
-    for (int k = 0; k < nr; k++) {
+    for (size_t k = 0; k < c->req.nreceivers; k++) {
+        const snmp_agent_trap_receiver_t *rc = &c->rc[k];
+        const snmp_agent_trap_result_t *res = &c->res[k];
         cJSON *o = cJSON_CreateObject();
-        cJSON_AddStringToObject(o, "host", rc[k].host);
-        cJSON_AddNumberToObject(o, "port", rc[k].port);
-        cJSON_AddStringToObject(o, "version", rc[k].v3 ? "v3" : "v2c");
-        cJSON_AddBoolToObject(o, "inform", rc[k].inform);
-        cJSON_AddStringToObject(o, "status", res[k].status);
-        if (res[k].error[0]) cJSON_AddStringToObject(o, "error", res[k].error);
-        if (res[k].attempts > 1) cJSON_AddNumberToObject(o, "attempts", res[k].attempts);
-        if (!strcmp(res[k].status, "acked")) cJSON_AddNumberToObject(o, "rtt_ms", res[k].rtt_ms);
-        if (res[k].engine_id[0]) cJSON_AddStringToObject(o, "engine_id", res[k].engine_id);
-        if (res[k].level[0]) cJSON_AddStringToObject(o, "security_level", res[k].level);
+        cJSON_AddStringToObject(o, "host", rc->host);
+        cJSON_AddNumberToObject(o, "port", rc->port);
+        cJSON_AddStringToObject(o, "version", rc->v3 ? "v3" : "v2c");
+        cJSON_AddBoolToObject(o, "inform", rc->inform);
         cJSON_AddItemToArray(arr, o);
-        bool good = !strcmp(res[k].status, "sent") || !strcmp(res[k].status, "acked");
+        if (k >= done) {
+            cJSON_AddStringToObject(o, "status", "pending");
+            continue;
+        }
+        cJSON_AddStringToObject(o, "status", res->status);
+        if (res->error[0]) cJSON_AddStringToObject(o, "error", res->error);
+        if (res->attempts > 1) cJSON_AddNumberToObject(o, "attempts", res->attempts);
+        if (!strcmp(res->status, "acked")) cJSON_AddNumberToObject(o, "rtt_ms", res->rtt_ms);
+        if (res->engine_id[0]) cJSON_AddStringToObject(o, "engine_id", res->engine_id);
+        if (res->level[0]) cJSON_AddStringToObject(o, "security_level", res->level);
+        bool good = result_good(res);
         sent += good;
-        acked += !strcmp(res[k].status, "acked");
+        acked += !strcmp(res->status, "acked");
         failed += !good;
     }
     cJSON_AddNumberToObject(out, "sent", sent);
     cJSON_AddNumberToObject(out, "acked", acked);
     cJSON_AddNumberToObject(out, "failed", failed);
-done:
-    sa_free(vb);
-    sa_free(rc);
-    sa_free(res);
+}
+
+cJSON *snmp_agent_json_send_trap(const cJSON *args, char *err, size_t n)
+{
+    trap_call_t c;
+    if (!parse_trap(args, &c, err, n)) {
+        return NULL;
+    }
+    uint32_t uptime = 0;
+    cJSON *out = NULL;
+    if (snmp_agent_send_trap(&c.req, c.res, &uptime, err, n) == ESP_OK) {
+        out = cJSON_CreateObject();
+        if (out) {
+            put_results(out, &c, uptime, c.req.nreceivers);
+        }
+    }
+    call_free(&c);
     return out;
+}
+
+/* ------------------------------------------------------------------ trap jobs (audit H3) */
+
+/* Informs wait for acknowledgements, so REST and MCP (which run in the 8080 server task) never
+ * send themselves: they queue a job here and wait a few seconds at most. One worker task runs
+ * the jobs in order. The table is guarded by sa_lock(), held only for short reads/updates. */
+enum { JOB_FREE = 0, JOB_QUEUED, JOB_RUNNING, JOB_DONE, JOB_ERROR };
+
+typedef struct {
+    uint32_t id;             /* 0 = never used */
+    int state;
+    trap_call_t call;
+    uint32_t uptime;
+    size_t done;             /* receivers finished (results[0..done) are final) */
+    char err[160];
+    int64_t end_us;
+    void *sig;               /* given when the job ends */
+} job_t;
+
+static job_t *s_jobs;        /* SNMP_AGENT_TRAP_JOBS_KEPT slots, PSRAM */
+static void *s_job_wake;
+static uint32_t s_job_next = 1;
+static snmp_agent_trap_done_fn s_done_fn;
+static void *s_done_ctx;
+
+void snmp_agent_set_trap_done_hook(snmp_agent_trap_done_fn fn, void *ctx)
+{
+    sa_lock();
+    s_done_fn = fn;
+    s_done_ctx = ctx;
+    sa_unlock();
+}
+
+static const char *job_state_name(int st)
+{
+    switch (st) {
+    case JOB_QUEUED: return "queued";
+    case JOB_RUNNING: return "running";
+    case JOB_DONE: return "done";
+    default: return "error";
+    }
+}
+
+static bool job_finished(int st)
+{
+    return st == JOB_DONE || st == JOB_ERROR;
+}
+
+static void job_progress(void *ctx, size_t done)
+{
+    job_t *j = ctx;
+    sa_lock();
+    j->done = done;
+    sa_unlock();
+}
+
+static void job_worker(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        sa_sig_take(s_job_wake, 1000);
+        for (;;) {
+            job_t *j = NULL;
+            sa_lock();
+            for (int i = 0; i < SNMP_AGENT_TRAP_JOBS_KEPT; i++) {
+                if (s_jobs[i].state == JOB_QUEUED && (!j || s_jobs[i].id < j->id)) {
+                    j = &s_jobs[i];
+                }
+            }
+            if (j) {
+                j->state = JOB_RUNNING;
+            }
+            sa_unlock();
+            if (!j) {
+                break;
+            }
+            /* a running slot is never reused or freed, so its call is read without the lock */
+            char err[sizeof(j->err)] = "";
+            uint32_t uptime = 0;
+            esp_err_t e = sa_trap_run(&j->call.req, j->call.res, &uptime, err, sizeof(err), job_progress, j);
+            int sent = 0, acked = 0, failed = 0;
+            for (size_t k = 0; e == ESP_OK && k < j->call.req.nreceivers; k++) {
+                bool good = result_good(&j->call.res[k]);
+                sent += good;
+                acked += !strcmp(j->call.res[k].status, "acked");
+                failed += !good;
+            }
+            sa_lock();
+            wipe_passwords(&j->call);
+            j->uptime = uptime;
+            j->done = e == ESP_OK ? j->call.req.nreceivers : j->done;
+            snprintf(j->err, sizeof(j->err), "%s", e == ESP_OK ? "" : (err[0] ? err : "send failed"));
+            j->state = e == ESP_OK ? JOB_DONE : JOB_ERROR;
+            j->end_us = sa_now_us();
+            uint32_t id = j->id;
+            void *sig = j->sig;
+            snmp_agent_trap_done_fn fn = s_done_fn;
+            void *fctx = s_done_ctx;
+            sa_unlock();
+            sa_sig_give(sig);
+            if (e == ESP_OK && fn) {
+                fn(id, sent, acked, failed, fctx);
+            }
+        }
+    }
+}
+
+/* Allocates the table and starts the worker on first use. */
+static bool jobs_ready(void)
+{
+    sa_lock();
+    bool ok = s_jobs != NULL;
+    if (!ok) {
+        job_t *t = sa_calloc_big(SNMP_AGENT_TRAP_JOBS_KEPT, sizeof(*t));
+        void *wake = sa_sig_create();
+        ok = t && wake;
+        for (int i = 0; ok && i < SNMP_AGENT_TRAP_JOBS_KEPT; i++) {
+            t[i].sig = sa_sig_create();
+            ok = t[i].sig != NULL;
+        }
+        if (ok) {
+            s_jobs = t;
+            s_job_wake = wake;
+            ok = sa_worker_start(job_worker, NULL);
+            if (!ok) {
+                s_jobs = NULL;   /* the signals stay allocated: tiny, and a retry is rare */
+            }
+        }
+        if (!ok) {
+            sa_free(t);
+        }
+    }
+    sa_unlock();
+    return ok;
+}
+
+static job_t *job_find(uint32_t id)
+{
+    for (int i = 0; s_jobs && id && i < SNMP_AGENT_TRAP_JOBS_KEPT; i++) {
+        if (s_jobs[i].id == id && s_jobs[i].state != JOB_FREE) {
+            return &s_jobs[i];
+        }
+    }
+    return NULL;
+}
+
+/* The job as JSON; sa_lock() held. */
+static cJSON *job_json(const job_t *j)
+{
+    cJSON *o = cJSON_CreateObject();
+    if (!o) {
+        return NULL;
+    }
+    cJSON_AddNumberToObject(o, "job", j->id);
+    cJSON_AddStringToObject(o, "state", job_state_name(j->state));
+    if (j->state == JOB_ERROR) {
+        cJSON_AddStringToObject(o, "error", j->err);
+        return o;
+    }
+    size_t done = j->state == JOB_DONE ? j->call.req.nreceivers : j->done;
+    put_results(o, &j->call, j->uptime, done);
+    if (j->state != JOB_DONE) {
+        cJSON_AddNumberToObject(o, "pending", (double)(j->call.req.nreceivers - done));
+    }
+    return o;
+}
+
+esp_err_t snmp_agent_json_trap_status(uint32_t id, cJSON **out)
+{
+    *out = NULL;
+    sa_lock();
+    const job_t *j = job_find(id);
+    if (j) {
+        *out = job_json(j);
+    }
+    sa_unlock();
+    if (!j) {
+        return ESP_ERR_NOT_FOUND;
+    }
+    return *out ? ESP_OK : ESP_ERR_NO_MEM;
+}
+
+esp_err_t snmp_agent_json_trap_submit(const cJSON *args, int wait_ms, cJSON **out, char *err, size_t n)
+{
+    *out = NULL;
+    if (err && n) {
+        err[0] = 0;
+    }
+    trap_call_t c;
+    if (!parse_trap(args, &c, err, n)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (sa_trap_check(&c.req, err, n) != ESP_OK) {
+        call_free(&c);
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!jobs_ready()) {
+        call_free(&c);
+        msgf(err, n, "out of memory (trap worker)");
+        return ESP_ERR_NO_MEM;
+    }
+    sa_lock();
+    int active = 0;
+    job_t *slot = NULL;
+    for (int i = 0; i < SNMP_AGENT_TRAP_JOBS_KEPT; i++) {
+        job_t *j = &s_jobs[i];
+        if (j->state == JOB_QUEUED || j->state == JOB_RUNNING) {
+            active++;
+        } else if (!slot || (slot->state != JOB_FREE && (j->state == JOB_FREE || j->end_us < slot->end_us))) {
+            slot = j;   /* a free slot, else the finished job that ended first */
+        }
+    }
+    if (active >= SNMP_AGENT_TRAP_JOBS_ACTIVE || !slot) {
+        sa_unlock();
+        call_free(&c);
+        if (err && n) {
+            snprintf(err, n, "busy: %d trap jobs are queued or running; retry later", active);
+        }
+        return ESP_ERR_INVALID_STATE;
+    }
+    call_free(&slot->call);
+    slot->call = c;
+    slot->id = s_job_next++;
+    if (!s_job_next) {
+        s_job_next = 1;
+    }
+    slot->state = JOB_QUEUED;
+    slot->uptime = 0;
+    slot->done = 0;
+    slot->err[0] = 0;
+    slot->end_us = 0;
+    uint32_t id = slot->id;
+    void *sig = slot->sig;
+    while (sa_sig_take(sig, 0)) {
+        /* drop a give left over from the slot's previous job */
+    }
+    sa_unlock();
+    sa_sig_give(s_job_wake);
+
+    if (wait_ms < 0) {
+        wait_ms = 0;
+    }
+    if (wait_ms > SNMP_AGENT_TRAP_WAIT_MAX_MS) {
+        wait_ms = SNMP_AGENT_TRAP_WAIT_MAX_MS;
+    }
+    const int64_t until = sa_now_us() + (int64_t)wait_ms * 1000;
+    for (;;) {
+        sa_lock();
+        const job_t *j = job_find(id);
+        bool fin = !j || job_finished(j->state);
+        sa_unlock();
+        int64_t left = until - sa_now_us();
+        if (fin || left <= 0) {
+            break;
+        }
+        sa_sig_take(sig, (uint32_t)((left + 999) / 1000));
+    }
+    esp_err_t e = ESP_OK;
+    sa_lock();
+    const job_t *j = job_find(id);
+    if (j && j->state == JOB_ERROR) {
+        msgf(err, n, j->err);
+        e = ESP_ERR_INVALID_ARG;
+    } else if (j) {
+        *out = job_json(j);
+        e = *out ? ESP_OK : ESP_ERR_NO_MEM;
+    } else {
+        msgf(err, n, "trap job result no longer available");
+        e = ESP_ERR_NOT_FOUND;
+    }
+    sa_unlock();
+    return e;
 }

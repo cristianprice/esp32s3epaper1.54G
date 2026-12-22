@@ -53,9 +53,13 @@ typedef struct {
     int64_t at_us;
 } engine_t;
 
+/* Shared by concurrent calls, guarded by sa_trap_lock(), which is held only for short
+ * reads and updates, never across DNS, sends or waits for replies (audit H3). */
 static engine_t s_engines[ENGINE_CACHE];
 static int64_t s_bucket_us;
 static const snmp_agent_dataset_ops_t *s_ds_ops;
+
+int sa_trap_call_max_ms = SNMP_AGENT_TRAP_CALL_MAX_MS;
 
 static const struct {
     const char *name;
@@ -459,19 +463,23 @@ static const char *report_name(const sa_oid_t *o)
 
 /* ------------------------------------------------------------------ transport */
 
+/* 10 notifications/s over all calls: a slot is reserved under the lock, the wait is outside. */
 static void rate_pace(void)
 {
     const int64_t step = 1000000 / SNMP_AGENT_TRAP_RATE_PER_S;
+    sa_trap_lock();
     int64_t now = sa_now_us();
     if (s_bucket_us < now - step * SNMP_AGENT_TRAP_RATE_PER_S) {
         s_bucket_us = now - step * SNMP_AGENT_TRAP_RATE_PER_S;
     }
     s_bucket_us += step;
-    if (s_bucket_us > now) {
+    int64_t wait = s_bucket_us - now;
+    sa_trap_unlock();
+    if (wait > 0) {
         sa_lock();
         g_sa.ctr.traps_paced++;
         sa_unlock();
-        sa_sleep_ms((uint32_t)((s_bucket_us - now) / 1000 + 1));
+        sa_sleep_ms((uint32_t)(wait / 1000 + 1));
     }
 }
 
@@ -491,10 +499,14 @@ static bool send_to(int sock, uint32_t ip, uint16_t port, const uint8_t *buf, si
 
 typedef bool (*match_fn)(const reply_t *, int, const void *);
 
-static bool wait_reply(int sock, uint32_t ip, uint16_t port, int timeout_ms, uint8_t *buf, size_t cap, match_fn match,
-                       const void *ctx, reply_t *out)
+/* Waits up to timeout_ms, but never past `limit` (the call's deadline). */
+static bool wait_reply(int sock, uint32_t ip, uint16_t port, int timeout_ms, int64_t limit, uint8_t *buf, size_t cap,
+                       match_fn match, const void *ctx, reply_t *out)
 {
     int64_t deadline = sa_now_us() + (int64_t)timeout_ms * 1000;
+    if (deadline > limit) {
+        deadline = limit;
+    }
     for (;;) {
         int64_t left = deadline - sa_now_us();
         if (left <= 0) {
@@ -506,6 +518,9 @@ static bool wait_reply(int sock, uint32_t ip, uint16_t port, int timeout_ms, uin
         struct sockaddr_in from;
         socklen_t fl = sizeof(from);
         int r = (int)recvfrom(sock, buf, cap, 0, (struct sockaddr *)&from, &fl);
+        if (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+            sa_sleep_ms(10);   /* a socket error: no busy loop until the deadline (audit L11) */
+        }
         if (r <= 0) {
             continue;
         }
@@ -536,6 +551,7 @@ static int32_t rand_id(void)
 
 /* ------------------------------------------------------------------ v3 */
 
+/* sa_trap_lock() held */
 static engine_t *engine_find(uint32_t ip, uint16_t port)
 {
     for (int i = 0; i < ENGINE_CACHE; i++) {
@@ -546,7 +562,30 @@ static engine_t *engine_find(uint32_t ip, uint16_t port)
     return NULL;
 }
 
-static engine_t *engine_store(uint32_t ip, uint16_t port, const reply_t *r)
+/* A copy of the cached engine of a receiver: no pointer into the cache is kept across waits. */
+static bool engine_get(uint32_t ip, uint16_t port, engine_t *out)
+{
+    sa_trap_lock();
+    engine_t *e = engine_find(ip, port);
+    if (e) {
+        *out = *e;
+    }
+    sa_trap_unlock();
+    return e != NULL;
+}
+
+static void engine_forget(uint32_t ip, uint16_t port)
+{
+    sa_trap_lock();
+    engine_t *e = engine_find(ip, port);
+    if (e) {
+        e->used = false;
+    }
+    sa_trap_unlock();
+}
+
+/* sa_trap_lock() held */
+static engine_t *engine_store_locked(uint32_t ip, uint16_t port, const reply_t *r)
 {
     engine_t *e = engine_find(ip, port);
     if (!e) {
@@ -570,6 +609,13 @@ static engine_t *engine_store(uint32_t ip, uint16_t port, const reply_t *r)
     e->etime = r->etime;
     e->at_us = sa_now_us();
     return e;
+}
+
+static void engine_store(uint32_t ip, uint16_t port, const reply_t *r, engine_t *copy)
+{
+    sa_trap_lock();
+    *copy = *engine_store_locked(ip, port, r);
+    sa_trap_unlock();
 }
 
 static uint32_t engine_time_now(const engine_t *e)
@@ -654,12 +700,21 @@ static const char *level_name(const cred_t *c)
 
 /* ------------------------------------------------------------------ per receiver */
 
+static void time_limit_error(snmp_agent_trap_result_t *res)
+{
+    snprintf(res->error, sizeof(res->error), "call time limit (%d s) reached", sa_trap_call_max_ms / 1000);
+}
+
 static void send_one(int sock, const snmp_agent_trap_receiver_t *rc, const trap_t *t, int timeout_ms, int retries,
-                     uint8_t *buf, uint8_t *pdu, uint8_t *rx, snmp_agent_trap_result_t *res)
+                     int64_t limit, uint8_t *buf, uint8_t *pdu, uint8_t *rx, snmp_agent_trap_result_t *res)
 {
     snprintf(res->status, sizeof(res->status), "error");
     uint16_t port = rc->port ? rc->port : 162;
     uint32_t ip;
+    if (sa_now_us() >= limit) {
+        time_limit_error(res);
+        return;
+    }
     if (!rc->host[0] || !sa_port_resolve(rc->host, &ip)) {
         snprintf(res->error, sizeof(res->error), "cannot resolve host '%s'", rc->host);
         return;
@@ -673,7 +728,7 @@ static void send_one(int sock, const snmp_agent_trap_receiver_t *rc, const trap_
             snprintf(res->error, sizeof(res->error), "message too large");
             return;
         }
-        for (int a = 0; a < tries; a++) {
+        for (int a = 0; a < tries && sa_now_us() < limit; a++) {
             rate_pace();
             res->attempts++;
             if (!send_to(sock, ip, port, buf, len)) {
@@ -685,14 +740,18 @@ static void send_one(int sock, const snmp_agent_trap_receiver_t *rc, const trap_
                 return;
             }
             reply_t r;
-            if (wait_reply(sock, ip, port, timeout_ms, rx, MSG_MAX, match_reqid, &reqid, &r)) {
+            if (wait_reply(sock, ip, port, timeout_ms, limit, rx, MSG_MAX, match_reqid, &reqid, &r)) {
                 snprintf(res->status, sizeof(res->status), "acked");
                 res->rtt_ms = (int)((sa_now_us() - t0) / 1000);
                 return;
             }
         }
         snprintf(res->status, sizeof(res->status), "timeout");
-        snprintf(res->error, sizeof(res->error), "no response after %d attempt(s)", res->attempts);
+        if (res->attempts < tries) {
+            time_limit_error(res);
+        } else {
+            snprintf(res->error, sizeof(res->error), "no response after %d attempt(s)", res->attempts);
+        }
         return;
     }
 
@@ -704,7 +763,8 @@ static void send_one(int sock, const snmp_agent_trap_receiver_t *rc, const trap_
 
     uint8_t eid[SNMP_AGENT_ENGINE_ID_MAX], elen;
     uint32_t boots = 0, etime = 0;
-    engine_t *eng = NULL;
+    engine_t eng;            /* informs: a copy of the receiver's engine (cache entry) */
+    bool have_eng = false;
     if (!rc->inform) {
         sa_lock();   /* traps: this agent is the authoritative engine */
         memcpy(eid, g_sa.eid, g_sa.eid_len);
@@ -713,8 +773,8 @@ static void send_one(int sock, const snmp_agent_trap_receiver_t *rc, const trap_
         etime = sa_engine_time();
         sa_unlock();
     } else {
-        eng = engine_find(ip, port);
-        if (!eng) {
+        have_eng = engine_get(ip, port, &eng);
+        if (!have_eng) {
             /* RFC 3414 4: discovery (noAuthNoPriv, empty engine ID, reportable) */
             sa_ber_w_t w;
             sa_ber_w_init(&w, pdu, MSG_MAX);
@@ -723,19 +783,24 @@ static void send_one(int sock, const snmp_agent_trap_receiver_t *rc, const trap_
             size_t len = build_v3(buf, MSG_MAX, msgid, true, NULL, 0, 0, 0, "", 0, 0, NULL, NULL, pdu, w.pos);
             reply_t r;
             bool got = false;
-            for (int a = 0; a < tries && !got && len; a++) {
+            for (int a = 0; a < tries && !got && len && sa_now_us() < limit; a++) {
                 send_to(sock, ip, port, buf, len);
-                got = wait_reply(sock, ip, port, timeout_ms, rx, MSG_MAX, match_msgid, &msgid, &r);
+                got = wait_reply(sock, ip, port, timeout_ms, limit, rx, MSG_MAX, match_msgid, &msgid, &r);
             }
             if (!got || !r.elen) {
                 snprintf(res->status, sizeof(res->status), "timeout");
-                snprintf(res->error, sizeof(res->error), "engine discovery failed (no report from receiver)");
+                if (sa_now_us() >= limit) {
+                    time_limit_error(res);
+                } else {
+                    snprintf(res->error, sizeof(res->error), "engine discovery failed (no report from receiver)");
+                }
                 return;
             }
-            eng = engine_store(ip, port, &r);
+            engine_store(ip, port, &r, &eng);
+            have_eng = true;
         }
-        memcpy(eid, eng->eid, eng->elen);
-        elen = eng->elen;
+        memcpy(eid, eng.eid, eng.elen);
+        elen = eng.elen;
     }
     sa_hex(eid, elen, res->engine_id);
 
@@ -757,10 +822,10 @@ static void send_one(int sock, const snmp_agent_trap_receiver_t *rc, const trap_
     }
     size_t pdu_len = w.pos;
     bool resynced = false;
-    for (int a = 0; a < tries; a++) {
-        if (eng) {
-            boots = eng->boots;
-            etime = engine_time_now(eng);
+    for (int a = 0; a < tries && sa_now_us() < limit; a++) {
+        if (have_eng) {
+            boots = eng.boots;
+            etime = engine_time_now(&eng);
         }
         int32_t msgid = rand_id();
         size_t len = build_v3(buf, MSG_MAX, msgid, rc->inform, eid, elen, boots, etime, c.user, c.auth, c.priv, c.akey,
@@ -780,19 +845,20 @@ static void send_one(int sock, const snmp_agent_trap_receiver_t *rc, const trap_
             return;
         }
         reply_t r;
-        if (!wait_reply(sock, ip, port, timeout_ms, rx, MSG_MAX, match_msgid, &msgid, &r)) {
+        if (!wait_reply(sock, ip, port, timeout_ms, limit, rx, MSG_MAX, match_msgid, &msgid, &r)) {
             continue;
         }
         if (r.pdu_tag == PDU_REPORT) {
             const char *rep = report_name(&r.first_oid);
             if (!strcmp(rep, "notInTimeWindow") && !resynced) {
-                engine_store(ip, port, &r);
+                engine_store(ip, port, &r, &eng);
+                have_eng = true;
                 resynced = true;
                 a--;   /* retry once with the receiver's clock, not counted */
                 continue;
             }
-            if (!strcmp(rep, "unknownEngineID") && eng) {
-                eng->used = false;   /* rediscover next time */
+            if (!strcmp(rep, "unknownEngineID") && have_eng) {
+                engine_forget(ip, port);   /* rediscover next time */
             }
             snprintf(res->error, sizeof(res->error), "receiver reported %s", rep);
             return;
@@ -802,7 +868,11 @@ static void send_one(int sock, const snmp_agent_trap_receiver_t *rc, const trap_
         return;
     }
     snprintf(res->status, sizeof(res->status), "timeout");
-    snprintf(res->error, sizeof(res->error), "no response after %d attempt(s)", res->attempts);
+    if (res->attempts < tries) {
+        time_limit_error(res);
+    } else {
+        snprintf(res->error, sizeof(res->error), "no response after %d attempt(s)", res->attempts);
+    }
 }
 
 /* ------------------------------------------------------------------ request parsing */
@@ -878,13 +948,14 @@ static bool build_trap(const snmp_agent_trap_t *req, trap_t *t, char *err, size_
     return ok;
 }
 
-esp_err_t snmp_agent_send_trap(const snmp_agent_trap_t *req, snmp_agent_trap_result_t *results, uint32_t *uptime_out,
-                               char *err, size_t n)
+/* Everything that can be checked without reading live values (no locks, no I/O): REST and MCP
+ * call it before they queue a trap job. */
+esp_err_t sa_trap_check(const snmp_agent_trap_t *req, char *err, size_t n)
 {
     if (err && n) {
         err[0] = 0;
     }
-    if (!req || !results || !req->receivers || req->nreceivers < 1) {
+    if (!req || !req->receivers || req->nreceivers < 1) {
         ERR("at least one receiver is required");
         return ESP_ERR_INVALID_ARG;
     }
@@ -908,6 +979,55 @@ esp_err_t snmp_agent_send_trap(const snmp_agent_trap_t *req, snmp_agent_trap_res
             return ESP_ERR_INVALID_ARG;
         }
     }
+    sa_oid_t o;
+    if (!sa_trap_oid_parse(req->trap_oid, &o)) {
+        ERR("trap_oid: an OID or coldStart|warmStart|linkDown|linkUp|authenticationFailure (got '%s')", req->trap_oid);
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (req->dataset[0] && !sa_validate_name(req->dataset, SNMP_AGENT_NAME_MAX)) {
+        ERR("dataset: invalid name '%s'", req->dataset);
+        return ESP_ERR_INVALID_ARG;
+    }
+    for (size_t i = 0; i < req->nvb; i++) {
+        const snmp_agent_trap_vb_t *s = &req->vbs[i];
+        sa_val_t *v = sa_malloc_big(sizeof(*v));
+        bool ok = v != NULL;
+        if (!ok) {
+            ERR("out of memory");
+        } else if (!sa_ref_parse(s->ref, &o)) {
+            ERR("varbinds[%d]: unknown object or bad OID '%s'", (int)i, s->ref);
+            ok = false;
+        } else if (s->type[0] && !type_from_name(s->type)) {
+            ERR("varbinds[%d]: unknown type '%s' (i u c C t s x o a n)", (int)i, s->type);
+            ok = false;
+        } else if (s->type[0] && !literal(s->type, s->value, v)) {
+            ERR("varbinds[%d]: bad value '%s' for its type", (int)i, s->value);
+            ok = false;
+        } else if (s->dataset[0] && !sa_validate_name(s->dataset, SNMP_AGENT_NAME_MAX)) {
+            ERR("varbinds[%d]: invalid dataset name '%s'", (int)i, s->dataset);
+            ok = false;
+        }
+        sa_free(v);
+        if (!ok) {
+            return ESP_ERR_INVALID_ARG;
+        }
+    }
+    return ESP_OK;
+}
+
+esp_err_t sa_trap_run(const snmp_agent_trap_t *req, snmp_agent_trap_result_t *results, uint32_t *uptime_out,
+                      char *err, size_t n, void (*progress)(void *ctx, size_t done), void *ctx)
+{
+    if (!results) {
+        ERR("no result array");
+        return ESP_ERR_INVALID_ARG;
+    }
+    esp_err_t e = sa_trap_check(req, err, n);
+    if (e != ESP_OK) {
+        return e;
+    }
+    int timeout_ms = req->timeout_ms ? req->timeout_ms : 1000;
+    int retries = req->retries < 0 ? 3 : req->retries;
     trap_t t;
     memset(&t, 0, sizeof(t));
     if (!build_trap(req, &t, err, n)) {
@@ -934,11 +1054,14 @@ esp_err_t snmp_agent_send_trap(const snmp_agent_trap_t *req, snmp_agent_trap_res
     any.sin_addr.s_addr = htonl(INADDR_ANY);
     bind(sock, (struct sockaddr *)&any, sizeof(any));
 
-    sa_trap_lock();
+    /* No lock across the receivers (audit H3): each call has its own socket and buffers; the
+     * engine cache and the pacing bucket are locked only while read or updated. The whole call
+     * stops at sa_trap_call_max_ms; receivers left then report "call time limit". */
+    const int64_t limit = sa_now_us() + (int64_t)sa_trap_call_max_ms * 1000;
     for (size_t i = 0; i < req->nreceivers; i++) {
         snmp_agent_trap_result_t *r = &results[i];
         memset(r, 0, sizeof(*r));
-        send_one(sock, &req->receivers[i], &t, timeout_ms, retries, buf, buf + MSG_MAX, buf + 2 * MSG_MAX, r);
+        send_one(sock, &req->receivers[i], &t, timeout_ms, retries, limit, buf, buf + MSG_MAX, buf + 2 * MSG_MAX, r);
         bool good = !strcmp(r->status, "sent") || !strcmp(r->status, "acked");
         sa_lock();
         if (good) {
@@ -950,10 +1073,18 @@ esp_err_t snmp_agent_send_trap(const snmp_agent_trap_t *req, snmp_agent_trap_res
             g_sa.ctr.traps_failed++;
         }
         sa_unlock();
+        if (progress) {
+            progress(ctx, i + 1);
+        }
     }
-    sa_trap_unlock();
     close(sock);
     sa_free(buf);
     sa_free(t.vb);
     return ESP_OK;
+}
+
+esp_err_t snmp_agent_send_trap(const snmp_agent_trap_t *req, snmp_agent_trap_result_t *results, uint32_t *uptime_out,
+                               char *err, size_t n)
+{
+    return sa_trap_run(req, results, uptime_out, err, n, NULL, NULL);
 }

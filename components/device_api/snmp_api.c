@@ -170,6 +170,19 @@ static const snmp_agent_app_hooks_t APP_HOOKS = {
     .ctx = NULL,
 };
 
+// Runs in the agent's snmp_trap worker when a trap job ends (REST or MCP, also when nobody
+// waits for it any more). audio_svc_alert() never blocks; silent unless that alert is enabled.
+static void on_trap_done(uint32_t job, int sent, int acked, int failed, void *ctx)
+{
+    (void)job;
+    (void)acked;
+    (void)failed;
+    (void)ctx;
+    if (sent > 0) {
+        audio_svc_alert(AUDIO_ALERT_TRAP_SENT);
+    }
+}
+
 // ---- simulator plumbing: uptime, SD card, uploads ----
 
 static uint32_t uptime_cs(void)
@@ -247,6 +260,7 @@ static void sim_init_task(void *arg)
 esp_err_t api_snmp_start(void)
 {
     snmp_agent_set_app_hooks(&APP_HOOKS);
+    snmp_agent_set_trap_done_hook(on_trap_done, NULL);
     s_init_done = xSemaphoreCreateBinary();
     TaskHandle_t t = NULL;
     if (s_init_done == NULL ||
@@ -394,34 +408,71 @@ static esp_err_t get_engine(httpd_req_t *req)
     return send_or_500(req, snmp_agent_json_engine());
 }
 
-// Informs wait for their acknowledgements (receivers x (retries + 1) x timeout), so the send
-// runs in an http_server async worker and the web app stays responsive. The send never writes
-// NVS (the worker's stack is in PSRAM).
-static esp_err_t post_trap_run(httpd_req_t *req)
+// Traps and informs run as jobs in the SNMP agent's own worker task (audit H3): informs wait
+// for acknowledgements (up to a minute), which must never hold the 8080 server. POST queues the
+// job and waits at most wait_ms (body, 0..5000, default 5000) in an http_server async worker:
+// 200 with the result when it finished, else 202 with {"job", "state": "queued|running", ...};
+// GET /api/snmp/trap?job=<id> polls. With every async worker busy it answers from the server
+// task without waiting (202 unless the job finished at once).
+static esp_err_t trap_reply(httpd_req_t *req, esp_err_t e, cJSON *out, const char *err)
+{
+    switch (e) {
+    case ESP_OK: {
+        const char *st = cJSON_GetStringValue(cJSON_GetObjectItem(out, "state"));
+        return http_send_json(req, st && strcmp(st, "done") == 0 ? NULL : "202 Accepted", out);
+    }
+    case ESP_ERR_INVALID_STATE: return http_send_error(req, "503 Service Unavailable", "%s", err);
+    case ESP_ERR_NO_MEM: return http_send_error(req, "507 Insufficient Storage", "%s", err[0] ? err : "out of memory");
+    case ESP_ERR_NOT_FOUND: return http_send_error(req, "500 Internal Server Error", "%s", err);
+    default: return http_send_error(req, "400 Bad Request", "%s", err[0] ? err : "bad request");
+    }
+}
+
+static esp_err_t post_trap_wait(httpd_req_t *req, int max_wait_ms)
 {
     cJSON *body = http_recv_json(req);
     if (body == NULL) {
         return ESP_OK;
     }
+    const cJSON *w = cJSON_GetObjectItemCaseSensitive(body, "wait_ms");
+    int wait_ms = cJSON_IsNumber(w) ? w->valueint : max_wait_ms;
+    if (wait_ms > max_wait_ms) {
+        wait_ms = max_wait_ms;
+    }
     char err[MSG_LEN] = "";
-    cJSON *out = snmp_agent_json_send_trap(body, err, sizeof err);
+    cJSON *out = NULL;
+    esp_err_t e = snmp_agent_json_trap_submit(body, wait_ms, &out, err, sizeof err);
     cJSON_Delete(body);
-    if (out == NULL) {
-        return http_send_error(req, "400 Bad Request", "%s", err[0] ? err : "out of memory");
-    }
-    if (cJSON_GetNumberValue(cJSON_GetObjectItem(out, "sent")) > 0) {
-        audio_svc_alert(AUDIO_ALERT_TRAP_SENT);   // never blocks; silent unless that alert is enabled
-    }
-    return http_send_json(req, NULL, out);
+    return trap_reply(req, e, out, err);
+}
+
+static esp_err_t post_trap_async(httpd_req_t *req)
+{
+    return post_trap_wait(req, SNMP_AGENT_TRAP_WAIT_MAX_MS);
 }
 
 static esp_err_t post_trap(httpd_req_t *req)
 {
-    esp_err_t err = http_try_async(req, post_trap_run);
+    esp_err_t err = http_try_async(req, post_trap_async);
     if (err == ESP_ERR_NOT_FINISHED || err == ESP_ERR_NO_MEM) {
-        return post_trap_run(req);   // every worker busy (file transfers): send from here
+        return post_trap_wait(req, 0);   // every worker busy (file transfers): queue, never wait here
     }
     return err;
+}
+
+static esp_err_t get_trap(httpd_req_t *req)
+{
+    long job = 0;
+    if (!http_query_int(req, "job", &job) || job <= 0) {
+        return http_send_error(req, "400 Bad Request", "query parameter 'job' (from POST /api/snmp/trap) required");
+    }
+    cJSON *out = NULL;
+    esp_err_t e = snmp_agent_json_trap_status((uint32_t)job, &out);
+    if (e == ESP_ERR_NOT_FOUND) {
+        return http_send_error(req, "404 Not Found", "no trap job %ld (the last %d finished jobs are kept)", job,
+                               SNMP_AGENT_TRAP_JOBS_KEPT);
+    }
+    return send_or_500(req, out);
 }
 
 esp_err_t device_api_register_sim_snmp_rest(void);
@@ -440,6 +491,7 @@ esp_err_t device_api_register_snmp_rest(void)
         { "/api/snmp/users", HTTP_DELETE, delete_users },
         { "/api/snmp/engine", HTTP_GET, get_engine },
         { "/api/snmp/trap", HTTP_POST, post_trap },
+        { "/api/snmp/trap", HTTP_GET, get_trap },
     };
     esp_err_t first = ESP_OK;
     for (size_t i = 0; i < sizeof routes / sizeof routes[0]; i++) {

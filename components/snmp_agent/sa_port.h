@@ -24,6 +24,14 @@ uint32_t sa_uptime_cs(void);          /* sysUpTime (hundredths of a second since
 void sa_sleep_ms(uint32_t ms);
 uint32_t sa_random32(void);
 
+/* Binary signal for the trap job worker: give from any task, take with a timeout. */
+void *sa_sig_create(void);                     /* NULL if no memory */
+void sa_sig_give(void *sig);
+bool sa_sig_take(void *sig, uint32_t ms);      /* true if given within ms (real time) */
+/* Starts the "snmp_trap" worker task (once). It never writes flash or NVS: PSRAM stack on the
+ * device unless SNMP_AGENT_STACK_INTERNAL. */
+bool sa_worker_start(void (*fn)(void *), void *arg);
+
 /* Big buffers (PSRAM on the device). */
 void *sa_malloc_big(size_t n);
 void *sa_calloc_big(size_t n, size_t size);

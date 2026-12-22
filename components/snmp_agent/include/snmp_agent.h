@@ -242,12 +242,24 @@ typedef struct {
 #define SNMP_AGENT_TRAP_MAX_RECEIVERS 50
 #define SNMP_AGENT_TRAP_MAX_VBS       30
 #define SNMP_AGENT_TRAP_RATE_PER_S    10
+// Wall-clock cap of one call (DNS, engine discovery, inform retries of every receiver).
+// Receivers not done by then report status "error" or "timeout" with "call time limit".
+#define SNMP_AGENT_TRAP_CALL_MAX_MS   60000
 
 // Validates the request (ESP_ERR_INVALID_ARG + err, nothing sent), then sends one
 // notification per receiver, paced to 10/s overall. results has nreceivers entries. Blocks
-// while informs wait (retries x timeout per receiver). One call runs at a time.
+// while informs wait (retries x timeout per receiver, at most SNMP_AGENT_TRAP_CALL_MAX_MS).
+// Calls may overlap: no lock is held while waiting for acknowledgements. REST and MCP do not
+// call it directly: they queue a trap job (snmp_agent_json_trap_submit), which runs it in the
+// agent's "snmp_trap" worker task.
 esp_err_t snmp_agent_send_trap(const snmp_agent_trap_t *req, snmp_agent_trap_result_t *results,
                                uint32_t *uptime_out, char *err, size_t err_len);
+
+// Called by the trap worker task when a trap job ends without a request error (sent counts
+// "sent" and "acked" receivers). For a short notification such as an alert beep; must not
+// block or write flash/NVS (the worker's stack is in PSRAM).
+typedef void (*snmp_agent_trap_done_fn)(uint32_t job, int sent, int acked, int failed, void *ctx);
+void snmp_agent_set_trap_done_hook(snmp_agent_trap_done_fn fn, void *ctx);
 
 // ---------------------------------------------------------------- simulated datasets (phase 11)
 

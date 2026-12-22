@@ -857,6 +857,173 @@ static void test_traps_local(void)
     sa_fake.fake_clock = true;
 }
 
+/* ------------------------------------------------------------------ trap jobs (audit H3) */
+
+static int s_hook_calls, s_hook_sent;
+
+static void done_hook(uint32_t job, int sent, int acked, int failed, void *ctx)
+{
+    (void)job;
+    (void)acked;
+    (void)failed;
+    (void)ctx;
+    __atomic_add_fetch(&s_hook_calls, 1, __ATOMIC_SEQ_CST);
+    __atomic_add_fetch(&s_hook_sent, sent, __ATOMIC_SEQ_CST);
+}
+
+static const char *jstate(const cJSON *o)
+{
+    const char *s = cJSON_GetStringValue(cJSON_GetObjectItem(o, "state"));
+    return s ? s : "";
+}
+
+static int jnum(const cJSON *o, const char *k)
+{
+    return (int)cJSON_GetNumberValue(cJSON_GetObjectItem(o, k));
+}
+
+static const char *jres(const cJSON *o, int i, const char *k)
+{
+    const char *s = cJSON_GetStringValue(cJSON_GetObjectItem(cJSON_GetArrayItem(cJSON_GetObjectItem(o, "results"), i), k));
+    return s ? s : "";
+}
+
+static esp_err_t submit(const char *json, int wait_ms, cJSON **out, char *err, size_t n)
+{
+    cJSON *in = cJSON_Parse(json);
+    esp_err_t e = snmp_agent_json_trap_submit(in, wait_ms, out, err, n);
+    cJSON_Delete(in);
+    return e;
+}
+
+/* polls the job until it has finished (or max_ms); the caller frees the result */
+static cJSON *wait_job(uint32_t id, int max_ms)
+{
+    cJSON *o = NULL;
+    for (int t = 0; t < max_ms; t += 20) {
+        cJSON_Delete(o);
+        o = NULL;
+        if (snmp_agent_json_trap_status(id, &o) != ESP_OK) {
+            return NULL;
+        }
+        if (!strcmp(jstate(o), "done") || !strcmp(jstate(o), "error")) {
+            break;
+        }
+        usleep(20000);
+    }
+    return o;
+}
+
+static void test_trap_jobs(void)
+{
+    boot();
+    sa_fake.fake_clock = false;
+    sa_fake.wifi = (sa_wifi_t){ .mode = SA_WIFI_STA, .sta_connected = true };
+    sa_poll_once();
+    snmp_agent_set_trap_done_hook(done_hook, NULL);
+    listener_t *l = listener_start(1);
+    char req[1024], err[160];
+    cJSON *out = NULL;
+
+    /* a trap finishes within the wait: the whole result at once */
+    snprintf(req, sizeof(req), "{\"oid\":\"coldStart\",\"varbinds\":[\"sysName.0\"],"
+             "\"receivers\":[{\"host\":\"127.0.0.1\",\"port\":%d,\"version\":\"v2c\"}]}", l->port);
+    CHECK_EQ(submit(req, 2000, &out, err, sizeof(err)), ESP_OK);
+    CHECK(out && !strcmp(jstate(out), "done") && jnum(out, "sent") == 1 && !strcmp(jres(out, 0, "status"), "sent"));
+    uint32_t first = (uint32_t)jnum(out, "job");
+    CHECK(first > 0);
+    cJSON_Delete(out);
+
+    /* request errors: nothing is queued */
+    CHECK_EQ(submit("{\"oid\":\"notATrap\",\"receivers\":[{\"host\":\"127.0.0.1\"}]}", 2000, &out, err, sizeof(err)),
+             ESP_ERR_INVALID_ARG);
+    CHECK(out == NULL && strstr(err, "trap_oid") != NULL);
+    CHECK_EQ(submit("{\"oid\":\"coldStart\",\"varbinds\":[\"ifFoo.1\"],\"receivers\":[{\"host\":\"h\"}]}", 2000, &out,
+                    err, sizeof(err)), ESP_ERR_INVALID_ARG);
+    /* a varbind that only fails when read live: the job ends in error (a request error within the wait) */
+    snprintf(req, sizeof(req), "{\"oid\":\"coldStart\",\"varbinds\":[\"ifDescr.9\"],"
+             "\"receivers\":[{\"host\":\"127.0.0.1\",\"port\":%d}]}", l->port);
+    CHECK_EQ(submit(req, 2000, &out, err, sizeof(err)), ESP_ERR_INVALID_ARG);
+    CHECK(strstr(err, "no such instance") != NULL);
+
+    /* informs to a dead port, wait 0: the job answer comes at once, receivers pending */
+    const char *dead2 = "{\"oid\":\"coldStart\",\"timeout_ms\":300,\"retries\":1,\"receivers\":["
+                        "{\"host\":\"127.0.0.1\",\"port\":9,\"version\":\"v2c\",\"inform\":true},"
+                        "{\"host\":\"127.0.0.1\",\"port\":9,\"version\":\"v2c\",\"inform\":true}]}";
+    int64_t t0 = sa_now_us();
+    CHECK_EQ(submit(dead2, 0, &out, err, sizeof(err)), ESP_OK);
+    CHECK(sa_now_us() - t0 < 100000);
+    CHECK(out && (!strcmp(jstate(out), "queued") || !strcmp(jstate(out), "running")));
+    CHECK_EQ(jnum(out, "pending"), 2);
+    CHECK(!strcmp(jres(out, 1, "status"), "pending"));
+    CHECK(cJSON_GetArraySize(cJSON_GetObjectItem(out, "results")) == 2);
+    uint32_t slow = (uint32_t)jnum(out, "job");
+    cJSON_Delete(out);
+    /* meanwhile a direct send is not held up by the inform wait (no lock across waits) */
+    usleep(50000);
+    snmp_agent_trap_receiver_t rc = { .port = (uint16_t)l->port };
+    strcpy(rc.host, "127.0.0.1");
+    snmp_agent_trap_t direct = { .trap_oid = "warmStart", .receivers = &rc, .nreceivers = 1, .retries = -1 };
+    snmp_agent_trap_result_t res;
+    t0 = sa_now_us();
+    CHECK_EQ(snmp_agent_send_trap(&direct, &res, NULL, err, sizeof(err)), ESP_OK);
+    CHECK(sa_now_us() - t0 < 250000);
+    CHECK(!strcmp(res.status, "sent"));
+    cJSON *st = NULL;
+    CHECK_EQ(snmp_agent_json_trap_status(slow, &st), ESP_OK);
+    CHECK(st && !strcmp(jstate(st), "running"));
+    cJSON_Delete(st);
+    out = wait_job(slow, 5000);
+    CHECK(out && !strcmp(jstate(out), "done") && jnum(out, "failed") == 2 && jnum(out, "sent") == 0);
+    CHECK(!strcmp(jres(out, 1, "status"), "timeout") && cJSON_GetObjectItem(out, "pending") == NULL);
+    cJSON_Delete(out);
+    CHECK_EQ(snmp_agent_json_trap_status(999999, &out), ESP_ERR_NOT_FOUND);
+    CHECK_EQ(snmp_agent_json_trap_status(first, &out), ESP_OK);   /* finished jobs stay pollable */
+    CHECK(out && !strcmp(jstate(out), "done"));
+    cJSON_Delete(out);
+
+    /* at most 4 jobs queued or running */
+    const char *dead1 = "{\"oid\":\"coldStart\",\"timeout_ms\":300,\"retries\":0,\"receivers\":["
+                        "{\"host\":\"127.0.0.1\",\"port\":9,\"inform\":true}]}";
+    uint32_t ids[4] = { 0 };
+    for (int i = 0; i < 4; i++) {
+        CHECK_EQ(submit(dead1, 0, &out, err, sizeof(err)), ESP_OK);
+        ids[i] = out ? (uint32_t)jnum(out, "job") : 0;
+        cJSON_Delete(out);
+    }
+    CHECK_EQ(submit(dead1, 0, &out, err, sizeof(err)), ESP_ERR_INVALID_STATE);
+    CHECK(out == NULL && strstr(err, "busy") != NULL);
+    for (int i = 0; i < 4; i++) {
+        out = wait_job(ids[i], 5000);
+        CHECK(out && !strcmp(jstate(out), "done") && !strcmp(jres(out, 0, "status"), "timeout"));
+        cJSON_Delete(out);
+    }
+
+    /* one call is capped in wall-clock time: the receivers left report the limit */
+    sa_trap_call_max_ms = 700;
+    const char *dead3 = "{\"oid\":\"coldStart\",\"timeout_ms\":500,\"retries\":1,\"receivers\":["
+                        "{\"host\":\"127.0.0.1\",\"port\":9,\"inform\":true},"
+                        "{\"host\":\"127.0.0.1\",\"port\":9,\"inform\":true},"
+                        "{\"host\":\"127.0.0.1\",\"port\":9,\"inform\":true}]}";
+    t0 = sa_now_us();
+    CHECK_EQ(submit(dead3, 5000, &out, err, sizeof(err)), ESP_OK);
+    int64_t dt = sa_now_us() - t0;
+    CHECK(dt >= 600000 && dt < 1500000);
+    CHECK(out && !strcmp(jstate(out), "done") && jnum(out, "failed") == 3);
+    CHECK(!strcmp(jres(out, 0, "status"), "timeout"));
+    CHECK(!strcmp(jres(out, 2, "status"), "error") && strstr(jres(out, 2, "error"), "time limit") != NULL);
+    cJSON_Delete(out);
+    sa_trap_call_max_ms = SNMP_AGENT_TRAP_CALL_MAX_MS;
+
+    usleep(100000);
+    /* the hook ran once per finished job (not for the request error): first, slow, 4 queued, capped */
+    CHECK_EQ(__atomic_load_n(&s_hook_calls, __ATOMIC_SEQ_CST), 7);
+    CHECK_EQ(__atomic_load_n(&s_hook_sent, __ATOMIC_SEQ_CST), 1);
+    snmp_agent_set_trap_done_hook(NULL, NULL);
+    listener_stop(l);
+    sa_fake.fake_clock = true;
+}
+
 /* ------------------------------------------------------------------ JSON front end */
 
 static void test_json(void)
@@ -989,6 +1156,7 @@ int main(int argc, char **argv)
     test_walk();
     test_json();
     test_traps_local();
+    test_trap_jobs();
     printf("%d checks, %d failed\n", s_checks, s_fail);
     return s_fail ? 1 : 0;
 }

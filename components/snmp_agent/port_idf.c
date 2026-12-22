@@ -17,6 +17,7 @@
 #include "esp_timer.h"
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "ftp_server.h"
@@ -74,6 +75,29 @@ int64_t sa_now_us(void) { return esp_timer_get_time(); }
 uint32_t sa_uptime_cs(void) { return (uint32_t)(esp_timer_get_time() / 10000); }
 void sa_sleep_ms(uint32_t ms) { vTaskDelay(pdMS_TO_TICKS(ms) ? pdMS_TO_TICKS(ms) : 1); }
 uint32_t sa_random32(void) { return esp_random(); }
+
+void *sa_sig_create(void) { return xSemaphoreCreateBinary(); }
+void sa_sig_give(void *sig) { xSemaphoreGive((SemaphoreHandle_t)sig); }
+bool sa_sig_take(void *sig, uint32_t ms) { return xSemaphoreTake((SemaphoreHandle_t)sig, pdMS_TO_TICKS(ms)) == pdTRUE; }
+
+/* The trap worker: DNS, sockets, key localization and dataset lookups (snmp_sim), the same
+ * call path as the snmp_agent task, hence the same stack size. */
+#ifndef SNMP_AGENT_TRAP_TASK_STACK
+#define SNMP_AGENT_TRAP_TASK_STACK 10240
+#endif
+#ifndef SNMP_AGENT_TRAP_TASK_PRIO
+#define SNMP_AGENT_TRAP_TASK_PRIO 4
+#endif
+
+bool sa_worker_start(void (*fn)(void *), void *arg)
+{
+#if SNMP_AGENT_STACK_INTERNAL
+    return xTaskCreate(fn, "snmp_trap", SNMP_AGENT_TRAP_TASK_STACK, arg, SNMP_AGENT_TRAP_TASK_PRIO, NULL) == pdPASS;
+#else
+    return xTaskCreatePinnedToCoreWithCaps(fn, "snmp_trap", SNMP_AGENT_TRAP_TASK_STACK, arg, SNMP_AGENT_TRAP_TASK_PRIO,
+                                           NULL, tskNO_AFFINITY, MALLOC_CAP_SPIRAM) == pdPASS;
+#endif
+}
 
 void *sa_malloc_big(size_t n)
 {

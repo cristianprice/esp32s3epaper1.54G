@@ -66,6 +66,86 @@ void sa_sleep_ms(uint32_t ms)
 
 uint32_t sa_random32(void) { return (uint32_t)random() ^ ((uint32_t)random() << 16); }
 
+typedef struct {
+    pthread_mutex_t m;
+    pthread_cond_t c;
+    bool given;
+} sa_sigobj_t;
+
+void *sa_sig_create(void)
+{
+    sa_sigobj_t *s = calloc(1, sizeof(*s));
+    if (!s) {
+        return NULL;
+    }
+    pthread_condattr_t a;
+    pthread_condattr_init(&a);
+    pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
+    pthread_mutex_init(&s->m, NULL);
+    pthread_cond_init(&s->c, &a);
+    pthread_condattr_destroy(&a);
+    return s;
+}
+
+void sa_sig_give(void *p)
+{
+    sa_sigobj_t *s = p;
+    pthread_mutex_lock(&s->m);
+    s->given = true;
+    pthread_cond_signal(&s->c);
+    pthread_mutex_unlock(&s->m);
+}
+
+bool sa_sig_take(void *p, uint32_t ms)
+{
+    sa_sigobj_t *s = p;
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    t.tv_sec += ms / 1000;
+    t.tv_nsec += (long)(ms % 1000) * 1000000;
+    if (t.tv_nsec >= 1000000000) {
+        t.tv_sec++;
+        t.tv_nsec -= 1000000000;
+    }
+    pthread_mutex_lock(&s->m);
+    while (!s->given && pthread_cond_timedwait(&s->c, &s->m, &t) == 0) {
+    }
+    bool got = s->given;
+    s->given = false;
+    pthread_mutex_unlock(&s->m);
+    return got;
+}
+
+typedef struct {
+    void (*fn)(void *);
+    void *arg;
+} thread_start_t;
+
+static void *thread_main(void *p)
+{
+    thread_start_t ts = *(thread_start_t *)p;
+    free(p);
+    ts.fn(ts.arg);
+    return NULL;
+}
+
+bool sa_worker_start(void (*fn)(void *), void *arg)
+{
+    thread_start_t *ts = malloc(sizeof(*ts));
+    if (!ts) {
+        return false;
+    }
+    ts->fn = fn;
+    ts->arg = arg;
+    pthread_t th;
+    if (pthread_create(&th, NULL, thread_main, ts) != 0) {
+        free(ts);
+        return false;
+    }
+    pthread_detach(th);
+    return true;
+}
+
 void *sa_malloc_big(size_t n) { return malloc(n); }
 void *sa_calloc_big(size_t n, size_t size) { return calloc(n, size); }
 void sa_free(void *p) { free(p); }

@@ -49,8 +49,31 @@ cJSON *snmp_agent_json_counters(void);
 // Output: {"trap_oid":"...","uptime":123,"sent":n,"acked":n,"failed":n,
 //          "results":[{"host","port","version","inform","status","error"?,"attempts"?,"rtt_ms"?,
 //                      "engine_id"?,"security_level"?}]}
-// NULL + err when the request is invalid (nothing sent).
+// NULL + err when the request is invalid (nothing sent). Synchronous: blocks for the whole call
+// (host tools and tests); REST and MCP use the trap jobs below.
 cJSON *snmp_agent_json_send_trap(const cJSON *args, char *err, size_t err_len);
+
+// ---- trap jobs (audit H3): the send runs in the agent's "snmp_trap" worker task ----
+//
+// snmp_agent_json_trap_submit() validates the request (same input as above), queues it and
+// waits at most wait_ms (clamped to 0..SNMP_AGENT_TRAP_WAIT_MAX_MS) for it to finish. *out is
+// then the job (the caller frees it):
+//   finished: the send_trap output above plus "job": <id>, "state": "done";
+//   not yet:  the same keys with "state": "queued"|"running", "pending": <receivers left>, and
+//             every unfinished receiver in "results" with "status": "pending"
+//             (sent/acked/failed count the finished ones only).
+// Poll snmp_agent_json_trap_status(job) until "state" is "done" (or "error").
+// Errors (*out NULL, err set): ESP_ERR_INVALID_ARG (invalid request, also when the job failed
+// on a live varbind within wait_ms), ESP_ERR_INVALID_STATE (SNMP_AGENT_TRAP_JOBS_ACTIVE jobs are
+// already queued or running: retry later), ESP_ERR_NO_MEM.
+#define SNMP_AGENT_TRAP_WAIT_MAX_MS   5000
+#define SNMP_AGENT_TRAP_JOBS_ACTIVE   4    // queued + running
+#define SNMP_AGENT_TRAP_JOBS_KEPT     8    // finished jobs stay pollable until their slot is reused
+esp_err_t snmp_agent_json_trap_submit(const cJSON *args, int wait_ms, cJSON **out, char *err, size_t err_len);
+
+// The job as above; a job that failed on a live varbind: {"job","state":"error","error":"..."}.
+// ESP_ERR_NOT_FOUND for an unknown job or one whose slot was reused.
+esp_err_t snmp_agent_json_trap_status(uint32_t job, cJSON **out);
 
 #ifdef __cplusplus
 }

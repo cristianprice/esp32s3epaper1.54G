@@ -258,15 +258,22 @@ App.tab({
       trapResult.replaceChildren(el("p", { class: "muted" }, "Sending…"));
       snmpDo(trapSend, async () => {
         try {
-          const r = await App.api("/api/snmp/trap", { method: "POST", body });
+          let r = await App.api("/api/snmp/trap", { method: "POST", body });
           showTrapResult(r);
+          // still running (informs waiting for acknowledgements): poll the job until it is done
+          while (r && r.job && (r.state === "queued" || r.state === "running")) {
+            await new Promise(ok => setTimeout(ok, 1000));
+            r = await App.api(`/api/snmp/trap?job=${r.job}`);
+            showTrapResult(r);
+          }
         } catch (e) { trapResult.replaceChildren(el("p", { class: "err" }, e.message)); throw e; }
       });
     }, "primary");
     function showTrapResult(r) {
-      const cls = s => s === "acked" || s === "sent" ? "badge ok" : s === "timeout" ? "badge warn" : "badge err";
+      const cls = s => s === "acked" || s === "sent" ? "badge ok" : s === "timeout" || s === "pending" ? "badge warn" : "badge err";
+      const busy = r.state === "queued" || r.state === "running" ? ` · ${r.state}, ${r.pending} pending` : "";
       trapResult.replaceChildren(
-        el("p", { class: "muted" }, `${r.trap_oid} · sent ${r.sent}, acknowledged ${r.acked}, failed ${r.failed}`),
+        el("p", { class: "muted" }, `${r.trap_oid} · sent ${r.sent}, acknowledged ${r.acked}, failed ${r.failed}${busy}`),
         el("div", { class: "list-row head" }, el("span", {}, "Receiver"), el("span", {}, "Result"),
           el("span", { class: "opt" }, "Attempts"), el("span", { class: "opt" }, "Details")),
         ...r.results.map(x => el("div", { class: "list-row" },
@@ -357,7 +364,7 @@ App.tab({
       } catch (e) { /* keep the last values */ }
     }
 
-    view.append(agentCard, sysCard, engCard, ifCard, usersCard, entCard, trapCard, cntCard);   // columns: app.css
+    view.append(el("div", { class: "masonry" }, agentCard, sysCard, engCard, ifCard), usersCard, entCard, trapCard, cntCard);
     load();
     App.timers.push(setInterval(refreshCounters, 5000));
   },

@@ -204,6 +204,11 @@ bool sa_ref_parse(const char *ref, sa_oid_t *out);
 bool sa_trap_oid_parse(const char *s, sa_oid_t *o);
 
 /* sa_trap.c: pacing state is internal */
+esp_err_t sa_trap_check(const snmp_agent_trap_t *req, char *err, size_t n);   /* no live reads, no I/O */
+/* snmp_agent_send_trap() with a progress callback (receivers finished so far) */
+esp_err_t sa_trap_run(const snmp_agent_trap_t *req, snmp_agent_trap_result_t *results, uint32_t *uptime_out,
+                      char *err, size_t n, void (*progress)(void *ctx, size_t done), void *ctx);
+extern int sa_trap_call_max_ms;   /* wall-clock cap of one call (SNMP_AGENT_TRAP_CALL_MAX_MS; tests lower it) */
 uint32_t sa_engine_time(void);
 
 /* dataset dispatcher registered by snmp_sim (sa_trap.c), or NULL */
