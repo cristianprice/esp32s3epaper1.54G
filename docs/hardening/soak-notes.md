@@ -176,8 +176,51 @@ firmware). The user stopped it after 1.89 h (no more multi-hour runs).
   request: the connect timed out (Linux gave up after about 127 s of SYN retries). It is rare
   because Linux normally walks the port range; the same signature explains the earlier single
   30 s `/api/status` poll (quick run 2) and the empty MCP answer in `08_traps`.
-- **Not fixed** (the user asked to wrap up without firmware changes). Fix options, smallest
-  first: lower `CONFIG_LWIP_TCP_MSL` (for example 5000 ms = 10 s TIME_WAIT, so a colliding
-  connect succeeds on the client's next SYN retry), or let a SYN with a higher sequence number
-  recycle a TIME_WAIT PCB (what BSD and Linux do), which needs a patched `tcp_in.c`. Clients
-  that retry on a connect timeout, or keep connections alive, are not affected.
+- **Not fixed in the soak firmware.** Fix options, smallest first: lower `CONFIG_LWIP_TCP_MSL`
+  (for example 5000 ms = 10 s TIME_WAIT, so a colliding connect succeeds on the client's next
+  SYN retry), or let a SYN with a higher sequence number recycle a TIME_WAIT PCB (what BSD and
+  Linux do), which needs a patched `tcp_in.c`. Clients that retry on a connect timeout, or keep
+  connections alive, are not affected.
+
+## 2026-12-22: TIME_WAIT fix (built, pending device verification)
+
+Status: **committed and built, not flashed.** The device still runs e1a2cd0 with the demo set
+(the user asked not to change it now).
+
+- **Re-check on e1a2cd0** (read-only, `twreuse.py 192.168.1.222 45123 1 150`): `reuse of port
+  45123 failed: TimeoutError(110, 'Connection timed out')`, the same as after the soak (Linux
+  gives up after about 127 s of SYN retries).
+- **lwIP in ESP-IDF 5.5.6** (`tcp_in.c`, `tcp_timewait_input()`): in TIME_WAIT an RST is
+  ignored (RFC 1337), and a SYN outside the receive window gets an ACK; there is no RFC 6191
+  recycling of a TIME_WAIT PCB on a SYN with a higher ISN and no option that enables it. Not
+  patched: a fork of `tcp_in.c` for this is not worth the risk when a shorter TIME_WAIT solves
+  it.
+- **Change:** `CONFIG_LWIP_TCP_MSL=2000` in `sdkconfig.defaults` (was the default 60000).
+  TIME_WAIT is 2 x MSL = 4 s (lwIP checks it in the 500 ms slow timer, so 4-4.5 s), so a
+  colliding connect completes on the client's next SYN retry (Linux retries at 1, 3, 7 s:
+  worst case about 7 s instead of a timeout). Why 2000 ms: on a LAN/Wi-Fi a segment lives
+  milliseconds, so old duplicates are no concern; 4 s still absorbs the peer's first FIN
+  retransmissions (about 0.2-1.6 s apart), which is what TIME_WAIT is for; going lower would
+  gain at most one SYN retry. Side effects: TIME_WAIT PCBs (24 active PCBs) are freed 30 times
+  sooner; a PCB stuck in LAST-ACK is dropped after 4 s instead of 120 s (FIN-WAIT-2 keeps its
+  own 20 s `TCP_FIN_WAIT_TIMEOUT`). `TCP_MSL` is stack-wide, so the HTTP simulator on 80/443
+  and FTP (which also close first) get the same fix.
+- **Close path left as it is:** no server sets `SO_LINGER` (httpd 8080 and the simulator use
+  `enable_so_linger = false`, FTP sets none), so closes are graceful (FIN, the stack finishes
+  sending). A linger of 0 (RST on close) can truncate a response and is not used. Letting the
+  client close first on `Connection: close` would need a wait for the client's FIN in the
+  single httpd task, and `Connection: close` must still close from the server; with a 4 s
+  TIME_WAIT it is not needed.
+- **Build:** `sdkconfig.esp32s3epaper154g` deleted, `pio run -t clean`, full build: SUCCESS,
+  0 warnings; the regenerated sdkconfig has `CONFIG_LWIP_TCP_MSL=2000` and
+  `sdkconfig.h` `#define CONFIG_LWIP_TCP_MSL 2000`.
+- **To verify on the device (later):**
+  1. flash (`pio run -t upload`) and check the boot log;
+  2. `python3 test/device/hardening/twreuse.py 192.168.1.222 45123 3 30`: every try must
+     connect the reused port at once or within about 7 s (before: timeout);
+  3. `stallprobe.py 192.168.1.222 200`: no stalled connect;
+  4. `core_checks.py` and `conn_close.py`: all pass;
+  5. 1000 short `Connection: close` requests at about 50/s: 0 errors, open sockets and internal
+     heap flat (`/api/sys/memory`);
+  6. one `soak.py run --host 192.168.1.222 --quick 10m`: 0 errors, teardown restores the
+     demo state.

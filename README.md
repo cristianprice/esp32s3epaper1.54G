@@ -644,7 +644,7 @@ audio, live listen): **PASS**, 2769 operations, 1 error, no reboot. Leak fit aft
 free +231 B/h, PSRAM +1.9 KB/h, blocks and sockets flat (no trend). Lowest stack margins: the
 ESP-IDF idle tasks 772/780 B, every other task at least 1 KB. p95: REST 21-45 ms, MCP 25-106 ms,
 HTTPS small 0.68 s. The one error (an MCP call that never connected for 30 s) is the TIME_WAIT
-port-reuse limitation below. Three earlier 10-minute runs: PASS.
+port-reuse limitation below (fix built, not yet on the device). Three earlier 10-minute runs: PASS.
 
 ## Demo set on the device
 
@@ -685,11 +685,19 @@ removed):
 - **SD card:** FAT only (no exFAT); no card-detect pin (a pulled card is noticed within 2 s).
 - **Wi-Fi:** 2.4 GHz only; station or soft-AP, not both; on battery the station uses modem
   sleep, so round trips take up to about 200 ms more.
-- **TIME_WAIT port reuse on 8080:** the device closes first on `Connection: close`, so it keeps
-  each connection in TIME_WAIT for 120 s (2 x `TCP_MSL`). A client that reuses the same source
-  port within that time cannot connect until it ends (lwIP ignores the client's reset, RFC 1337);
-  reproduced with `test/device/hardening/twreuse.py`. Rare (one request in the 1.89 h soak); a
-  client retry or keep-alive avoids it. Possible fix: a shorter `CONFIG_LWIP_TCP_MSL`.
+- **TIME_WAIT port reuse on 8080 (fix committed, pending device verification):** the device
+  closes first on `Connection: close`, so it keeps each connection in TIME_WAIT for 2 x
+  `TCP_MSL`. A client that reuses the same source port within that time cannot connect until it
+  ends (lwIP ignores the client's reset, RFC 1337); reproduced with
+  `test/device/hardening/twreuse.py`. Rare (one request in the 1.89 h soak); a client retry or
+  keep-alive avoids it. The device still runs e1a2cd0 (TIME_WAIT 120 s; re-checked 2026-12-22:
+  the reused port's connect timed out). The fix, `CONFIG_LWIP_TCP_MSL=2000` (TIME_WAIT 4 s, a
+  colliding connect completes on the client's next SYN retry), is **built (clean, 0 warnings)
+  but not yet flashed or verified on the device**. To verify: flash; `python3
+  test/device/hardening/twreuse.py <ip> 45123 3 30` must connect the reused port at once or
+  within about 7 s (it timed out before); `stallprobe.py` clean; `core_checks.py` and
+  `conn_close.py` pass; a burst of 1000 short `Connection: close` requests with sockets and heap
+  flat; then one `soak.py run --host <ip> --quick 10m` with 0 errors.
 - **Wi-Fi fallback after a real router outage** was not tried (the station re-join and the
   soft-AP fallback at boot were).
 - **No OTA:** firmware updates go over USB.
@@ -775,7 +783,8 @@ The full history, one entry per feature, is in [docs/CHANGES.md](docs/CHANGES.md
 - **12:** HTTP(S) simulator on 80/443.
 - **13:** hardening: core fixes from the audit, soak harness and soak runs, Wi-Fi power save
   only on battery, trap jobs without internal allocations, unused lwIP statistics groups off,
-  this README; all user checks passed (2026-12-22).
+  this README; all user checks passed (2026-12-22). TIME_WAIT shortened to 4 s
+  (`CONFIG_LWIP_TCP_MSL=2000`): built, pending device verification (see Known limitations).
 
 ## License
 

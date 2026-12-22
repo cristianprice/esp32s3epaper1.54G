@@ -31,6 +31,14 @@ CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
 CONFIG_LWIP_MAX_SOCKETS=32
 CONFIG_LWIP_MAX_ACTIVE_TCP=24
 CONFIG_LWIP_MAX_LISTENING_TCP=16
+# TIME_WAIT = 2 x MSL = 4 s (default MSL 60 s = 120 s). The servers close first (8080 on
+# "Connection: close", HTTP sim, FTP), and lwIP answers a SYN that reuses a port in TIME_WAIT
+# with an ACK and ignores the client's RST (RFC 1337; no SYN recycling in this lwIP), so such a
+# connect hung for about 127 s. With 4 s it completes on the client's next SYN retry (Linux
+# retries at 1, 3, 7 s). On a LAN a segment lives milliseconds, and 4 s still covers the peer's
+# first FIN retransmissions. TIME_WAIT PCBs (MAX_ACTIVE_TCP 24) are freed 30x sooner. The same
+# 2 x MSL caps LAST-ACK; FIN-WAIT-2 has its own timeout (TCP_FIN_WAIT_TIMEOUT, 20 s).
+CONFIG_LWIP_TCP_MSL=2000
 # Throughput for SD transfers (HTTP, FTP): 64 KB TCP windows (the window keeps the sender
 # going while the card writes), larger Wi-Fi A-MPDU windows; the buffers come from PSRAM
 CONFIG_LWIP_TCP_SND_BUF_DEFAULT=65534

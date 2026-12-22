@@ -275,3 +275,12 @@ replaced the per-phase one (phase 13).
   final README (merged from `docs/hardening/README.final.md`); all user checks (audio by ear,
   panel colours, FTP desktop clients, SD pull and reinsert, battery power save, PWR off on
   battery) passed on 2026-12-22.
+- **Phase 13: TIME_WAIT shortened (built, pending device verification)**:
+  `CONFIG_LWIP_TCP_MSL=2000` (was 60000), so a server-closed connection stays in TIME_WAIT
+  4 s instead of 120 s on 8080, 80/443 and FTP. A client that reuses a source port in TIME_WAIT
+  gets an ACK instead of a SYN-ACK and its RST is ignored (RFC 1337; this lwIP has no TIME_WAIT
+  recycling on a new SYN), so its connect hung until TIME_WAIT ended (re-checked on e1a2cd0
+  with `twreuse.py`: timeout); with 4 s it completes on the next SYN retry. No linger or
+  close-path change (graceful close kept; no RST on close). Clean build, 0 warnings; not yet
+  flashed: the verification steps are in
+  [hardening/soak-notes.md](hardening/soak-notes.md).
