@@ -26,7 +26,7 @@ PlatformIO + ESP-IDF 5.5 firmware for the
 | FTP server on 21 (passive, 2 sessions, resume, read-only mode), Services card, REST and MCP | works (python ftplib and curl; FileZilla/WinSCP/Explorer not tried yet) |
 | HTTP(S) simulator on 80/443: profiles from `/sdcard/http`, routes, `www/` with gzip, live edits, TLS (profile pair or device certificate), REST and MCP | works |
 | Audio (ES8311): WAV recorder, WAV/MP3 player (SD or MCP base64), live listen over WebSocket, alert beeps; Audio tab, REST, MCP | works by measurement (recording, playback of all formats, MCP base64, live listen, stalled listener, busy rules, memory); **not yet heard**: see [docs/audio-checklist.md](docs/audio-checklist.md) |
-| SNMP agent (v2c/v3, read-only MIBs, traps on request), SNMP simulation from `/sdcard/snmp`, SNMP and Simulation tabs, REST, MCP | integrated, builds; device test pending (`docs/integration/int-snmp.md`) |
+| SNMP agent (v2c/v3, read-only MIBs, traps on request), SNMP simulation from `/sdcard/snmp`, SNMP and Simulation tabs, REST, MCP | works (device tests `test/device/snmp/01`-`13` pass; see "Verified on the device" in both SNMP sections) |
 
 ## Build, flash, monitor
 
@@ -60,7 +60,7 @@ do not.
 | TCP 8080 | Web app `/`, REST `/api/*`, MCP `/mcp` | works |
 | TCP 80 / 443 | Simulated HTTP / HTTPS device (`/sdcard/http/<profile>/`) | works |
 | TCP 21 (+ 50000-50009 passive data) | FTP (SD card) | works |
-| UDP 161 | SNMP v2c/v3: the board, and simulated agents selected by community / v3 user | integrated, device test pending |
+| UDP 161 | SNMP v2c/v3: the board, and simulated agents selected by community / v3 user | works |
 | UDP 5353 | mDNS: `simstation-154g.local` | works |
 
 ## Wi-Fi
@@ -474,6 +474,28 @@ curl -d '{"oid":"linkUp","varbinds":["ifOperStatus.1"],"receivers":[{"host":"192
 curl 'http://simstation-154g.local:8080/api/snmp/trap?job=1'
 ```
 
+**Verified on the device** (2026-12-22, `test/device/snmp/`, run in the order of
+`docs/integration/int-snmp.md`):
+
+| Script | Result |
+|---|---|
+| `13_malformed.py` (C1 frames x50, oversize v3 fields, > 1500 B, placeholder communities, 0x84 bypass frames, inflated msgGlobalData, v1 and bad versions, usmUserTable walk, 600 fuzzed frames) | 34/34, no reset on serial, `snmpEngineBoots` unchanged |
+| `01_users.sh` (REST users, no password returned, bad input refused) | 11/11 |
+| `02_v2c.sh` (MIB-II, IF-MIB, ENTITY, sensors, GETBULK, v1 and wrong community time out) | 18/18 |
+| `03_v3.sh` (noAuthNoPriv, MD5, SHA, SHA/DES, MD5/AES walks and tables, wrong digest, unsupportedSecLevel, unknown user, usmUserTable, boots + 1 after a reboot) | 13/13 |
+| `04_readonly.sh` (v2c and v3 SET answer notWritable; config over MCP/REST visible over SNMP; survives a reboot) | 15/15 |
+| `07_sd_row.sh` (18 -> 17 entity rows, `entLastChangeTime`, `ssSdPresent`) | 7/7 |
+| `05_hc_counters.sh` (16 MB download: `ifHCOutOctets.1` grew by more, `ifInOctets` = HC mod 2^32) | 3/3 |
+| `06_ifindex_wifi.sh` part A (station re-join: ifIndex/ifDescr stable, ifLastChange moved, HC counters continuous) | 6/6 |
+| `08_traps.sh` (v2c trap and inform, v3 trap, v3 authPriv inform, timeout and retries, 25 receivers paced, trap jobs: MCP `wait_ms` 0, REST 202 + polling, 404, 503 for a 5th job) | 21/21, also on a second run against a restarted snmptrapd |
+
+v3 crypto (authPriv walks, v3 informs) works with the agent and `snmp_trap` stacks in PSRAM,
+so `SNMP_AGENT_STACK_INTERNAL` is not needed. Fixed while testing: interface counters were
+always 0 (ESP-IDF's Wi-Fi glue never updates lwIP's `mib2_counters`; the agent now counts in
+wrappers of the Wi-Fi netifs' `input`/`linkoutput`), and a v3 inform to a receiver that
+restarted with a new engine ID failed once (the agent now re-keys from the receiver's
+`unknownEngineID` report and retries in the same call).
+
 ## SNMP simulation (`/sdcard/snmp`)
 
 Each file in `/sdcard/snmp/` is a simulated agent, named after the file:
@@ -515,6 +537,20 @@ indexed; above that the index is sparse, slower, and needs a file sorted by OID)
 1024 bytes, OIDs up to 64 sub-identifiers over SNMP (longer ones are skipped by GETNEXT);
 records up to 16 KB; up to 32 datasets; edits (web, MCP, SNMP SET on `writable` datasets) are
 kept in RAM until Save; only OIDs under `1.x` are reachable.
+
+**Verified on the device** (2026-12-22): `09_datasets.sh` 31/31 (the five recordings uploaded by
+FTP, indexed, bulk-walked and compared with the source: identical, except 5 winxp OIDs longer
+than 64 sub-ids, which lwIP cannot carry and the agent skips; GETNEXT past the end of each
+dataset answers endOfMibView), `10_dataset_v3.sh` 7/7 (v3 authPriv user with a dataset view:
+walk = v2c walk = source; ro SET notWritable), `11_live_edit.sh` 24/24 (REST/MCP overlay edits,
+SET on a writable dataset over v2c and v3 rw, wrongType, noCreation, ro notWritable, save,
+discard, conflict after an FTP replace and the merge), `12_ftp_replace.sh` 10/10 (FTP STOR,
+RNFR/RNTO, REST PUT, MCP chunked write and move, DELE during and between walks; no reboot).
+Fixed while testing: datasets never became ready on the card (FATFS `fstat()` reports no
+mtime, so every index build ended in "file keeps changing"; size and mtime now come from
+`stat()`), and a GETNEXT or GETBULK past a dataset's last OID hung the agent task for good (an
+endless loop in lwIP's `snmp_core.c` for a MIB based at `.1`; a patched copy is built from
+`components/snmp_agent/lwip_patched/`).
 
 ## HTTP(S) simulator (ports 80 / 443)
 
@@ -908,6 +944,13 @@ sizeable lives in the 8 MB PSRAM:
   after: HTTP PUT 1359 / 1363 KB/s, GET 1407 / 1391 KB/s, FTP STOR 1389 / 1299 KB/s, RETR
   1354 / 1394 KB/s). A 15-minute mixed load (HTTP downloads, FTP STOR+RETR, REST and MCP
   polling at once) had no errors and no Wi-Fi disconnects: internal minimum since boot 121.2 KB, largest block at least 79.9 KB, slowest status poll 6.2 s.
+- **SNMP agent and simulation (Phases 10/11)**: after the merge, idle 167 KB internal free,
+  minimum since boot 118.8 KB, largest block 90 KB, 13 sockets. After the whole SNMP device
+  suite (v3 authPriv walks, v3 informs from the PSRAM `snmp_trap` stack, five datasets indexed
+  and walked, live edits, FTP replaces): minimum 112.5 KB, largest block 88 KB, PSRAM free 6.9 MB.
+  Stacks: `snmp_agent` (10 KB, PSRAM) 3.9 KB left at least, `snmp_sim` (6 KB, PSRAM) 2.1 KB.
+  Throughput with the interface-counter wrappers (50 MB, sha256): HTTP PUT 1192 / GET 1469 KB/s,
+  FTP STOR 1199 / RETR 1457 KB/s, within the link's spread. Quick soak with SNMP: 10 min, all jobs (REST, MCP, SD, FTP, HTTP/HTTPS, SNMP walks incl. v3 authPriv and a dataset, e-paper, audio, live listen) at once: 683 operations, 0 errors, no reboot, no leak trend; internal minimum since boot 95.5 KB, largest block down to 56 KB (it stays there after the run: fragmentation, open for phase 13).
 - `GET /api/sys/memory` lists the heaps (internal, DMA, PSRAM: free, minimum, largest block)
   and every task with its stack high-water mark and where its stack lives;
   `?print=1` also prints `heap_caps_print_heap_info()` to the serial log.
@@ -1184,4 +1227,16 @@ when the table has no `ota_0` partition.
   Checked in Chrome at 1280 and 400 px on the SNMP, Simulation, SD card, Audio, Wi-Fi, Status and
   Screen tabs: no clipped or overlapping action cells, no page-wide horizontal scroll, no console
   errors (the HTTP routes table keeps its own horizontal scroll box below 700 px, as before).
-
+- **Phases 10 and 11: merged into main and verified on the device** (`int/snmp` at `ac7e296`,
+  with the audit and security fixes; patched lwIP `snmp_msg.c` built, `sa_lwip_request_check`
+  linked): `13_malformed.py` and `01`-`12` all pass (see the SNMP sections). Fixes from the
+  device run: interface counters counted by netif wrappers (they were always 0); v3 informs
+  re-key on `unknownEngineID` from a restarted receiver; datasets index on FATFS (`stat()`
+  instead of `fstat()`); patched lwIP `snmp_core.c` (GETNEXT past the end of a dataset hung the
+  agent); the SNMP tab's cards flow in the shared columns; device test scripts fixed where they
+  had only been run against mocks (MIB names, display hints, the 8-user limit, the eaton
+  recording's system group, 201 for PUT, a `wait` that waited for snmptrapd).
+- **Socket check (Connection: close on 8080)**: 1000 short requests at 45-56 per second (the
+  device closes first, so each leaves a TIME_WAIT PCB for 2 x 60 s), during a dataset walk: 0
+  errors, p99 155-350 ms. lwIP reuses the oldest TIME_WAIT PCB when the 24 TCP PCBs are taken,
+  so TIME_WAIT does not block new connections; `TCP_MSL` stays at 60 s.
