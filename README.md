@@ -951,3 +951,7 @@ when the table has no `ota_0` partition.
 - **Phase 9: audio file I/O through a 4 KB internal staging buffer** (`audio_svc/port_idf.c`):
   recording and playback no longer allocate sd_service's 16 KB bounce buffer. Internal RAM
   under audio load: minimum 100.3 KB (was 88.6 KB), largest block 61 KB (was 35 KB).
+- **Phase 9: live-listen ring 240 ms -> 1 s (PSRAM)**: live frames are sent from the web
+  server task, so a slow request (a long recordings listing) used to drop frames on the
+  device (41 of 2011 in 20 s under web load). With the 32 KB ring: 0 dropped, 15,940
+  samples/s; the page still trims its own buffer above 600 ms, so latency does not grow.

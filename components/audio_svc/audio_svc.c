@@ -38,7 +38,7 @@ static const char *TAG = "audio";
 #define CMD_QUEUE_LEN       8
 #define PLAY_RING_SIZE      (64 * 1024)    // 0.7 s at 48 kHz mono
 #define REC_RING_SIZE       (256 * 1024)   // 8 s at 16 kHz, 3 s at 44.1 kHz
-#define LIVE_RING_SIZE      (8 * 1024)     // 12 frames = 240 ms
+#define LIVE_RING_SIZE      (32 * 1024)    // PSRAM, 51 frames = 1 s: rides out a busy server task
 #define OUT_BLOCK           256            // frames per I2S write
 #define IN_BLOCK_MAX        480            // 10 ms at 48 kHz
 #define IO_CHUNK            (16 * 1024)    // SD write chunk / decode chunk (bytes)
