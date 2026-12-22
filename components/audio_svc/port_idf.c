@@ -1,10 +1,26 @@
 // ESP-IDF implementation of au_port.h: sd_service for files, PSRAM for big buffers.
+//
+// File I/O on PSRAM buffers goes through a small internal DMA staging buffer of our own
+// (STAGE_LEN, while an audio file is open). Without it, sd_service would allocate its shared
+// 16 KB internal bounce buffer for every recording or playback: a recording then cost 26 KB of
+// internal RAM instead of about 14 KB, and each new 16 KB block split the largest free block
+// further (65 KB -> 35 KB after two recordings). Audio needs at most ~190 KB/s, far below what
+// 4 KB card commands give.
 #include <string.h>
 #include <time.h>
 #include "au_port.h"
 #include "esp_heap_caps.h"
+#include "esp_memory_utils.h"
 #include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "sd_service.h"
+
+#define STAGE_LEN 4096
+
+static SemaphoreHandle_t s_stage_mtx;     // created at the first open
+static uint8_t *s_stage;                  // internal DMA, while an audio file is open
+static int s_open;                        // audio files open (guarded by s_stage_mtx)
 
 #define TIME_VALID_EPOCH 1704067200   // 2024-01-01: earlier = clock not set (RTC/SNTP)
 
@@ -68,22 +84,89 @@ int au_fopen(const char *vpath, au_open_mode_t mode, au_file_t **out)
     if (err != ESP_OK) {
         return map_err(err);
     }
+    if (s_stage_mtx == NULL) {             // opens come from the audio task and the web server
+        static portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
+        static StaticSemaphore_t mtx_buf;
+        taskENTER_CRITICAL(&mux);
+        if (s_stage_mtx == NULL) {
+            s_stage_mtx = xSemaphoreCreateMutexStatic(&mtx_buf);
+        }
+        taskEXIT_CRITICAL(&mux);
+    }
+    xSemaphoreTake(s_stage_mtx, portMAX_DELAY);
+    s_open++;
+    xSemaphoreGive(s_stage_mtx);
     *out = (au_file_t *)f;
     return AU_OK;
+}
+
+// Takes the staging buffer for one PSRAM transfer; NULL (straight through) for internal
+// buffers or when it cannot be allocated (sd_service then bounces it).
+static uint8_t *stage_take(const void *buf)
+{
+    if (esp_ptr_internal(buf)) {
+        return NULL;
+    }
+    xSemaphoreTake(s_stage_mtx, portMAX_DELAY);
+    if (s_stage == NULL) {
+        s_stage = heap_caps_aligned_alloc(4, STAGE_LEN, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+    }
+    if (s_stage == NULL) {
+        xSemaphoreGive(s_stage_mtx);
+    }
+    return s_stage;
 }
 
 long au_fread(au_file_t *f, void *buf, size_t n)
 {
     esp_err_t err = ESP_OK;
-    ssize_t r = sd_read((sd_file_t *)f, buf, n, &err);
-    return r < 0 ? map_err(err) : (long)r;
+    uint8_t *st = stage_take(buf);
+    if (st == NULL) {
+        ssize_t r = sd_read((sd_file_t *)f, buf, n, &err);
+        return r < 0 ? map_err(err) : (long)r;
+    }
+    size_t done = 0;
+    while (done < n) {
+        const size_t want = n - done < STAGE_LEN ? n - done : STAGE_LEN;
+        ssize_t r = sd_read((sd_file_t *)f, st, want, &err);
+        if (r < 0) {
+            xSemaphoreGive(s_stage_mtx);
+            return done ? (long)done : map_err(err);
+        }
+        memcpy((uint8_t *)buf + done, st, (size_t)r);
+        done += (size_t)r;
+        if ((size_t)r < want) {
+            break;      // end of file
+        }
+    }
+    xSemaphoreGive(s_stage_mtx);
+    return (long)done;
 }
 
 long au_fwrite(au_file_t *f, const void *buf, size_t n)
 {
     esp_err_t err = ESP_OK;
-    ssize_t r = sd_write((sd_file_t *)f, buf, n, &err);
-    return r < 0 ? map_err(err) : (long)r;
+    uint8_t *st = stage_take(buf);
+    if (st == NULL) {
+        ssize_t r = sd_write((sd_file_t *)f, buf, n, &err);
+        return r < 0 ? map_err(err) : (long)r;
+    }
+    size_t done = 0;
+    while (done < n) {
+        const size_t len = n - done < STAGE_LEN ? n - done : STAGE_LEN;
+        memcpy(st, (const uint8_t *)buf + done, len);
+        ssize_t r = sd_write((sd_file_t *)f, st, len, &err);
+        if (r < 0) {
+            xSemaphoreGive(s_stage_mtx);
+            return map_err(err);
+        }
+        done += (size_t)r;
+        if ((size_t)r < len) {
+            break;      // card full
+        }
+    }
+    xSemaphoreGive(s_stage_mtx);
+    return (long)done;
 }
 
 int au_fseek(au_file_t *f, uint64_t off)
@@ -103,7 +186,17 @@ int au_fsync(au_file_t *f)
 
 int au_fclose(au_file_t *f)
 {
-    return f ? map_err(sd_close((sd_file_t *)f)) : AU_OK;
+    if (f == NULL) {
+        return AU_OK;
+    }
+    const int err = map_err(sd_close((sd_file_t *)f));
+    xSemaphoreTake(s_stage_mtx, portMAX_DELAY);
+    if (--s_open == 0) {
+        heap_caps_free(s_stage);
+        s_stage = NULL;
+    }
+    xSemaphoreGive(s_stage_mtx);
+    return err;
 }
 
 bool au_fexists(const char *vpath)

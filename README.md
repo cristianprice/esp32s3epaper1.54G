@@ -764,6 +764,15 @@ sizeable lives in the 8 MB PSRAM:
   50 MB download, 50 MB over HTTP and over HTTPS, all checksums OK): internal free at least
   135 KB, minimum since boot 103 KB, largest block at least 61 KB, 23 sockets, PSRAM free at
   least 7.3 MB, no allocation failures in the log.
+- **Audio (Phase 9):** codec and I2S (DMA 4 x 256 frames per direction) take about 9.5 KB of
+  internal RAM while the codec is powered (it powers down 5 s after the last use). Audio file
+  I/O stages PSRAM data through its own 4 KB internal DMA buffer while an audio file is open,
+  instead of sd_service's 16 KB bounce buffer. Measured on the device: idle 150 KB free,
+  minimum since boot 101.8 KB, largest block 65 KB; while recording at 44.1 kHz with live
+  listen and a web client polling, 135 KB free and largest block 61 KB; during WAV 48 kHz
+  stereo playback 136 KB free; minimum since boot after all of it 100.3 KB. With the shared
+  16 KB bounce a recording cost 26 KB, the minimum fell to 88.6 KB and the largest block to
+  35 KB.
 - `GET /api/sys/memory` lists the heaps (internal, DMA, PSRAM: free, minimum, largest block)
   and every task with its stack high-water mark and where its stack lives;
   `?print=1` also prints `heap_caps_print_heap_info()` to the serial log.
@@ -939,3 +948,6 @@ when the table has no `ota_0` partition.
   live socket sends without blocking, with a 500 ms deadline per write; a failed send drops the
   session without a close frame, so a listener that stops reading holds the server task for
   about 1 s at most (it was up to 10 s: the server's send timeout).
+- **Phase 9: audio file I/O through a 4 KB internal staging buffer** (`audio_svc/port_idf.c`):
+  recording and playback no longer allocate sd_service's 16 KB bounce buffer. Internal RAM
+  under audio load: minimum 100.3 KB (was 88.6 KB), largest block 61 KB (was 35 KB).
