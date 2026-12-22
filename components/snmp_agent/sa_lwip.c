@@ -599,9 +599,12 @@ static void snmp_task(void *arg)
     int64_t last_poll = sa_now_us();
     for (;;) {
         struct netbuf *nb = NULL;
-        if (netconn_recv(s_conn, &nb) == ERR_OK && nb) {
+        err_t e = netconn_recv(s_conn, &nb);
+        if (e == ERR_OK && nb) {
             handle(nb);
             netbuf_delete(nb);
+        } else if (e != ERR_TIMEOUT && e != ERR_WOULDBLOCK) {
+            sa_sleep_ms(10);   /* an error other than the 1 s receive timeout: no busy loop (audit L11) */
         }
         int64_t now = sa_now_us();
         if (now - last_poll >= 1000000) {
