@@ -1172,3 +1172,16 @@ when the table has no `ota_0` partition.
   decoy security parameters or placeholder communities), v3 engine ID + user name at most 30
   bytes (usmUserTable stack overflow), bounded value reads and strict OID parsing; host
   malformed-frame, ASan lwIP and differential tests; device test `13_malformed.py`.
+- **Web UI: action buttons never squeeze (SNMP users and all tables)**: the shared `.acts` rule
+  gave every action button a fixed 28 px width (meant for icon buttons), so text buttons
+  (Edit, Password, Delete, Browse, Info, Remove) overflowed into each other. Action buttons now
+  size to their label (min-width only, no wrap); one-glyph buttons are `.ico` (square, with a
+  title); `.ph` is an invisible placeholder, so a noauth user's Edit and Delete line up with the
+  other rows. The SNMP and Simulation lists are one grid with subgrid rows, so the action column
+  is `max-content` and lines up across rows. New shared `.row-editor` grid for dynamic rows: the
+  trap card's varbind rows (OID, live or literal, value, Remove) and receiver rows (host, port,
+  version) no longer clip or overflow, and stack below 560 px with the button on its own line.
+  Checked in Chrome at 1280 and 400 px on the SNMP, Simulation, SD card, Audio, Wi-Fi, Status and
+  Screen tabs: no clipped or overlapping action cells, no page-wide horizontal scroll, no console
+  errors (the HTTP routes table keeps its own horizontal scroll box below 700 px, as before).
+

@@ -98,13 +98,13 @@ App.tab({
           ? el("a", { href: "#sd", class: "dir", onclick: e => { e.preventDefault(); go(full); } }, f.name + "/")
           : el("a", { href: sdFileUrl(full), target: "_blank" }, f.name);
         const actsEl = el("span", { class: "acts" });
-        if (!f.dir) actsEl.append(el("a", { href: sdFileUrl(full, "&download=1"), title: "Download" }, "⤓"));
+        if (!f.dir) actsEl.append(el("a", { class: "ico", href: sdFileUrl(full, "&download=1"), title: "Download" }, "⤓"));
         if (!f.dir && /\.(jpe?g|png|bmp)$/i.test(f.name)) {
-          actsEl.append(el("button", { type: "button", title: "Show on the e-paper", onclick: () => showOnScreen(full) }, "▣"));
+          actsEl.append(el("button", { type: "button", class: "ico", title: "Show on the e-paper", onclick: () => showOnScreen(full) }, "▣"));
         }
         actsEl.append(
-          el("button", { type: "button", title: "Rename or move", onclick: () => rename(full, f.name) }, "✎"),
-          el("button", { type: "button", class: "danger", title: "Delete", onclick: () => del(full, f.dir) }, "✕"));
+          el("button", { type: "button", class: "ico", title: "Rename or move", onclick: () => rename(full, f.name) }, "✎"),
+          el("button", { type: "button", class: "ico danger", title: "Delete", onclick: () => del(full, f.dir) }, "✕"));
         acts = Math.max(acts, actsEl.childElementCount);
         return el("tr", {}, el("td", { class: "name", title: f.name }, name),
           el("td", { class: "num" }, f.dir ? "" : fmtBytes(f.size)),

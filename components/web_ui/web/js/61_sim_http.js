@@ -177,11 +177,11 @@ App.simSection({
         el("td", { class: "num" }, r.delay_ms ? r.delay_ms + " ms" : ""),
         el("td", { class: "num" }, r.hits ?? ""),
         el("td", {}, el("div", { class: "acts" },
-          el("button", { type: "button", title: "Edit", onclick: () => edit(i) }, "✎"),
-          el("button", { type: "button", title: "Move up", disabled: i === 0, onclick: () => move(i, i - 1) }, "↑"),
-          el("button", { type: "button", title: "Move down", disabled: i === routes.length - 1, onclick: () => move(i, i + 1) }, "↓"),
-          el("button", { type: "button", title: "Test", onclick: () => { tUri.value = r.path.replace(/\/\*$/, "/"); if (r.method !== "*") tMethod.value = r.method; test(); } }, "▶"),
-          el("button", { type: "button", title: "Delete", class: "danger", onclick: () => remove(i) }, "✕")))));
+          el("button", { type: "button", class: "ico", title: "Edit", onclick: () => edit(i) }, "✎"),
+          el("button", { type: "button", class: "ico", title: "Move up", disabled: i === 0, onclick: () => move(i, i - 1) }, "↑"),
+          el("button", { type: "button", class: "ico", title: "Move down", disabled: i === routes.length - 1, onclick: () => move(i, i + 1) }, "↓"),
+          el("button", { type: "button", class: "ico", title: "Test", onclick: () => { tUri.value = r.path.replace(/\/\*$/, "/"); if (r.method !== "*") tMethod.value = r.method; test(); } }, "▶"),
+          el("button", { type: "button", class: "ico danger", title: "Delete", onclick: () => remove(i) }, "✕")))));
       routesTable.replaceChildren(el("table", { class: "ftable routes" },
         el("colgroup", {}, ["c-idx", "c-method", "", "c-status", "", "c-delay", "c-hits", "c-acts5"].map(c => el("col", { class: c || undefined }))),
         el("thead", {}, el("tr", {}, ["#", "Method", "Path", "Status", "Response", "Delay", "Hits", ""].map(h => el("th", {}, h)))),

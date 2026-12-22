@@ -164,7 +164,8 @@ App.tab({
         el("span", { class: "opt ell", title: u.view }, u.view),
         el("span", { class: "acts" },
           snmpBtn("Edit", () => openUserForm("edit", u)),
-          u.auth !== "none" ? snmpBtn("Password", () => openUserForm("reset", u)) : "",
+          u.auth !== "none" ? snmpBtn("Password", () => openUserForm("reset", u))
+            : el("button", { type: "button", class: "ph", tabindex: "-1", "aria-hidden": "true" }, "Password"),
           snmpBtn("Delete", e => {
             if (!confirm(`Delete v3 user ${u.name}?`)) return;
             snmpDo(e.target, async () => {
@@ -181,7 +182,7 @@ App.tab({
     const trapOid = snmpInput("", { placeholder: "1.3.6.1.4.1.99999.0.1", class: "mono", hidden: true });
     trapSel.addEventListener("change", () => { trapOid.hidden = trapSel.value !== "custom"; });
     const trapDs = snmpInput("", { list: "snmp-views", placeholder: "none: the board's own values", maxlength: 32 });
-    const vbList = el("div", { class: "list snmp-vbs" });
+    const vbList = el("div", { class: "stack" });
     const rcvList = el("div", { class: "stack" });
     const trapTimeout = snmpInput("1000", { type: "number", min: 100, max: 10000 });
     const trapRetries = snmpInput("3", { type: "number", min: 0, max: 5 });
@@ -194,8 +195,8 @@ App.tab({
       const sync = () => { v.disabled = t.value === "" || t.value === "n"; };
       t.addEventListener("change", sync);
       sync();
-      const row = el("div", { class: "list-row" }, r, t, v, el("span", { class: "acts" },
-        snmpBtn("Remove", () => row.remove())));
+      const row = el("div", { class: "row-editor vb" }, r, t, v,
+        snmpBtn("Remove", () => row.remove()));
       row._get = () => {
         if (!r.value.trim()) return null;
         const o = { ref: r.value.trim() };
@@ -228,8 +229,8 @@ App.tab({
       };
       ver.addEventListener("change", sync);
       box.append(el("div", { class: "stack" },
-        el("div", { class: "stack" }, el("div", { class: "row" }, snmpRow("Host", host), snmpRow("Port", port)),
-          snmpRow("Version", el("div", { class: "row" }, ver, el("label", { class: "check" }, inform, "inform (wait for ack)"))),
+        el("div", { class: "stack" }, el("div", { class: "row-editor rcv" }, snmpRow("Host", host), snmpRow("Port", port),
+            snmpRow("Version", el("div", { class: "row" }, ver, el("label", { class: "check" }, inform, "inform (wait for ack)")))),
           v2rows, v3rows),
         snmpActions(snmpBtn("Remove receiver", () => box.remove()))));
       sync();

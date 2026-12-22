@@ -3,7 +3,7 @@
   --accent: #c0262d; --accent2: #1f6feb; --ok: #1a7f37; --warn: #b26a00; --err: #c0262d;
   --temp: #d9480f; --rh: #1c7ed6;
   /* layout tokens: one gap scale, one control height for inputs, selects and buttons */
-  --gap: 8px; --gap-lg: 16px; --ctl-h: 36px; --ctl-h-sm: 28px; --radius: 7px;
+  --gap-sm: 4px; --gap: 8px; --gap-lg: 16px; --ctl-h: 36px; --ctl-h-sm: 28px; --radius: 7px;
 }
 @media (prefers-color-scheme: dark) {
   :root { --bg: #15171c; --card: #1e2128; --fg: #e6e8ec; --muted: #9aa3b2; --line: #2e323b;
@@ -125,11 +125,31 @@ table.ftable { width: 100%; border-collapse: collapse; font-size: 14px; table-la
 .ftable col.c-delay { width: 72px; } .ftable col.c-hits { width: 48px; } .ftable col.c-acts5 { width: 168px; }
 .table-scroll { overflow-x: auto; }
 .table-scroll > table.routes { min-width: 700px; }
-.acts { display: flex; gap: 4px; justify-content: flex-end; align-items: center; }
-.acts button, .acts a { display: inline-flex; align-items: center; justify-content: center; width: var(--ctl-h-sm);
-  height: var(--ctl-h-sm); padding: 0; font-size: 13px; line-height: 1; border: 1px solid var(--line); border-radius: 6px;
-  background: var(--bg); color: var(--fg); text-decoration: none; flex: none; }
-.acts button.danger { color: var(--err); }
+.acts { display: flex; gap: var(--gap-sm); justify-content: flex-end; align-items: center; flex-wrap: nowrap;
+        white-space: nowrap; }
+/* Action buttons never squeeze: they size to their label (min-width only, never a fixed width), the
+   cell does not wrap, and the column that holds it is sized to its content (a max-content grid
+   track, or a <colgroup> width computed for the widest cell). .ico = a one-glyph button with a
+   title (square); .ph = an invisible placeholder that keeps the other buttons in place. */
+.acts > button, .acts > a { display: inline-flex; align-items: center; justify-content: center; flex: none;
+  min-width: var(--ctl-h-sm); height: var(--ctl-h-sm); padding: 0 10px; font-size: 13px; line-height: 1;
+  white-space: nowrap; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--fg);
+  text-decoration: none; }
+.acts > .ico { width: var(--ctl-h-sm); padding: 0; }
+.acts > .ph { visibility: hidden; }
+.acts > button.danger { color: var(--err); }
+/* Dynamic row editors (one item per row: its fields, then its own button): a grid whose columns
+   come from --re-cols on the editor's class; fields shrink (minmax(0, ...)), the button track is
+   max-content (not auto: with min-width 0 an auto track shrinks below its content next to fr
+   tracks), so nothing overflows the card and nothing is clipped. Below 560 px the fields stack
+   and the button sits on its own line at the right (an editor may set its own narrow columns). */
+.row-editor { display: grid; grid-template-columns: var(--re-cols, minmax(0, 1fr) max-content); gap: var(--gap);
+              align-items: end; min-width: 0; }
+.row-editor > :not(button) { min-width: 0; }
+.row-editor .row { flex-wrap: nowrap; }   /* a composite field (select + checkbox) stays on one line */
+.row-editor .row > * { flex: none; }        /* ... and its parts keep their size, so the max-content track fits them */
+.row-editor label.check { white-space: nowrap; }
+.row-editor > button { justify-self: end; }
 .meter { height: 6px; background: var(--line); border-radius: 3px; overflow: hidden; }
 .meter i { display: block; height: 100%; background: var(--accent2); width: 0; }
 .uploads { display: flex; flex-direction: column; gap: var(--gap); }
@@ -143,6 +163,7 @@ table.ftable { width: 100%; border-collapse: collapse; font-size: 14px; table-la
   .form-grid:not(.keep) { grid-template-columns: minmax(0, 1fr); gap: 4px; }
   .form-grid:not(.keep) > label:not(.check) { display: flex; }
 }
+@media (max-width: 560px) { .row-editor { grid-template-columns: minmax(0, 1fr); } }
 
 /* ---- charts, images, misc ---- */
 .chart { max-width: 760px; }

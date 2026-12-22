@@ -294,11 +294,11 @@ App.tab({
         el("span", { class: "au-num au-size" }, "Size"), el("span", { class: "au-date" }, "Modified"), el("span", {})),
       ...recs.map(f => {
         const acts = el("span", { class: "acts" },
-          el("button", { type: "button", title: "Play on the device", disabled: f.recording, onclick: () => playOnDevice(f.path) }, "▶"),
-          el("button", { type: "button", title: "Play in this browser", onclick: () => playHere(f.path) }, "🎧"),
-          el("a", { href: sdFileUrl(f.path, "&download=1"), title: "Download" }, "⤓"),
-          el("button", { type: "button", title: "Rename", disabled: f.recording, onclick: () => rename(f) }, "✎"),
-          el("button", { type: "button", class: "danger", title: "Delete", disabled: f.recording, onclick: () => del(f) }, "✕"));
+          el("button", { type: "button", class: "ico", title: "Play on the device", disabled: f.recording, onclick: () => playOnDevice(f.path) }, "▶"),
+          el("button", { type: "button", class: "ico", title: "Play in this browser", onclick: () => playHere(f.path) }, "🎧"),
+          el("a", { class: "ico", href: sdFileUrl(f.path, "&download=1"), title: "Download" }, "⤓"),
+          el("button", { type: "button", class: "ico", title: "Rename", disabled: f.recording, onclick: () => rename(f) }, "✎"),
+          el("button", { type: "button", class: "ico danger", title: "Delete", disabled: f.recording, onclick: () => del(f) }, "✕"));
         return el("div", { class: "au-rec" },
           el("span", { class: "au-ellipsis", title: f.name }, f.recording ? "● " + f.name : f.name),
           el("span", { class: "au-num" }, f.duration_ms !== undefined ? auTime(f.duration_ms) : "—"),
