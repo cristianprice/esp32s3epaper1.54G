@@ -5,20 +5,28 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+#include "esp_attr.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
 #include "freertos/idf_additions.h"
+#include "json_depth.h"
 
 static const char *TAG = "http";
 
 #define RECV_TIMEOUT_RETRIES 5
+// Whole-body deadline (slow-drip clients): BODY_TIME_BASE_S plus 1 s per BODY_MIN_RATE bytes.
+#define BODY_TIME_BASE_S     30
+#define BODY_MIN_RATE        2048
 
 static httpd_handle_t s_server;
-static httpd_uri_t s_pending[HTTP_SERVER_MAX_ROUTES];
+// PSRAM: written before start, read once by http_server_start() (httpd copies each route).
+EXT_RAM_BSS_ATTR static httpd_uri_t s_pending[HTTP_SERVER_MAX_ROUTES];
 static size_t s_pending_count;
 static size_t s_route_count;
 static SemaphoreHandle_t s_mtx;
@@ -166,10 +174,18 @@ esp_err_t http_recv_body(httpd_req_t *req, size_t max, char **out, size_t *len)
     }
     size_t got = 0;
     int timeouts = 0;
+    const int64_t deadline = esp_timer_get_time() + ((int64_t)BODY_TIME_BASE_S + (int64_t)(n / BODY_MIN_RATE)) * 1000000;
     while (got < n) {
         int r = httpd_req_recv(req, buf + got, n - got);
         if (r == HTTPD_SOCK_ERR_TIMEOUT && ++timeouts <= RECV_TIMEOUT_RETRIES) {
             continue;
+        }
+        if (r > 0 && esp_timer_get_time() > deadline) {
+            http_psram_free(buf);
+            ESP_LOGW(TAG, "%s: body too slow (%u/%u B), closing", req->uri, (unsigned)got, (unsigned)n);
+            // httpd would drain the rest of the body in its own task: cut the connection instead.
+            shutdown(httpd_req_to_sockfd(req), SHUT_RDWR);
+            return ESP_FAIL;
         }
         if (r <= 0) {
             http_psram_free(buf);
@@ -192,6 +208,11 @@ cJSON *http_recv_json(httpd_req_t *req)
     char *body;
     size_t len;
     if (http_recv_body(req, HTTP_JSON_MAX_BODY, &body, &len) != ESP_OK) {
+        return NULL;
+    }
+    if (json_too_deep(body, len, JSON_DEPTH_MAX)) {
+        http_psram_free(body);
+        http_send_error(req, "400 Bad Request", "JSON nested deeper than %d levels", JSON_DEPTH_MAX);
         return NULL;
     }
     cJSON *o = cJSON_ParseWithLength(body, len);
@@ -336,14 +357,20 @@ esp_err_t http_run_async(httpd_req_t *req, http_async_fn_t fn)
 
 esp_err_t http_send_raw(httpd_req_t *req, const char *buf, size_t len)
 {
+    int timeouts = 0;  // consecutive: each is send_wait_timeout (10 s) without progress
     while (len > 0) {
         int n = httpd_send(req, buf, len);
-        if (n == HTTPD_SOCK_ERR_TIMEOUT) {
+        if (n == HTTPD_SOCK_ERR_TIMEOUT && ++timeouts < HTTP_SEND_STALL_TIMEOUTS) {
             continue;
         }
         if (n <= 0) {
+            if (n == HTTPD_SOCK_ERR_TIMEOUT) {
+                ESP_LOGW(TAG, "%s: peer stopped reading (%d s without progress), dropping it", req->uri,
+                         HTTP_SEND_STALL_TIMEOUTS * HTTP_SEND_WAIT_S);
+            }
             return ESP_FAIL;
         }
+        timeouts = 0;
         buf += n;
         len -= (size_t)n;
     }
@@ -374,7 +401,7 @@ esp_err_t http_server_start(void)
     cfg.max_open_sockets = HTTP_MAX_SOCKETS;
     cfg.lru_purge_enable = true;
     cfg.recv_wait_timeout = 10;
-    cfg.send_wait_timeout = 10;
+    cfg.send_wait_timeout = HTTP_SEND_WAIT_S;
     cfg.uri_match_fn = httpd_uri_match_wildcard;
 
     esp_err_t err = async_init();

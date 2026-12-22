@@ -60,6 +60,8 @@ CONFIG_FATFS_LFN_HEAP=y
 CONFIG_FATFS_ALLOC_PREFER_EXTRAM=y
 # Task stacks in PSRAM for tasks that never write flash/NVS (FTP sessions)
 CONFIG_SPIRAM_ALLOW_STACK_EXTERNAL_MEMORY=y
+# EXT_RAM_BSS_ATTR statics (task-context data only: no ISR, no cache-off, no DMA, no atomics)
+CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY=y
 CONFIG_FATFS_MAX_LFN=255
 
 # SNTP: resync hourly (also forced on every station reconnect by net_services)

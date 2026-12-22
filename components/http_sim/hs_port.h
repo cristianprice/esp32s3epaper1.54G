@@ -27,6 +27,14 @@ enum {
     HS_ERR_NO_CARD = -7,    // SD card not mounted
 };
 
+// Static data that may live in PSRAM on the device (EXT_RAM_BSS_ATTR); nothing on the host.
+#ifdef ESP_PLATFORM
+#include "esp_attr.h"
+#define HS_EXT_BSS EXT_RAM_BSS_ATTR
+#else
+#define HS_EXT_BSS
+#endif
+
 // ---- memory: big buffers (routes, snapshots, transfer chunks) go to PSRAM on the device ----
 void *hs_malloc(size_t n);
 void *hs_calloc(size_t n, size_t size);

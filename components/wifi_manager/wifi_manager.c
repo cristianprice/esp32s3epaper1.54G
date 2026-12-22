@@ -31,6 +31,7 @@
 #include <string.h>
 #include "sdkconfig.h"
 #include "esp_event.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_mac.h"
 #include "esp_netif.h"
@@ -475,8 +476,9 @@ static int cmp_rssi_desc(const void *a, const void *b)
 static void collect_scan(void)
 {
     uint16_t n = SCAN_MAX_RECORDS;
-    wifi_ap_record_t *recs = calloc(n, sizeof(*recs));
-    wifi_mgr_ap_info_t *out = calloc(n, sizeof(*out));
+    /* ~4.4 KB per scan: PSRAM first (plain calloc < 4 KB goes internal, which Wi-Fi needs). */
+    wifi_ap_record_t *recs = heap_caps_calloc_prefer(n, sizeof(*recs), 2, MALLOC_CAP_SPIRAM, MALLOC_CAP_DEFAULT);
+    wifi_mgr_ap_info_t *out = heap_caps_calloc_prefer(n, sizeof(*out), 2, MALLOC_CAP_SPIRAM, MALLOC_CAP_DEFAULT);
     if (!recs || !out) {
         WIFI_CALL(esp_wifi_clear_ap_list());  /* free the driver's copy anyway */
         free(recs);

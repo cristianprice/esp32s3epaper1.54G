@@ -25,7 +25,10 @@ static const char *TAG = "ftp";
 #define LINE_MAX_LEN     1100      // a 255-character UTF-8 name can take 1020 bytes
 #define XFER_BUF         (32 * 1024)   // PSRAM
 #define DATA_ACCEPT_S    15
-#define DATA_TIMEOUT_S   30
+#define DATA_TIMEOUT_S   30        // SO_SNDTIMEO/SO_RCVTIMEO of the data and control sockets
+#ifndef FTP_SEND_STALL_TIMEOUTS
+#define FTP_SEND_STALL_TIMEOUTS 1  // send_all gives up after this many DATA_TIMEOUT_S stalls in a row
+#endif
 #define SESSION_STACK    6144
 #define LISTING_MAX      (2 * 1024 * 1024)
 #define NVS_NS           "ftp"
@@ -53,7 +56,8 @@ typedef struct {
 static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
 static ftp_config_t s_cfg = { .enabled = true, .read_only = false, .pasv_min = 50000, .pasv_max = 50009,
                               .idle_timeout_s = 300 };
-static session_t *s_sess[FTP_MAX_SESSIONS];       // guarded by s_mux
+static session_t *s_sess[FTP_MAX_SESSIONS];       // guarded by s_mux; NULL until the session is ready
+static bool s_reserved[FTP_MAX_SESSIONS];         // guarded by s_mux; slot taken by a connecting client
 static char s_xfer[FTP_MAX_SESSIONS][80];         // guarded by s_mux
 static uint64_t s_bytes_rx, s_bytes_tx;
 static uint32_t s_files_rx, s_files_tx, s_total, s_rejected;
@@ -174,16 +178,25 @@ void ftp_server_get_status(ftp_status_t *out)
 
 // ---- control channel ----
 
+// Both sockets have SO_SNDTIMEO = DATA_TIMEOUT_S, so each EAGAIN is a 30 s stall: a peer that
+// stays connected but stops reading is dropped after FTP_SEND_STALL_TIMEOUTS of them (the
+// transfer fails with 426; on the control socket the session ends at its next read).
 static bool send_all(int fd, const char *p, size_t n)
 {
+    int timeouts = 0;
     while (n > 0) {
         int w = send(fd, p, n, 0);
-        if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+        if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && ++timeouts < FTP_SEND_STALL_TIMEOUTS) {
             continue;
         }
         if (w <= 0) {
+            if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                ESP_LOGW(TAG, "send on %d: peer stopped reading for %d s, giving up", fd,
+                         FTP_SEND_STALL_TIMEOUTS * DATA_TIMEOUT_S);
+            }
             return false;
         }
+        timeouts = 0;
         p += w;
         n -= (size_t)w;
     }
@@ -204,7 +217,9 @@ static void reply(session_t *s, int code, const char *fmt, ...)
     }
     buf[n++] = '\r';
     buf[n++] = '\n';
-    send_all(s->ctrl, buf, (size_t)n);
+    if (!send_all(s->ctrl, buf, (size_t)n)) {
+        shutdown(s->ctrl, SHUT_RDWR);  // the next read fails and the session ends
+    }
 }
 
 static void set_xfer(session_t *s, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
@@ -1092,9 +1107,9 @@ static void accept_client(int lfd)
     int slot = -1;
     portENTER_CRITICAL(&s_mux);
     for (int i = 0; i < FTP_MAX_SESSIONS; i++) {
-        if (s_sess[i] == NULL) {
+        if (s_sess[i] == NULL && !s_reserved[i]) {
             slot = i;
-            s_sess[i] = (session_t *)1;  // reserved until the struct is ready
+            s_reserved[i] = true;  // s_sess[i] stays NULL (skipped by readers) until the struct is ready
             break;
         }
     }
@@ -1113,7 +1128,7 @@ static void accept_client(int lfd)
     if (s == NULL) {
         close(fd);
         portENTER_CRITICAL(&s_mux);
-        s_sess[slot] = NULL;
+        s_reserved[slot] = false;
         portEXIT_CRITICAL(&s_mux);
         return;
     }
@@ -1137,6 +1152,7 @@ static void accept_client(int lfd)
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &sto, sizeof sto);
     portENTER_CRITICAL(&s_mux);
     s_sess[slot] = s;
+    s_reserved[slot] = false;
     s_total++;
     portEXIT_CRITICAL(&s_mux);
     if (xQueueSend(s_slot_q[slot], &s, 0) != pdTRUE) {

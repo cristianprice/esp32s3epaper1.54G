@@ -80,6 +80,13 @@ typedef struct {
     SemaphoreHandle_t done;
 } img_job_t;
 static QueueHandle_t s_jobs;
+// One job at a time from submit() to its completion (and the boot decode). A binary semaphore,
+// not a mutex: no priority inheritance boosting a long decode. Callers wait for it
+// at most JOB_GATE_WAIT_MS, so an HTTP handler is never stuck behind a queue of long decodes.
+// Waiting for the gate rather than for `done` keeps the job (on the caller's stack) valid: once
+// queued, a job is always waited for to the end.
+static SemaphoreHandle_t s_job_gate;
+#define JOB_GATE_WAIT_MS 30000
 static display_job_stats_t s_job_stats;   // guarded by s_img_mtx
 // Low-water marks while a job runs, sampled every 2 ms by an esp_timer (heap_caps' own local
 // minimum monitor would hide these lows from the global minimum afterwards).
@@ -1036,6 +1043,15 @@ static void boot_load(void)
         ESP_LOGI(TAG, "boot image replaced before it was decoded");
         return;
     }
+    // Hold the job gate for the decode, serving the job of a caller that holds it meanwhile.
+    while (xSemaphoreTake(s_job_gate, 0) != pdTRUE) {
+        serve_jobs(pdMS_TO_TICKS(20));
+    }
+    if (!still_loading()) {  // a job served meanwhile chose a new image
+        xSemaphoreGive(s_job_gate);
+        ESP_LOGI(TAG, "boot image replaced before it was decoded");
+        return;
+    }
     display_result_t *res = heap_caps_calloc(1, sizeof *res, MALLOC_CAP_SPIRAM);
     esp_err_t err = ESP_ERR_NO_MEM;
     if (res) {
@@ -1044,6 +1060,7 @@ static void boot_load(void)
             snprintf(res->msg, sizeof res->msg, "no SD card");
         }
     }
+    xSemaphoreGive(s_job_gate);
     img_lock();
     if (!s_img.loading) {
         // A new image was set while this decode ran (a job cannot run meanwhile, but stay safe).
@@ -1089,13 +1106,20 @@ static esp_err_t submit(img_job_t *j)
         snprintf(j->res->msg, sizeof j->res->msg, "display not started");
         return ESP_ERR_INVALID_STATE;
     }
+    if (xSemaphoreTake(s_job_gate, pdMS_TO_TICKS(JOB_GATE_WAIT_MS)) != pdTRUE) {
+        snprintf(j->res->msg, sizeof j->res->msg, "display busy: waited %d s for other image jobs, retry",
+                 JOB_GATE_WAIT_MS / 1000);
+        return ESP_ERR_TIMEOUT;
+    }
     j->done = xSemaphoreCreateBinary();
     if (j->done == NULL) {
+        xSemaphoreGive(s_job_gate);
         return ESP_ERR_NO_MEM;
     }
-    xQueueSend(s_jobs, &j, portMAX_DELAY);
+    xQueueSend(s_jobs, &j, portMAX_DELAY);  // the gate allows one job: the queue has room
     xSemaphoreTake(j->done, portMAX_DELAY);
     vSemaphoreDelete(j->done);
+    xSemaphoreGive(s_job_gate);
     return j->err;
 }
 
@@ -1147,8 +1171,12 @@ esp_err_t display_svc_start(void)
     s_jobs = xQueueCreate(4, sizeof(img_job_t *));
     s_power_off_done = xSemaphoreCreateBinary();
     s_img_mtx = xSemaphoreCreateMutex();
+    s_job_gate = xSemaphoreCreateBinary();
+    if (s_job_gate) {
+        xSemaphoreGive(s_job_gate);  // free
+    }
     if (s_frame == NULL || s_image == NULL || s_work == NULL || s_pframe == NULL || s_wake == NULL ||
-        s_jobs == NULL || s_power_off_done == NULL || s_img_mtx == NULL) {
+        s_jobs == NULL || s_power_off_done == NULL || s_img_mtx == NULL || s_job_gate == NULL) {
         return ESP_ERR_NO_MEM;
     }
     esp_err_t err = epd_bus_init();
