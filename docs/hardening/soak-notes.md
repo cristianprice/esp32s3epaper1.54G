@@ -133,3 +133,51 @@ Slow polls (6.2 s) were also seen before these changes, under the 15-minute mixe
 new factor is that 8080 now closes first on `Connection: close`, so its sockets wait in
 TIME_WAIT on the device (`LWIP_MAX_ACTIVE_TCP` 24, `TCP_MSL` 60 s; lwIP reuses the oldest
 TIME_WAIT PCB when it runs out). Watch for this in the long soak, with serial capture.
+
+## 2026-12-22: 1.89 h soak at default rates (stopped early on purpose)
+
+Command: `soak.py run --host 192.168.1.222 --hours 4 --out ~/epd_tools/soak-4h` with a
+timestamped serial capture (`sercap_ts.py`). Firmware e1a2cd0 (main 1c89fcf is the same
+firmware). The user stopped it after 1.89 h (no more multi-hour runs).
+
+- **Overall: PASS**, 0 failed checks, **no reboot**. 2769 operations, **1 error** (MCP
+  `sensor_read`, 1 of 1352 MCP calls, 0.07 %). Every other job 0 errors: REST 679, MCP 1352,
+  mem polls 227, HTTP 115, HTTPS 115, SD 69, FTP 69 (1 MB each), SNMP 69 (v2c MIB-II, v3
+  IF-MIB, v3 private; the `v2c_dataset` step skipped itself 23 times: no dataset was mapped to
+  the soak community), audio 30, image 8, live listen 2 (120 s each).
+- **Leak fit** (after 900 s warm-up, 196 samples): internal free +231 B/h, PSRAM free
+  +1873 B/h, internal blocks -0.2/h, open sockets +0.1/h, all R² 0.00 = no trend.
+- **Memory**: internal free 164.6 KB at start, 163.6 KB at end, lowest 145.7 KB; minimum
+  since boot 97.6 KB (target 90 KB; it fell during audio/live steps); largest internal block
+  88 KB at start and end, lowest 71.7 KB (back at the next poll); PSRAM free about 7.2 MB; open
+  sockets 12-17.
+- **Stacks (lowest free)**: only the ESP-IDF `IDLE0/1` (772/780 B) are under 1 KB; then
+  `ipc1` 1044, `sys_evt` 1072, `tiT` 1084, `ipc0` 1100, `audio` 1184, `audio_ws` 1208 B;
+  everything else at least 1.4 KB. None near the 512 B critical line.
+- **Latency p95 (ms)**: REST 21-45 (max 235), MCP small tools 25-32, `tools/list` (30 KB)
+  106, mem poll 117, HTTP small 58, HTTPS small 682 (new TLS session each), SD put/get
+  1572/898 and FTP stor/retr 1784/1023 for 1 MB, HTTP/HTTPS 8 MB 5.9/11.3 s, SNMP v2c MIB-II
+  walk 354, v3 53-58, image set 355, panel refresh 22.2 s.
+
+### The one error: 15:00:10 MCP `sensor_read` timed out (30 s)
+
+- Client side (`ops.csv`): `tools/list` finished at 14:59:40; the next request of the same
+  batch (`sensor_read`, new socket, `Connection: close`) got nothing for 30 s; the following
+  `display_status` and `sd_list` answered in 24-26 ms right after.
+- Device side (serial): `mcp_http #225` (the `tools/list`) at 14:59:40, then **no log line
+  for the `sensor_read` at all**; the next is `#226 display_status` at 15:00:10. The request
+  never reached the HTTP server: the connection was not established. No error, no reset,
+  heap normal (`sys_info` at 14:59:38: internal free 164 KB).
+- **Cause (reproduced after the soak, `twreuse.py`)**: on `Connection: close` the device
+  closes first, so its side of each 8080 connection stays in TIME_WAIT for 2 x `TCP_MSL` =
+  120 s. If the host happens to pick the same source port again in that window, lwIP answers
+  the new SYN with an ACK (not a SYN-ACK) and ignores the client's RST (RFC 1337), so the
+  connect cannot complete until TIME_WAIT ends. Forcing the reuse of one port 0.2 s after a
+  request: the connect timed out (Linux gave up after about 127 s of SYN retries). It is rare
+  because Linux normally walks the port range; the same signature explains the earlier single
+  30 s `/api/status` poll (quick run 2) and the empty MCP answer in `08_traps`.
+- **Not fixed** (the user asked to wrap up without firmware changes). Fix options, smallest
+  first: lower `CONFIG_LWIP_TCP_MSL` (for example 5000 ms = 10 s TIME_WAIT, so a colliding
+  connect succeeds on the client's next SYN retry), or let a SYN with a higher sequence number
+  recycle a TIME_WAIT PCB (what BSD and Linux do), which needs a patched `tcp_in.c`. Clients
+  that retry on a connect timeout, or keep connections alive, are not affected.
