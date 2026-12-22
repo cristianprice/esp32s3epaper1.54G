@@ -13,6 +13,7 @@
  * Packets are handled one at a time under sa_req_lock(), so switching communities and MIB
  * lists per packet is safe. */
 #include <string.h>
+#include "esp_attr.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/idf_additions.h"
@@ -76,8 +77,9 @@ typedef struct {
 } sa_bufs_t;
 static sa_bufs_t *s_b;
 static u16_t s_sysdescr_len, s_sysname_len, s_syscontact_len, s_sysloc_len;
-static struct snmp_obj_id s_dev_oid;
-static u32_t s_priv_base[SA_OID_MAX];
+/* written at start, read by lwIP in the SNMP task: PSRAM .bss (audit L8) */
+EXT_RAM_BSS_ATTR static struct snmp_obj_id s_dev_oid;
+EXT_RAM_BSS_ATTR static u32_t s_priv_base[SA_OID_MAX];
 static char s_eid[SNMP_AGENT_ENGINE_ID_MAX];
 static u8_t s_eid_len;
 

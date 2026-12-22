@@ -650,6 +650,7 @@ void snmp_sim_default_config(snmp_sim_config_t *c)
     c->watch_interval_ms = 5000;
     c->evict_idle_ms = 60000;
     c->overlay_max = 10000;
+    c->overlay_budget = 512u * 1024;
     c->max_open_files = 4;
     c->background = true;
     c->worker_stack = 6144;
@@ -666,6 +667,7 @@ snmp_sim_err_t snmp_sim_init(const snmp_sim_config_t *cfg)
     if (!G->cfg.sparse_step) G->cfg.sparse_step = 32;
     if (!G->cfg.cache_block) G->cfg.cache_block = 4096;
     if (!G->cfg.cache_size) G->cfg.cache_size = 256u * 1024;
+    if (cfg && !cfg->overlay_budget) G->cfg.overlay_budget = 512u * 1024;
     snprintf(G->dir, sizeof G->dir, "%s", G->cfg.dir ? G->cfg.dir : "/sdcard/snmp");
     snprintf(G->community, sizeof G->community, "%s", G->cfg.real_community ? G->cfg.real_community : "public");
     G->cfg.dir = G->dir;
@@ -812,6 +814,13 @@ void snmp_sim_poll(void)
     }
     G->rescan_req = true;   /* the worker rescans: callers (upload hooks) have small stacks */
     ssp_event_signal(G->ev);
+}
+
+/* Audit M13: all overlays together stay under cfg.overlay_budget bytes (PSRAM), so SETs and live
+ * edits on many datasets cannot exhaust PSRAM and push other allocations into internal RAM. */
+static bool ov_budget_ok(size_t klen, const snmp_sim_value_t *val)
+{
+    return !G->cfg.overlay_budget || sim_ov_bytes() + sim_ov_cost(klen, val) <= G->cfg.overlay_budget;
 }
 
 /* ---------------- lookups ---------------- */
@@ -1084,6 +1093,7 @@ static snmp_sim_err_t set_check(const char *name, const uint32_t *oid, size_t oi
     if (!err && apply) {
         const sim_ov_ent_t *e = sim_ov_find(&d->ov, k2, kl);
         if (!e && d->ov.n >= G->cfg.overlay_max) err = SNMP_SIM_ERR_NO_MEM;
+        else if (!ov_budget_ok(kl, val)) err = SNMP_SIM_ERR_NO_MEM;
         else if (!sim_ov_set(&d->ov, k2, kl, val)) err = SNMP_SIM_ERR_NO_MEM;
     }
     lookup_end(d);
@@ -1115,6 +1125,7 @@ snmp_sim_err_t snmp_sim_edit_set(const char *name, const uint32_t *oid, size_t o
     if (ssp_mutex_lock(d->lock, LONG_WAIT)) {
         const sim_ov_ent_t *e = sim_ov_find(&d->ov, k2, kl);
         if (!e && d->ov.n >= G->cfg.overlay_max) err = SNMP_SIM_ERR_NO_MEM;
+        else if (!ov_budget_ok(kl, val)) err = SNMP_SIM_ERR_NO_MEM;
         else if (!sim_ov_set(&d->ov, k2, kl, val)) err = SNMP_SIM_ERR_NO_MEM;
         ssp_mutex_unlock(d->lock);
     } else {
@@ -1138,6 +1149,7 @@ snmp_sim_err_t snmp_sim_edit_delete(const char *name, const uint32_t *oid, size_
     if (!err) {
         const sim_ov_ent_t *e = sim_ov_find(&d->ov, k2, kl);
         if (!e && d->ov.n >= G->cfg.overlay_max) err = SNMP_SIM_ERR_NO_MEM;
+        else if (!ov_budget_ok(kl, NULL)) err = SNMP_SIM_ERR_NO_MEM;
         else if (!sim_ov_del(&d->ov, k2, kl)) err = SNMP_SIM_ERR_NO_MEM;
     }
     lookup_end(d);
@@ -1470,15 +1482,22 @@ snmp_sim_err_t snmp_sim_configure(const char *name, int enabled, int writable, i
     if (writable >= 0) d->writable = writable != 0;
     if (live_uptime >= 0) d->live_uptime = live_uptime != 0;
     if (description) snprintf(d->desc, sizeof d->desc, "%s", description);
-    char esc[SNMP_SIM_DESC_MAX * 6 + 1], json[SNMP_SIM_DESC_MAX * 6 + 128], p[PATH_LEN];
-    json_escape(esc, sizeof esc, d->desc);
-    int n = snprintf(json, sizeof json,
+    /* about 1.9 KB of text: PSRAM, not the caller's stack (httpd, mcp; audit L7) */
+    enum { ESC = SNMP_SIM_DESC_MAX * 6 + 1, JSON = SNMP_SIM_DESC_MAX * 6 + 128 };
+    struct { char esc[ESC], json[JSON], p[PATH_LEN]; } *t = ssp_malloc(sizeof(*t));
+    if (!t) {
+        ssp_mutex_unlock(d->lock);
+        return SNMP_SIM_ERR_NO_MEM;
+    }
+    char *esc = t->esc, *json = t->json, *p = t->p;
+    json_escape(esc, ESC, d->desc);
+    int n = snprintf(json, JSON,
                      "{\n  \"enabled\": %s,\n  \"writable\": %s,\n  \"live_uptime\": %s,\n  \"description\": \"%s\"\n}\n",
                      d->enabled ? "true" : "false", d->writable ? "true" : "false",
                      d->live_uptime ? "true" : "false", esc);
-    sidecar_path(d, p, sizeof p);
+    sidecar_path(d, p, PATH_LEN);
     snmp_sim_err_t err = SNMP_SIM_OK;
-    if (n < 0 || (size_t)n >= sizeof json || write_file_atomic(p, json, (size_t)n) != 0) err = SNMP_SIM_ERR_IO;
+    if (n < 0 || n >= JSON || write_file_atomic(p, json, (size_t)n) != 0) err = SNMP_SIM_ERR_IO;
     int64_t sz, mt;
     if (!err && stat_file(p, &sz, &mt)) {
         d->side_known = true;
@@ -1486,6 +1505,7 @@ snmp_sim_err_t snmp_sim_configure(const char *name, int enabled, int writable, i
         d->side_mtime = mt;
     }
     ssp_mutex_unlock(d->lock);
+    ssp_free(t);
     return err;
 }
 

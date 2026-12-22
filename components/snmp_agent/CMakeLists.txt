@@ -47,6 +47,9 @@ target_compile_definitions(${COMPONENT_LIB} PRIVATE
     SNMP_MAX_OBJ_ID_LEN=64
     SNMP_MAX_COMMUNITY_STR_LEN=32
     SNMP_TRAP_DESTINATIONS=1
+    # audit L12: GETBULK max-repetitions above this is clamped (each repetition can be dataset
+    # lookups under the request lock); responses are bounded by the 1472-byte message anyway
+    SNMP_LWIP_GETBULK_MAX_REPETITIONS=50
     # lwip_patched/snmp_msg.c: lwIP checks its own parse against the receive task's pre-parse (sa_lwip.c)
     SNMP_MSG_REQUEST_CHECK=sa_lwip_request_check
     # PSRAM stack; +2 KB over the default 8 KB for the snmp_sim lookup path (snmp_sim INTEGRATION.md 6)

@@ -20,7 +20,7 @@
 
 sa_fake_t sa_fake;
 
-static pthread_mutex_t s_lock, s_req, s_trap;
+static pthread_mutex_t s_lock, s_req, s_trap, s_save;
 static pthread_once_t s_once = PTHREAD_ONCE_INIT;
 static struct timespec s_t0;
 
@@ -32,6 +32,7 @@ static void init_once(void)
     pthread_mutex_init(&s_lock, &a);
     pthread_mutex_init(&s_req, &a);
     pthread_mutex_init(&s_trap, &a);
+    pthread_mutex_init(&s_save, &a);
     clock_gettime(CLOCK_MONOTONIC, &s_t0);
 }
 
@@ -41,6 +42,8 @@ void sa_req_lock(void) { pthread_once(&s_once, init_once); pthread_mutex_lock(&s
 void sa_req_unlock(void) { pthread_mutex_unlock(&s_req); }
 void sa_trap_lock(void) { pthread_once(&s_once, init_once); pthread_mutex_lock(&s_trap); }
 void sa_trap_unlock(void) { pthread_mutex_unlock(&s_trap); }
+void sa_save_lock(void) { pthread_once(&s_once, init_once); pthread_mutex_lock(&s_save); }
+void sa_save_unlock(void) { pthread_mutex_unlock(&s_save); }
 
 int64_t sa_now_us(void)
 {

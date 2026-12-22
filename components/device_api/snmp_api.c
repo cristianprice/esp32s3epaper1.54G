@@ -71,8 +71,10 @@ static snmp_agent_ds_result_t ds_get(const char *name, const uint32_t *oid, size
 }
 
 // snmp_sim returns OIDs of up to SNMP_SIM_OID_MAX sub-ids; lwIP takes SNMP_MAX_OBJ_ID_LEN (64).
-// OIDs that do not fit are skipped, so a walk continues past them instead of ending.
-#define DS_SKIP_MAX 256
+// OIDs that do not fit are skipped, so a walk continues past them instead of ending. At most
+// 16 in a row (audit L12: each skip is a dataset lookup under the agent's request lock, and a
+// GETBULK repeats this per repetition).
+#define DS_SKIP_MAX 16
 static snmp_agent_ds_result_t ds_next(const char *name, const uint32_t *oid, size_t oid_len, uint32_t *next,
                                       size_t *next_len, snmp_agent_value_t *out, void *ctx)
 {

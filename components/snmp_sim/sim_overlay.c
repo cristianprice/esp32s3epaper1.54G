@@ -1,7 +1,15 @@
 /* Overlay of live edits: a sorted array of (key, value | tombstone) in PSRAM. */
+#include <stdatomic.h>
 #include <stddef.h>
 #include <string.h>
 #include "sim_internal.h"
+
+/* every key, value and entry array of every overlay (audit M13: global budget) */
+static atomic_size_t g_ov_bytes;
+
+size_t sim_ov_bytes(void) { return atomic_load(&g_ov_bytes); }
+static void ov_add(size_t n) { atomic_fetch_add(&g_ov_bytes, n); }
+static void ov_sub(size_t n) { atomic_fetch_sub(&g_ov_bytes, n); }
 
 /* Values are stored compactly: header plus max(len, 8) bytes. Copy them out with
  * sim_value_copy(), never by struct assignment. */
@@ -15,6 +23,11 @@ snmp_sim_value_t *sim_value_dup(const snmp_sim_value_t *v)
     snmp_sim_value_t *d = ssp_malloc(value_size(v));
     if (d) memcpy(d, v, value_size(v));
     return d;
+}
+
+size_t sim_ov_cost(size_t klen, const snmp_sim_value_t *val)
+{
+    return klen + (val ? value_size(val) : 0) + 2 * sizeof(sim_ov_ent_t);   /* the array doubles */
 }
 
 void sim_value_copy(snmp_sim_value_t *dst, const snmp_sim_value_t *src)
@@ -42,11 +55,13 @@ static sim_ov_ent_t *slot(sim_overlay_t *ov, const uint8_t *k, size_t kl)
         uint32_t nc = ov->cap ? ov->cap * 2 : 16;
         sim_ov_ent_t *ne = ssp_realloc(ov->e, nc * sizeof(*ne));
         if (!ne) return NULL;
+        ov_add((nc - ov->cap) * sizeof(*ne));
         ov->e = ne;
         ov->cap = nc;
     }
     uint8_t *key = ssp_malloc(kl);
     if (!key) return NULL;
+    ov_add(kl);
     memcpy(key, k, kl);
     memmove(&ov->e[i + 1], &ov->e[i], (ov->n - i) * sizeof(*ov->e));
     ov->n++;
@@ -63,7 +78,9 @@ bool sim_ov_set(sim_overlay_t *ov, const uint8_t *key, size_t klen, const snmp_s
     if (!d) return false;
     sim_ov_ent_t *e = slot(ov, key, klen);
     if (!e) { ssp_free(d); return false; }
+    if (e->val) ov_sub(value_size(e->val));
     ssp_free(e->val);
+    ov_add(value_size(d));
     e->val = d;
     e->del = false;
     e->seq = ++ov->seq;
@@ -74,6 +91,7 @@ bool sim_ov_del(sim_overlay_t *ov, const uint8_t *key, size_t klen)
 {
     sim_ov_ent_t *e = slot(ov, key, klen);
     if (!e) return false;
+    if (e->val) ov_sub(value_size(e->val));
     ssp_free(e->val);
     e->val = NULL;
     e->del = true;
@@ -100,6 +118,7 @@ void sim_ov_clear(sim_overlay_t *ov, uint32_t max_seq)
     uint32_t k = 0;
     for (uint32_t i = 0; i < ov->n; i++) {
         if (ov->e[i].seq <= max_seq) {
+            ov_sub(ov->e[i].klen + (ov->e[i].val ? value_size(ov->e[i].val) : 0));
             ssp_free(ov->e[i].key);
             ssp_free(ov->e[i].val);
         } else {
@@ -108,6 +127,7 @@ void sim_ov_clear(sim_overlay_t *ov, uint32_t max_seq)
     }
     ov->n = k;
     if (!k) {
+        ov_sub(ov->cap * sizeof(*ov->e));
         ssp_free(ov->e);
         ov->e = NULL;
         ov->cap = 0;
@@ -120,6 +140,7 @@ bool sim_ov_copy(const sim_overlay_t *src, sim_overlay_t *dst)
     if (!src->n) return true;
     dst->e = ssp_calloc(src->n, sizeof(*dst->e));
     if (!dst->e) return false;
+    ov_add(src->n * sizeof(*dst->e));
     dst->cap = src->n;
     dst->seq = src->seq;
     for (uint32_t i = 0; i < src->n; i++) {
@@ -129,9 +150,13 @@ bool sim_ov_copy(const sim_overlay_t *src, sim_overlay_t *dst)
         d->val = src->e[i].val ? sim_value_dup(src->e[i].val) : NULL;
         dst->n = i + 1;
         if (!d->key || (src->e[i].val && !d->val)) {
+            ssp_free(d->key);   /* not counted yet: drop this entry, then the counted ones */
+            ssp_free(d->val);
+            dst->n = i;
             sim_ov_free(dst);
             return false;
         }
+        ov_add(d->klen + (d->val ? value_size(d->val) : 0));
         memcpy(d->key, src->e[i].key, d->klen);
     }
     return true;

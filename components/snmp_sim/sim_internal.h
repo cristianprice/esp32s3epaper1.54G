@@ -217,5 +217,8 @@ const sim_ov_ent_t *sim_ov_next(const sim_overlay_t *ov, const uint8_t *key, siz
 void sim_ov_clear(sim_overlay_t *ov, uint32_t max_seq); /* drop entries with seq <= max_seq */
 bool sim_ov_copy(const sim_overlay_t *src, sim_overlay_t *dst);
 void sim_ov_free(sim_overlay_t *ov);
+/* Bytes held by all overlays (and save snapshots) together; the cost of one more entry. */
+size_t sim_ov_bytes(void);
+size_t sim_ov_cost(size_t klen, const snmp_sim_value_t *val);
 snmp_sim_value_t *sim_value_dup(const snmp_sim_value_t *v);
 void sim_value_copy(snmp_sim_value_t *dst, const snmp_sim_value_t *src);

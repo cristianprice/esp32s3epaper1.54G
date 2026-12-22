@@ -143,7 +143,7 @@ static const sa_mib_obj_t IF_OBJS[] = {
       .rows = if_rows, .get = if_table },                                               /* ifEntry */
 };
 
-sa_mib_module_t sa_mod_interfaces = {
+const sa_mib_module_t sa_mod_interfaces = {   /* flash, not DRAM (audit L8) */
     .name = "interfaces",
     .base = { .v = { 1, 3, 6, 1, 2, 1, 2 }, .len = 7 },
     .objs = IF_OBJS,
@@ -202,7 +202,7 @@ static const sa_mib_obj_t IFMIB_OBJS[] = {
     { .sub = { 1, 6 }, .sub_len = 2, .get = ifmib_scalar },                             /* ifStackLastChange */
 };
 
-sa_mib_module_t sa_mod_ifmib = {
+const sa_mib_module_t sa_mod_ifmib = {   /* flash, not DRAM (audit L8) */
     .name = "ifMIB",
     .base = { .v = { 1, 3, 6, 1, 2, 1, 31 }, .len = 7 },
     .objs = IFMIB_OBJS,

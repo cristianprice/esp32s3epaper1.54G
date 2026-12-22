@@ -61,10 +61,10 @@ size_t sa_mib_modules(const sa_mib_module_t **out, size_t max);
 bool sa_mib_read(const uint32_t *oid, size_t len, sa_val_t *v);
 bool sa_mib_read_next(const uint32_t *oid, size_t len, sa_oid_t *next, sa_val_t *v);
 
-extern sa_mib_module_t sa_mod_interfaces;   /* 1.3.6.1.2.1.2   */
-extern sa_mib_module_t sa_mod_ifmib;        /* 1.3.6.1.2.1.31  */
-extern sa_mib_module_t sa_mod_entity;       /* 1.3.6.1.2.1.47  */
-extern sa_mib_module_t sa_mod_sensor;       /* 1.3.6.1.2.1.99  */
+extern const sa_mib_module_t sa_mod_interfaces; /* 1.3.6.1.2.1.2   */
+extern const sa_mib_module_t sa_mod_ifmib; /* 1.3.6.1.2.1.31  */
+extern const sa_mib_module_t sa_mod_entity; /* 1.3.6.1.2.1.47  */
+extern const sa_mib_module_t sa_mod_sensor; /* 1.3.6.1.2.1.99  */
 extern sa_mib_module_t sa_mod_private;      /* <enterprise>.2   */
 
 /* ------------------------------------------------------------------ interfaces (sa_mib_if.c) */

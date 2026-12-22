@@ -43,7 +43,7 @@
 
 /* ------------------------------------------------------------------ locks, time, memory */
 
-static SemaphoreHandle_t s_lock, s_req, s_trap;
+static SemaphoreHandle_t s_lock, s_req, s_trap, s_save;
 static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
 
 static SemaphoreHandle_t get_mutex(SemaphoreHandle_t *m)
@@ -69,6 +69,8 @@ void sa_req_lock(void) { xSemaphoreTakeRecursive(get_mutex(&s_req), portMAX_DELA
 void sa_req_unlock(void) { xSemaphoreGiveRecursive(s_req); }
 void sa_trap_lock(void) { xSemaphoreTakeRecursive(get_mutex(&s_trap), portMAX_DELAY); }
 void sa_trap_unlock(void) { xSemaphoreGiveRecursive(s_trap); }
+void sa_save_lock(void) { xSemaphoreTakeRecursive(get_mutex(&s_save), portMAX_DELAY); }
+void sa_save_unlock(void) { xSemaphoreGiveRecursive(s_save); }
 
 int64_t sa_now_us(void) { return esp_timer_get_time(); }
 /* same base as lwIP's sysUpTime (sys_now() / 10) */

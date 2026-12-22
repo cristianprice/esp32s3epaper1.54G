@@ -241,7 +241,7 @@ static const sa_mib_obj_t ENT_OBJS[] = {
     { .sub = { 1, 4, 1 }, .sub_len = 3, .get = last_change },       /* entLastChangeTime */
 };
 
-sa_mib_module_t sa_mod_entity = {
+const sa_mib_module_t sa_mod_entity = {   /* flash, not DRAM (audit L8) */
     .name = "entityMIB",
     .base = { .v = { 1, 3, 6, 1, 2, 1, 47 }, .len = 7 },
     .objs = ENT_OBJS,
@@ -347,7 +347,7 @@ static const sa_mib_obj_t SENSOR_OBJS[] = {
       .rows = sensor_rows, .get = sensor_table },                   /* entPhySensorEntry */
 };
 
-sa_mib_module_t sa_mod_sensor = {
+const sa_mib_module_t sa_mod_sensor = {   /* flash, not DRAM (audit L8) */
     .name = "entitySensorMIB",
     .base = { .v = { 1, 3, 6, 1, 2, 1, 99 }, .len = 7 },
     .objs = SENSOR_OBJS,

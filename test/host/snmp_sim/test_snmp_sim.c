@@ -869,6 +869,41 @@ static void test_save_async(void)
     snmp_sim_deinit();
 }
 
+/* audit M13: all overlays together stay under overlay_budget bytes */
+static void test_overlay_budget(void)
+{
+    setup_dir("ob");
+    write_text(TMP "/ob/a.snmprec", "1.3.6.1.2.1.1.1.0|4|one\n");
+    write_text(TMP "/ob/b.snmprec", "1.3.6.1.2.1.1.1.0|4|two\n");
+    snmp_sim_config_t c = cfg_for("ob", false);
+    c.overlay_budget = 8 * 1024;
+    snmp_sim_init(&c);
+    snmp_sim_value_t v, big;
+    CHECK_EQ(get_s("a", "1.3.6.1.2.1.1.1.0", &v), SNMP_SIM_OK);
+    CHECK_EQ(get_s("b", "1.3.6.1.2.1.1.1.0", &v), SNMP_SIM_OK);
+    char text[1001];
+    memset(text, 'x', 1000);
+    text[1000] = 0;
+    snmp_sim_value_from_text("s", text, &big);
+    uint32_t o[16];
+    size_t n = oidp("1.3.6.1.4.1.99999.1.1", o);
+    int ok_a = 0, ok_b = 0;
+    snmp_sim_err_t e = SNMP_SIM_OK;
+    for (uint32_t i = 1; i <= 20 && e == SNMP_SIM_OK; i++) {   /* the two datasets share the budget */
+        o[n - 1] = i;
+        e = snmp_sim_edit_set(i & 1 ? "a" : "b", o, n, &big);
+        if (e == SNMP_SIM_OK && (i & 1)) ok_a++;
+        else if (e == SNMP_SIM_OK) ok_b++;
+    }
+    CHECK_EQ(e, SNMP_SIM_ERR_NO_MEM);
+    CHECK(ok_a + ok_b >= 4 && ok_a + ok_b <= 8);
+    CHECK_EQ(snmp_sim_discard("a"), SNMP_SIM_OK);
+    o[n - 1] = 99;
+    CHECK_EQ(snmp_sim_edit_set("b", o, n, &big), SNMP_SIM_OK);   /* freed budget is usable again */
+    CHECK_EQ(snmp_sim_discard("b"), SNMP_SIM_OK);
+    snmp_sim_deinit();
+}
+
 static void test_snmp_set_and_uptime(void)
 {
     setup_dir("set");
@@ -1208,6 +1243,7 @@ int main(int argc, char **argv)
     test_overlay_save(SNMP_SIM_FMT_WALK, true);
     printf("conflict\n"); test_conflict();
     printf("async save (worker)\n"); test_save_async();
+    printf("overlay budget\n"); test_overlay_budget();
     printf("snmp set/uptime/sidecar\n"); test_snmp_set_and_uptime();
     printf("discovery\n"); test_discovery();
     printf("lru\n"); test_lru();
