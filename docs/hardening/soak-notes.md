@@ -83,3 +83,53 @@ live-listen step (+150-171 s, to 110.0 KB). The largest internal block dipped to
 
 No firmware errors and no reboots in the run. Next: a 4-24 h soak at the
 default rates (`--hours 4`), then again once SNMP is merged.
+
+## 2026-12-22: follow-up fixes and two more 10-minute runs
+
+Fixes for findings 1, 4 and 5 (commits e457e9d, b429672, 387149b, 3ccf1f1), and the FTP stall
+note in `fixes-core.md` M1:
+
+- **Wi-Fi power save** is off on USB power and `WIFI_PS_MIN_MODEM` on battery; transfer and
+  live-listen holds still turn it off on battery. `/api/status` shows
+  `wifi.station.power_save`. On USB, 50 `GET /api/wifi` 1 s apart: p50 126 -> 17 ms, p95
+  640 -> 23 ms, max 1036 -> 53 ms. The battery side is not verified on the device yet (the
+  board stays on the build host's USB).
+- **FTP stall**: `426` after 30.3 s with a 4 KB receive buffer set before connecting
+  (`test/device/hardening/m1_ftp_stall.py`), 40.7 s and then 31 s with `m1_stall.py` (was
+  60.7 s). The HTTP part of `m1_stall.py` is unchanged: a third download gets 200 after 42 s,
+  and both stalled sockets are closed by the device.
+- **`Connection: close`** is honoured on 8080 (`test/device/hardening/conn_close.py`).
+  The soak harness sends it on every request, so the runs below exercise it.
+- **Stacks** (lowest free in the run): `sys_info` 992 -> 2048 B, `ftp` 784 -> 2208 B,
+  `ipc0/1` 620/532 -> 1132/1092 B. `IDLE0/1` (708/780 B) are left as they are.
+
+Firmware for both runs: the tree of 3ccf1f1 (the device reports `387149b-dirty`, because it
+was built before the commit). Same command and rates as above.
+
+| | 3712ae0 (first run) | run 2 (`/tmp/soak-quick2`) | run 3 (`/tmp/soak-quick3`) |
+|---|---|---|---|
+| Result | PASS, 0 errors / 642 | **FAIL**: 1 error / 639 (one mem poll timed out at 30 s) | PASS, 0 errors / 642 |
+| rest p50 / p95 / max (ms) | 65-105 / 113-940 / 944 | 16-35 / 18-232 / 233 | 16-54 / 21-70 / 138 |
+| mcp tools/list p50 / p95 | 126 / 1004 | 66 / 78 | 64 / 79 |
+| mcp small tools p95 | 31-60 | 24-32 | 24-32 |
+| mem poll p50 / p95 / max | 145 / 979 / 1448 | 63 / 112 / 4154 (+1 timeout) | 64 / 112 / 133 |
+| http get_small p50 / p95 | 103 / 265 | 44 / 56 | 45 / 55 |
+| https get_small p50 / p95 | 811 / 902 | 444 / 684 | 458 / 718 |
+| sd put / get p50 | 310 / 247 | 238 / 257 | 235 / 248 |
+| ftp stor / retr p50 | 317 / 266 | 261 / 270 | 258 / 252 |
+| internal free lowest | 154483 | 153547 | 153471 |
+| internal min since boot (end) | 110016 | 109088 | 109000 |
+| internal largest block lowest | 79872 | 79872 | 79872 |
+| PSRAM free lowest | 7483020 | 7542884 | 7519480 |
+
+The extra 1 KB of IPC stack costs about 1 KB of internal RAM (minimum since boot 109.0 KB, was
+110.0 KB). No trend in either run.
+
+**Open: the run 2 timeout.** One `/api/status` + `/api/sys/memory` poll at +470 s got no
+answer for 30 s. Every other request in that window (REST, MCP, HTTP-sim, SD, FTP) answered
+normally, and the next poll was fine. There is no serial log of that moment. It did not happen
+again in 600 sequential polls (worst 0.24 s) or in run 3. The same run had one 4.15 s poll.
+Slow polls (6.2 s) were also seen before these changes, under the 15-minute mixed load. One
+new factor is that 8080 now closes first on `Connection: close`, so its sockets wait in
+TIME_WAIT on the device (`LWIP_MAX_ACTIVE_TCP` 24, `TCP_MSL` 60 s; lwIP reuses the oldest
+TIME_WAIT PCB when it runs out). Watch for this in the long soak, with serial capture.

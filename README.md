@@ -82,6 +82,15 @@ power-on (or reset). The saved network is erased and the soft-AP starts. BOOT is
 pin, so it must be pressed *after* the board has started: held through a reset it starts the
 ROM download mode instead.
 
+**Power save:** on USB power the station runs without modem sleep (`WIFI_PS_NONE`), so REST
+and MCP round trips do not wait for the AP's DTIM beacons (on USB, 50 `GET /api/wifi` 1 s
+apart: p95 23 ms, was 640 ms). On battery it uses `WIFI_PS_MIN_MODEM`, except while a
+transfer or live listen holds it off. The switch follows the battery task's `usb` flag,
+checked every 5 s: USB host present, or a full or rising battery voltage, so after unplugging a
+full battery it can take minutes to switch to `min_modem` (the battery side is not yet
+verified on the device). `GET /api/status` and `/api/wifi` show it in
+`wifi.station.power_save`: `mode` (`none` / `min_modem`), `usb_override`, `holds`.
+
 **Hostname:** `simstation-154g` by default (DHCP hostname and mDNS `simstation-154g.local`),
 stored in NVS. mDNS also advertises `_http._tcp` and `_mcp._tcp` on port 8080.
 
@@ -331,7 +340,7 @@ is unlocked. Locks are also compared in 8.3 form, so a FAT short alias of the sa
 with 32 KB transfer buffers in PSRAM, so they have no size limit and do not hold the web
 server: `/api/status` kept answering in 0.05-0.5 s during a 50 MB transfer. A third
 simultaneous transfer gets 503 with `Retry-After`. During a transfer Wi-Fi modem power save
-is off (`wifi_manager_perf_hold()`), and back on afterwards.
+is off (`wifi_manager_perf_hold()`), and back to the power-source default afterwards.
 
 **Memory:** transfer buffers, `FIL` objects and listing work areas are in PSRAM
 (`CONFIG_FATFS_ALLOC_PREFER_EXTRAM`). The SDMMC host cannot DMA from PSRAM, and the driver's
@@ -997,7 +1006,8 @@ when the table has no `ota_0` partition.
     overflowing the server stack;
   - FTP status polling during connect storms no longer reads a placeholder session pointer;
   - a client that stops reading a download is dropped after about 30 s (HTTP; the transfer
-    worker is free again) or about 60 s (FTP, `426`), instead of holding the worker forever;
+    worker is free again) or about 60 s (FTP, `426`; about 30 s since the follow-up below),
+    instead of holding the worker forever;
   - an inline MCP request waits at most 2 s for a running one, then gets 503 and JSON-RPC
     **-32000** "device busy" (was -32603 after up to 20 s);
   - display routes and tools wait at most 30 s for other image jobs (then 503 with
@@ -1013,3 +1023,15 @@ when the table has no `ota_0` partition.
   internal heap minimum 110.0 KB and teardown restoring the screen and removing its files; see
   [docs/hardening/soak-notes.md](docs/hardening/soak-notes.md). Requests on 8080 often take
   about 0.6 s because of Wi-Fi modem sleep (about 200 ms per round trip), not load.
+- **Phase 13: soak follow-ups**:
+  - Wi-Fi power save is off on USB power and `WIFI_PS_MIN_MODEM` on battery, switched at
+    runtime when the battery task's USB flag changes; transfer and live-listen holds still
+    turn it off on battery.
+    `/api/status` shows the mode (`wifi.station.power_save`). On USB, 8080 p95 latency for a
+    small GET went from 640 ms to 23 ms;
+  - FTP drops a peer that stops reading after about 30 s (under 4 KB sent in 30 s; it was
+    about 61 s, because a partial send restarted the timer);
+  - port 8080 honours `Connection: close` (header in the response, socket closed after it;
+    the HTTP simulator on 80/443 is a separate server, unchanged);
+  - more stack for `sys_info` and the FTP listener (+1 KB each, PSRAM) and the IPC tasks
+    (+512 B each, internal).

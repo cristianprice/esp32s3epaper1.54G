@@ -28,8 +28,8 @@ typedef void (*sys_battery_low_cb_t)(int level_pct, const sys_battery_t *b);
 void sys_info_on_battery_low(sys_battery_low_cb_t cb);
 
 // Power-source hook: cb(usb) at the first measurement after registration and whenever the
-// `usb` flag changes (plug or unplug, detected within one 5 s period). Runs in the sys_info
-// task (PSRAM stack): no NVS or flash writes; keep it short.
+// `usb` flag changes (checked every 5 s; after unplugging, a full battery can read as USB for a
+// while). Runs in the sys_info task (PSRAM stack): no NVS or flash writes; keep it short.
 typedef void (*sys_power_cb_t)(bool usb);
 void sys_info_on_power_change(sys_power_cb_t cb);
 

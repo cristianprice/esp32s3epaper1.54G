@@ -253,9 +253,12 @@ Left:
   `SO_SNDTIMEO` expires, which resets the stall counter, and the next one times out with no
   progress. **Fixed 2026-12-22:** progress is now counted per 30 s window (under 4 KB sent in
   30 s ends the transfer; `SO_SNDTIMEO` 5 s so the check runs often). `426` after **30.3 s**
-  for a client whose small receive buffer is set before connecting, and 40.7 s for
-  `m1_stall.py`, which sets `SO_RCVBUF` after connecting, so the host keeps accepting data
-  for about 10 s first (real progress; the abort comes 30 s after it stops). Was 60.7 s.
+  for a client whose small receive buffer is set before connecting, and 40.7 s, then 31 s in
+  a second run, for `m1_stall.py`, which sets `SO_RCVBUF` after connecting (inferred, not measured: the
+  window already advertised lets the host keep accepting data for about 10 s, which counts as
+  progress; the abort comes at most about 35 s after the last 4 KB). Was 60.7 s. The window
+  restarts at each `send_all` call (one 32 KB chunk), so a peer that dribbles can get up to
+  about two windows.
 - Memory, idle after boot: internal free 174.7 KB (150.7 KB before), minimum since boot
   127.4 KB (103.5 KB), largest block 96.3 KB (73.7 KB).
 - Throughput, 50 MB with sha256 check, before (f986343) / after: HTTP PUT 1359 / 1363 KB/s,
