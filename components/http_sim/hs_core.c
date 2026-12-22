@@ -8,7 +8,10 @@
 
 #define WARN_MAX 8
 
-static struct {
+// PSRAM (HS_EXT_BSS): task context only. The C11 atomics below are safe there because
+// CONFIG_STDATOMIC_S32C1I_SPIRAM_WORKAROUND (default with SPIRAM) routes them through
+// library calls that lock instead of using S32C1I on external RAM.
+HS_EXT_BSS static struct {
     hs_mutex_t *lock;        // state below
     hs_mutex_t *cfg_lock;    // serialises configure()
     bool inited;

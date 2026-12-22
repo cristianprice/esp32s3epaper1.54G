@@ -47,7 +47,8 @@ static volatile bool s_gone;              // card stopped answering while files 
 static int s_open;                        // open files (guarded by s_mtx)
 static sd_info_t s_info;                  // guarded by s_mtx
 static struct { sd_event_cb_t cb; void *arg; } s_listeners[LISTENERS_MAX];
-static struct { char path[SD_VPATH_MAX]; const char *owner; } s_locks[SD_LOCKS_MAX];
+// PSRAM: task context only, under s_lock_mux (the mux itself stays internal).
+EXT_RAM_BSS_ATTR static struct { char path[SD_VPATH_MAX]; const char *owner; } s_locks[SD_LOCKS_MAX];
 static portMUX_TYPE s_lock_mux = portMUX_INITIALIZER_UNLOCKED;
 static TaskHandle_t s_probe_task;
 static bool s_held_unmounted;            // unmounted on request: no auto-mount until the card is swapped

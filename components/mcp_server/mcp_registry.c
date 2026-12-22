@@ -24,7 +24,8 @@ typedef struct {
     cJSON *schema;  /**< Parsed input_schema, duplicated into each tools/list reply. */
 } entry_t;
 
-static entry_t s_tools[CONFIG_MCP_MAX_TOOLS];
+// PSRAM: written at boot (registration), read-only afterwards; task context only.
+EXT_RAM_BSS_ATTR static entry_t s_tools[CONFIG_MCP_MAX_TOOLS];
 static size_t s_count;
 static char *s_instructions;
 static SemaphoreHandle_t s_mtx;

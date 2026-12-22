@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include "esp_attr.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -24,7 +25,8 @@ static const char *TAG = "http";
 #define BODY_MIN_RATE        2048
 
 static httpd_handle_t s_server;
-static httpd_uri_t s_pending[HTTP_SERVER_MAX_ROUTES];
+// PSRAM: written before start, read once by http_server_start() (httpd copies each route).
+EXT_RAM_BSS_ATTR static httpd_uri_t s_pending[HTTP_SERVER_MAX_ROUTES];
 static size_t s_pending_count;
 static size_t s_route_count;
 static SemaphoreHandle_t s_mtx;
