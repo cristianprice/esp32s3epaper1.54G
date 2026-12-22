@@ -182,6 +182,19 @@ bool sa_user_name_fits(size_t name_len, size_t eid_len);
 /* Visible to lwIP (and so able to authenticate): keys match and the name fits. Every lwIP USM
  * callback goes through this one check. */
 bool sa_user_usable(const sa_user_t *u);
+/* sa_peek.c: pre-parse of a request (fails closed; see the file comment) */
+#define SA_PEEK_V2C 1
+#define SA_PEEK_V3 3
+#define SA_PEEK_ENGINE_ID_MAX 32
+#define SA_PEEK_USER_MAX 31
+#define SA_PEEK_AUTH_PARAM_MAX 12
+#define SA_PEEK_PRIV_PARAM_MAX 8
+typedef struct {
+    int ver;                               /* SA_PEEK_V2C or SA_PEEK_V3; -1 malformed, -2 other version */
+    char name[SNMP_AGENT_NAME_MAX + 1];    /* community (v2c) or msgUserName (v3, may be "") */
+} sa_peek_t;
+bool sa_peek(const uint8_t *buf, size_t len, sa_peek_t *out);
+
 /* Alias changes of one request (NULL = keep). */
 typedef struct {
     const char *if_alias[SNMP_AGENT_IF_COUNT];

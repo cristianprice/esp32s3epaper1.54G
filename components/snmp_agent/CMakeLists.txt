@@ -26,7 +26,7 @@ set(lwip_snmp_sources
 # lwIP's snmp_mib2_interfaces.c is not built: our IF-MIB replaces it (sa_mib_if.c, sa_lwip.c).
 
 idf_component_register(SRCS "sa_ber.c" "sa_config.c" "sa_json.c" "sa_lwip.c" "sa_mib.c" "sa_mib_entity.c"
-                            "sa_mib_if.c" "sa_mib_private.c" "sa_names.c" "sa_poll.c" "sa_trap.c" "sa_usm.c"
+                            "sa_mib_if.c" "sa_mib_private.c" "sa_names.c" "sa_peek.c" "sa_poll.c" "sa_trap.c" "sa_usm.c"
                             "port_idf.c" ${lwip_snmp_sources}
                        INCLUDE_DIRS "include"
                        PRIV_INCLUDE_DIRS "." "${LWIP_SNMP_DIR}"
@@ -46,6 +46,8 @@ target_compile_definitions(${COMPONENT_LIB} PRIVATE
     SNMP_MAX_OBJ_ID_LEN=64
     SNMP_MAX_COMMUNITY_STR_LEN=32
     SNMP_TRAP_DESTINATIONS=1
+    # lwip_patched/snmp_msg.c: lwIP checks its own parse against the receive task's pre-parse (sa_lwip.c)
+    SNMP_MSG_REQUEST_CHECK=sa_lwip_request_check
     # PSRAM stack; +2 KB over the default 8 KB for the snmp_sim lookup path (snmp_sim INTEGRATION.md 6)
     SNMP_AGENT_TASK_STACK=10240)
 # lwIP sources trip a few warnings under ESP-IDF's -Werror set

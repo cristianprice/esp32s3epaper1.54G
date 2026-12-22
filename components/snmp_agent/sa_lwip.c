@@ -1,9 +1,10 @@
 /* lwIP SNMP glue (device only): our UDP 161 receive task, the MIB tree registered with lwIP,
  * the SNMPv3 USM callbacks and the dataset dispatch.
  *
- * Receive path (pattern from esp32SnmpEmulator snmp_agent.c): the task reads the community
- * (v2c) or msgUserName (v3, plain text even with privacy) before handing the packet to
- * snmp_receive(), and picks the MIB list for that packet:
+ * Receive path: the task pre-parses the community (v2c) or msgUserName (v3, plain text even
+ * with privacy) with sa_peek() (fails closed: anything malformed or unknown is dropped), hands
+ * the packet to snmp_receive() bound to that version and name (lwIP drops it if its own parse
+ * disagrees, see sa_lwip_request_check), and picks the MIB list for that packet:
  *   - device view: lwIP MIB-II groups with our interfaces/ifMIB/entity/entitySensor leaves,
  *     SNMP-FRAMEWORK-MIB, SNMP-USM-MIB and the private MIB. The write community is "" so
  *     lwIP answers every SET with notWritable (snmp_msg.c), including lwIP's own read-write
@@ -64,8 +65,9 @@ extern const struct snmp_tree_node snmp_mib2_ip_root;
 static struct netconn *s_conn;
 static uint8_t *s_rx;                 /* packet copy for peeking (PSRAM) */
 static uint32_t s_applied = UINT32_MAX;
-static char s_comm[SNMP_AGENT_NAME_MAX + 1] = "\x01";
-static const char s_v3_comm[] = "\x01v3";   /* lwIP compares v3 requests against the read community */
+/* read community (validated: 1..32 printable characters); set by apply_config() before the
+ * first packet. No placeholder value: lwIP would compare on-wire bytes with it. */
+static char s_comm[SNMP_AGENT_NAME_MAX + 1];
 /* system group strings lwIP reads (PSRAM, allocated by snmp_agent_start) */
 typedef struct {
     u8_t descr[160], name[SNMP_AGENT_SYS_STR_MAX + 1], contact[SNMP_AGENT_SYS_STR_MAX + 1],
@@ -486,50 +488,12 @@ static void apply_config(void)
 
 /* ------------------------------------------------------------------ receive task */
 
-typedef struct {
-    int ver;
-    char comm[SNMP_AGENT_NAME_MAX + 1];
-    bool comm_ok;
-    char user[SNMP_AGENT_NAME_MAX + 1];
-    bool user_ok;
-} peek_t;
-
-/* Reads the version, the community (v1/v2c) or msgUserName (v3) from a request. */
-static void peek(struct pbuf *p, peek_t *out)
-{
-    memset(out, 0, sizeof(*out));
-    out->ver = -1;
-    u16_t len = pbuf_copy_partial(p, s_rx, RX_COPY_MAX, 0);
-    sa_ber_r_t r, msg, gd, spr, usm;
-    int64_t ver, tmp;
-    const uint8_t *s;
-    size_t sl;
-    sa_ber_r_init(&r, s_rx, len);
-    if (!sa_ber_enter(&r, ASN_SEQUENCE, &msg) || !sa_ber_get_int(&msg, &ver)) {
-        return;
-    }
-    out->ver = (int)ver;
-    if (ver != 3) {
-        if (sa_ber_get_str(&msg, ASN_OCTET_STR, &s, &sl) && sl <= SNMP_AGENT_NAME_MAX) {
-            memcpy(out->comm, s, sl);
-            out->comm[sl] = 0;
-            out->comm_ok = strlen(out->comm) == sl;
-        }
-        return;
-    }
-    if (!sa_ber_enter(&msg, ASN_SEQUENCE, &gd) || !sa_ber_get_str(&msg, ASN_OCTET_STR, &s, &sl)) {
-        return;
-    }
-    sa_ber_r_init(&spr, s, sl);
-    if (!sa_ber_enter(&spr, ASN_SEQUENCE, &usm) || !sa_ber_get_str(&usm, ASN_OCTET_STR, &s, &sl) ||
-        !sa_ber_get_int(&usm, &tmp) || !sa_ber_get_int(&usm, &tmp) || !sa_ber_get_str(&usm, ASN_OCTET_STR, &s, &sl) ||
-        sl > SNMP_AGENT_NAME_MAX) {
-        return;
-    }
-    memcpy(out->user, s, sl);
-    out->user[sl] = 0;
-    out->user_ok = strlen(out->user) == sl;
-}
+/* Security (review H1): the request lwIP may process, as chosen by the pre-parse. lwIP's
+ * parser calls sa_lwip_request_check() (SNMP_MSG_REQUEST_CHECK in lwip_patched/snmp_msg.c)
+ * with the version and community/user it decoded itself; anything else is dropped there.
+ * Disarmed (version -1) outside snmp_receive(). */
+static int s_bind_ver = -1;
+static char s_bind_name[SNMP_AGENT_NAME_MAX + 1];
 
 static void count(uint32_t *c)
 {
@@ -538,22 +502,69 @@ static void count(uint32_t *c)
     sa_unlock();
 }
 
+u8_t sa_lwip_request_check(u8_t version, const char *name)
+{
+    if (s_bind_ver >= 0 && version == s_bind_ver && name && !strcmp(name, s_bind_name)) {
+        return 1;
+    }
+    count(&g_sa.ctr.dropped);
+    ESP_LOGD(TAG, "dropped a request that lwIP and the pre-parse read differently");
+    return 0;
+}
+
+/* Hands the packet to lwIP, bound to the version and name the access decision was made for. */
+static void receive_bound(struct netbuf *nb, const sa_peek_t *pk)
+{
+    s_bind_ver = pk->ver;
+    snprintf(s_bind_name, sizeof(s_bind_name), "%s", pk->name);
+    snmp_receive(s_conn, nb->p, &nb->addr, nb->port);
+    s_bind_ver = -1;
+    s_bind_name[0] = 0;
+}
+
+/* Fail closed: a packet is served only when the pre-parse accepts it and its community or
+ * user maps to a view; everything else is dropped and counted. */
 static void handle(struct netbuf *nb)
 {
     sa_req_lock();
     apply_config();
-    peek_t pk;
-    peek(nb->p, &pk);
+    sa_peek_t pk = { .ver = -1 };
+    struct pbuf *p = nb->p;
+    bool fits = p && p->tot_len <= RX_COPY_MAX;
+    if (!fits || !sa_peek(s_rx, pbuf_copy_partial(p, s_rx, RX_COPY_MAX, 0), &pk)) {
+        snmp_stats.inpkts++;
+        if (pk.ver == -2) {
+            snmp_stats.inbadversions++;
+        } else {
+            snmp_stats.inasnparseerrs++;
+        }
+        count(&g_sa.ctr.dropped);
+        sa_req_unlock();
+        return;
+    }
     const snmp_agent_dataset_ops_t *ops = sa_dataset_ops();
     char ds[SNMP_AGENT_NAME_MAX + 1] = "";
     bool rw = false, drop = false;
-    if (pk.ver == 1 && pk.comm_ok && strcmp(pk.comm, s_comm) && ops && ops->exists && ops->exists(pk.comm, ops->ctx)) {
-        snprintf(ds, sizeof(ds), "%s", pk.comm);
-        rw = true;
-    } else if (pk.ver == 3 && pk.user_ok && pk.user[0]) {
+    if (pk.ver == SA_PEEK_V2C) {
+        if (!strcmp(pk.name, s_comm)) {
+            /* device view, read-only */
+        } else if (sa_validate_name(pk.name, SNMP_AGENT_NAME_MAX) && ops && ops->exists &&
+                   ops->exists(pk.name, ops->ctx)) {
+            snprintf(ds, sizeof(ds), "%s", pk.name);
+            rw = true;   /* the dataset decides per object in set_test */
+        } else {
+            /* unknown community: counted as lwIP would, never handed to lwIP */
+            snmp_stats.inpkts++;
+            snmp_stats.inbadcommunitynames++;
+            drop = true;
+        }
+    } else if (pk.name[0]) {
+        /* v3: the user's view and rights; lwIP authenticates this same user (bound above).
+         * An unknown user goes to the read-only device view, where lwIP answers with the
+         * unknownUserName report. */
         char view[SNMP_AGENT_NAME_MAX + 1] = "";
         sa_lock();
-        const sa_user_t *u = usable_user(pk.user);
+        const sa_user_t *u = usable_user(pk.name);
         if (u && u->view[0] && strcmp(u->view, SNMP_AGENT_VIEW_DEVICE)) {
             snprintf(view, sizeof(view), "%s", u->view);
             rw = u->rw;
@@ -567,7 +578,7 @@ static void handle(struct netbuf *nb)
             }
         }
     }
-    if (ds[0] && ops->prepare && !ops->prepare(ds, ops->ctx)) {
+    if (!drop && ds[0] && ops->prepare && !ops->prepare(ds, ops->ctx)) {
         drop = true;
     }
     if (drop) {
@@ -577,19 +588,23 @@ static void handle(struct netbuf *nb)
         snprintf(s_ds_name, sizeof(s_ds_name), "%s", ds);
         s_ds_rw = rw;
         s_ds_ops = ops;
-        const char *c = pk.ver == 3 ? s_v3_comm : s_ds_name;
-        snmp_set_community(c);
-        snmp_set_community_write(c);
+        /* v3 copies the read community into the request, so any value works there; the
+         * binding keeps a v2c frame from ever being compared with it */
+        snmp_set_community(s_ds_name);
+        snmp_set_community_write(s_ds_name);
         snmp_set_mibs(s_ds_mibs, 1);
-        snmp_receive(s_conn, nb->p, &nb->addr, nb->port);
+        receive_bound(nb, &pk);
         snmp_set_mibs(s_dev_mibs, (u8_t)LWIP_ARRAYSIZE(s_dev_mibs));
+        snmp_set_community(s_comm);
+        snmp_set_community_write("");
         s_ds_name[0] = 0;
+        s_ds_rw = false;
         s_ds_ops = NULL;
     } else {
         count(&g_sa.ctr.requests_device);
-        snmp_set_community(pk.ver == 3 ? s_v3_comm : s_comm);
+        snmp_set_community(s_comm);
         snmp_set_community_write("");   /* read-only: every SET answers notWritable */
-        snmp_receive(s_conn, nb->p, &nb->addr, nb->port);
+        receive_bound(nb, &pk);
     }
     sa_req_unlock();
 }
