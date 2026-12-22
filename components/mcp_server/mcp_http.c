@@ -43,6 +43,8 @@ static const char *TAG = "mcp_http";
 #define EXEC_BUSY       ((size_t)-1)
 #define DRAIN_MAX       ((size_t)4 * 1024 * 1024)   // refused bodies up to this are read and dropped
 #define DRAIN_CHUNK     ((size_t)16 * 1024)
+/* Inline requests wait at most this long for a running one (in httpd: the web app waits too). */
+#define INLINE_LOCK_WAIT_MS (CONFIG_MCP_LOCK_WAIT_MS < 2000 ? CONFIG_MCP_LOCK_WAIT_MS : 2000)
 
 static char s_session_id[33];
 static uint32_t s_req_count;
@@ -164,12 +166,12 @@ static esp_err_t recv_body(httpd_req_t *req, char *buf, size_t len)
     return ESP_OK;
 }
 
-/** Executes one body under the run mutex. false if the mutex was not obtained in time. */
-static bool execute(const char *body, size_t len, char **out, size_t *out_len)
+/** Executes one body under the run mutex. false if the mutex was not obtained within wait_ms. */
+static bool execute(const char *body, size_t len, char **out, size_t *out_len, uint32_t wait_ms)
 {
     *out = NULL;
     *out_len = 0;
-    if (xSemaphoreTake(s_run_mtx, pdMS_TO_TICKS(CONFIG_MCP_LOCK_WAIT_MS)) != pdTRUE) {
+    if (xSemaphoreTake(s_run_mtx, pdMS_TO_TICKS(wait_ms)) != pdTRUE) {
         return false;
     }
     mcp_rpc_handle(body, len, out, out_len);
@@ -183,7 +185,7 @@ static void exec_task(void *arg)
     for (;;) {
         exec_job_t *job;
         if (xQueueReceive(s_exec_q, &job, portMAX_DELAY) == pdTRUE) {
-            if (!execute(job->body, job->len, &job->out, &job->out_len)) {
+            if (!execute(job->body, job->len, &job->out, &job->out_len, CONFIG_MCP_LOCK_WAIT_MS)) {
                 job->out = NULL;
                 job->out_len = EXEC_BUSY;
             }
@@ -236,13 +238,13 @@ static esp_err_t serve(httpd_req_t *req, bool in_worker)
         out = job.out;
         out_len = ran ? job.out_len : 0;
     } else {
-        ran = execute(body, len, &out, &out_len);
+        ran = execute(body, len, &out, &out_len, INLINE_LOCK_WAIT_MS);
     }
     mcp_free(body);
     if (!ran) {
         httpd_resp_set_hdr(req, "Retry-After", "2");
-        return send_rpc_error(req, "503 Service Unavailable", -32603,
-                              "Device busy: previous request still running");
+        return send_rpc_error(req, "503 Service Unavailable", -32000,
+                              "device busy, retry (previous request still running)");
     }
     const int64_t t_exec = esp_timer_get_time();
 
