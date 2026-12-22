@@ -4,7 +4,8 @@
 set(LWIP_SNMP_DIR "${IDF_PATH}/components/lwip/lwip/src/apps/snmp")
 set(lwip_snmp_sources
     ${LWIP_SNMP_DIR}/snmp_asn1.c
-    ${LWIP_SNMP_DIR}/snmp_core.c
+    # patched copy: no endless GETNEXT loop past the end of a MIB based at .1 (the dataset MIB)
+    ${CMAKE_CURRENT_LIST_DIR}/lwip_patched/snmp_core.c
     ${LWIP_SNMP_DIR}/snmp_mib2.c
     ${LWIP_SNMP_DIR}/snmp_mib2_icmp.c
     ${LWIP_SNMP_DIR}/snmp_mib2_ip.c
