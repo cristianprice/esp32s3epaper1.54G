@@ -13,6 +13,7 @@ import re
 import sys
 
 UPTIME = "1.3.6.1.2.1.1.3.0"
+OID_MAX = 64   # lwIP SNMP_MAX_OBJ_ID_LEN: longer OIDs cannot be served, the agent skips them
 INTS = {"int", "c32", "g32", "tt", "c64"}
 
 
@@ -108,7 +109,7 @@ def parse_walk_value(raw):
     t, v = m.group(1).strip(), m.group(2)
     if t == "STRING":
         if len(v) >= 2 and v[0] == '"' and v[-1] == '"':
-            v = v[1:-1].replace('\\"', '"')
+            v = re.sub(r'\\(["\\])', r'\1', v[1:-1])   # net-snmp escapes " and \ in quoted strings
         return ("bytes", v.encode("latin-1"))
     if t == "BITS":        # "A0 0 2": the octets, then the numbers of the bits that are set
         octs = []
@@ -189,6 +190,8 @@ def main():
         s.pop(UPTIME, None)
         w.pop(UPTIME, None)
     missing = sorted(set(s) - set(w), key=lambda o: [int(x) for x in o.split(".")])
+    too_long = [o for o in missing if len(o.split(".")) > OID_MAX]
+    missing = [o for o in missing if len(o.split(".")) <= OID_MAX]
     extra = sorted(set(w) - set(s), key=lambda o: [int(x) for x in o.split(".")])
     diff = [o for o in s if o in w and not same(s[o], w[o])]
     tol = {}
@@ -198,8 +201,9 @@ def main():
             tol[t] = tol.get(t, 0) + 1
             diff.remove(o)
     print("source %s: %d OIDs (%d lines skipped); walk: %d OIDs (%d skipped)" % (src, len(s), s_skip, len(w), w_skip))
-    print("missing %d, extra %d, different %d%s" % (len(missing), len(extra), len(diff),
-          "".join(", tolerated %s %d" % kv for kv in sorted(tol.items()))))
+    print("missing %d, extra %d, different %d%s%s" % (len(missing), len(extra), len(diff),
+          "".join(", tolerated %s %d" % kv for kv in sorted(tol.items())),
+          ", not servable (over %d sub-ids) %d" % (OID_MAX, len(too_long)) if too_long else ""))
     for o in missing[:10]:
         print("  missing", o, s[o])
     for o in extra[:10]:

@@ -15,8 +15,8 @@ out=$(api POST /api/snmp/users "{\"name\":\"dsrw\",\"auth\":\"md5\",\"priv\":\"d
 contains "add dsrw (rw, view $DS)" "$out" '"name":"dsrw"'
 
 V3RO="-v3 -l authPriv -u dsro -a SHA -A dspass1234 -x AES -X dspriv1234 -t 5 -r 2"
-snmpbulkwalk $V3RO -On -Oe -Ot -Ox -Cr25 "$D" .1 > "$OUT/$DS.v3.walk" 2>&1
-snmpbulkwalk -v2c -c "$DS" -t 5 -r 2 -On -Oe -Ot -Ox -Cr25 "$D" .1 > "$OUT/$DS.v2.walk" 2>&1
+snmpbulkwalk -m "" $V3RO -On -Oe -Ot -Ox -Cr25 "$D" .1 > "$OUT/$DS.v3.walk" 2>&1
+snmpbulkwalk -m "" -v2c -c "$DS" -t 5 -r 2 -On -Oe -Ot -Ox -Cr25 "$D" .1 > "$OUT/$DS.v2.walk" 2>&1
 grep -v '^\.1\.3\.6\.1\.2\.1\.1\.3\.0 ' "$OUT/$DS.v3.walk" > "$OUT/a"
 grep -v '^\.1\.3\.6\.1\.2\.1\.1\.3\.0 ' "$OUT/$DS.v2.walk" > "$OUT/b"
 n=$(grep -c ' = ' "$OUT/a")
@@ -33,4 +33,7 @@ contains "ro v3 user: notWritable on a dataset" "$out" 'notWritable'
 out=$(snmpget $V3RO -Oqv "$D" .1.3.6.1.2.1.1.1.0 2>&1)
 info "sysDescr via dsro: $out"
 if printf '%s' "$out" | grep -q 'Waveshare'; then fail "dsro reached the real agent"; else pass "dsro is served from $DS"; fi
+# remove the dataset users again: at most 8 v3 users, and 01 (5) + 11 (2) need the slots
+api DELETE "/api/snmp/users?name=dsro" >/dev/null
+api DELETE "/api/snmp/users?name=dsrw" >/dev/null
 summary

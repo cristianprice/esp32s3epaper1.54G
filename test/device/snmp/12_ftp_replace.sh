@@ -38,7 +38,7 @@ contains "renamed back: served again" "$(snmpget -v2c -c $N -t 3 -r 3 -Oqv "$D" 
 # REST PUT (writes <file>.upload, then remove + rename under one write-hook bracket)
 sed 's/^1.3.6.1.2.1.1.5.0|4|.*/1.3.6.1.2.1.1.5.0|4|version-3/' "$OUT/$N.snmprec" > "$OUT/$N.v3"
 code=$(curl -s -o /dev/null -w '%{http_code}' -T "$OUT/$N.v3" "http://$D:8080/api/sd/file?path=/snmp/$N.snmprec")
-[ "$code" = 200 ] && pass "REST PUT over the dataset" || fail "REST PUT: HTTP $code"
+case "$code" in 200|201) pass "REST PUT over the dataset (HTTP $code)" ;; *) fail "REST PUT: HTTP $code" ;; esac
 sleep 2
 contains "REST upload served" "$(snmpget -v2c -c $N -t 3 -r 3 -Oqv "$D" .1.3.6.1.2.1.1.5.0 2>&1)" 'version-3'
 
