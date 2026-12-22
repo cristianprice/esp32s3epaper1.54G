@@ -34,10 +34,33 @@ Built only (`pio run`, 0 warnings), host tests green; **not flashed**. One commi
 | M11 | `50aead9` | `POST /api/sim/snmp/<name>/save` runs in an HTTP async worker | `503` when both workers are busy (was: ran in httpd) |
 | L10 | `1cd8779` | index ids taken atomically | none |
 
-**Left (not SNMP-only, or not small):** H4 (internal RAM, board-wide), L7 (big stack locals),
-L8 (MIB structs to flash/PSRAM), L9 (unchecked cJSON parents), L12 (GETBULK cost, `DS_SKIP_MAX`),
-L13 (NVS writes under `sa_lock`), M13 (global overlay budget). MCP `snmp_sim_save` still runs in
-the MCP caller's task (httpd for small bodies); only the REST route moved.
+**Done later on branch `fix/snmp-leftovers`** (host tests and `pio run` only; see section 0b):
+L7, L8, L9, L12, L13, M13, MCP `snmp_sim_save` in the simulator's worker, and the trap path's
+internal-RAM allocations (fragmentation lead).
+**Left:** H4 (internal RAM, board-wide: not SNMP code); the second half of M13 (`sa_malloc_big`
+and the cJSON hooks still fall back to internal RAM when PSRAM is exhausted).
+
+### 0b. Branch `fix/snmp-leftovers` (after `e8a1b4f`): what the board must verify
+
+| Commit | What | Board check |
+|---|---|---|
+| `59eb43e` | Fragmentation lead. The `snmp_trap` worker (TCB, 9 signals, trap mutex, one UDP socket, PSRAM message buffers) is created at boot from `api_snmp_start()`; the worker drains the socket before and after each job; `sa_hash_begin` contexts in PSRAM; `snmp_sim` dataset files unbuffered (`_IONBF`), saves through a 4 KB PSRAM stdio buffer. Host trace (`make -C test/host/snmp_agent alloc`): 0 internal allocations in 20 jobs after warm-up (was 1 per job, the socket mailbox, plus 12 at the first trap) | see the fragmentation steps below |
+| `aaa1864` | MCP `snmp_sim_save` runs in the `snmp_sim` worker (stack 6 to 8 KB, PSRAM); waits at most 1.5 s, then `"state": "saving"`; `snmp_sim_info` has `saving` and `last_save` | `11_live_edit.sh` (MCP save), plus a save of the largest dataset over MCP while polling `GET /api/status` every 200 ms: no poll above 1 s; `snmp_sim` stack high-water mark in `/api/sys/memory` |
+| `bcbdd9c` | L13 NVS writes after `sa_unlock` under a new save lock; L7 blobs and big locals in PSRAM; L8 const MIB modules, `s_dev_oid`/`s_priv_base` in PSRAM `.bss`; L9 checked cJSON parents; L12 GETBULK max 50, `DS_SKIP_MAX` 16; M13 512 KB overlay budget | `01_users.sh`, `04_readonly.sh`, `09_datasets.sh`, `11_live_edit.sh`, and `snmpbulkwalk -Cr200` on a dataset (answers, at most 50 rows per response) |
+| `3a00f74` | MCP SNMP tools never answer with an empty result; submit gives a message on every error | `08_traps.sh` |
+
+**Fragmentation steps** (the open lead from PROGRESS: one trap job plus its beep left the idle
+largest internal block at 80 KB instead of 90 KB):
+1. After boot, idle: note `int_largest` and `int_free` from `GET /api/sys/memory`. The worker
+   now exists from boot (`snmp_trap` in the task list).
+2. Ten v2c traps to a receiver, with the `trap_sent` alert **off**
+   (`POST /api/audio/alerts` `{"events":{"trap_sent":false}}`): `int_largest` must stay within a few hundred bytes of step 1.
+3. The same with the alert **on**: any further drop is the audio path (codec power-up, I2S
+   channel, alert record), which this branch does not touch.
+4. A trap with dataset varbinds (opens a dataset file in the block cache): no drop either.
+
+**Socket budget:** the `snmp_trap` worker keeps one UDP socket for its lifetime (it was
+opened per job). The SNMP share of the budget stays 2 (161 netconn + the trap socket).
 
 ### 0a. Security fixes (esp32SnmpEmulator review `emu-review.md`, after `00ccf12`)
 
@@ -271,9 +294,9 @@ Before the merge, against `d1609ea`: image +165,212 B, DIRAM static +4,048 B.
 | Task | Priority | Stack | Lifetime |
 |---|---|---|---|
 | `snmp_agent` | 5 | 10 KB PSRAM | always |
-| `snmp_sim` worker | 3 | 6 KB PSRAM | always |
+| `snmp_sim` worker | 3 | 8 KB PSRAM | always (also runs MCP dataset saves) |
 | `snmp_sim_init` | 5 | 6 KB PSRAM | about 100 ms at boot |
-| `snmp_trap` (trap jobs) | 4 | 10 KB PSRAM | from the first trap request on |
+| `snmp_trap` (trap jobs) | 4 | 10 KB PSRAM | always (created at boot by `api_snmp_start`) |
 
 - Neither PSRAM-stack task writes flash or NVS:
   - `snmpEngineBoots` is written by `snmp_agent_init()` in app_main;
@@ -299,8 +322,8 @@ Before the merge, against `d1609ea`: image +165,212 B, DIRAM static +4,048 B.
 - FreeRTOS objects: agent mutexes, 3 global `snmp_sim` mutexes plus 1 per dataset seen
   (about 100 B each; up to 32), 1 hook mutex, TCBs;
 - lwIP UDP PCB and request pbufs;
-- newlib `FILE` and its buffer for each dataset file `snmp_sim` keeps open (4 by default).
-  The FATFS `FIL` itself is in PSRAM.
+- newlib `FILE` for each dataset file `snmp_sim` keeps open (4 by default); the files are
+  unbuffered, so no stdio buffer. The FATFS `FIL` itself is in PSRAM.
 
 Check `heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL)` and the stack high-water marks of
 `snmp_agent`, `snmp_sim` and the HTTP workers in `GET /api/sys/memory`:
@@ -309,7 +332,8 @@ Check `heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL)` and the stack high-
 - after `09_datasets.sh`.
 
 **Sockets:** SNMP uses one UDP netconn on 161 (a raw PCB, not a socket), plus one BSD UDP socket
-only during a `send_trap` call (jobs run one at a time in the `snmp_trap` task). The README budget already has 2 for
+that the `snmp_trap` task keeps from boot (jobs run one at a time there; direct
+`snmp_agent_send_trap` callers open their own for the call). The README budget already has 2 for
 SNMP: main's socket table after http_sim is 28 of 32 at most (measured 23), + 2 for SNMP =
 **30 of 32**. It fits.
 

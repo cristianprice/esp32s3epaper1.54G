@@ -419,7 +419,9 @@ voltage, RSSI), and the private `EPAPER154G-MIB` (`docs/EPAPER154G-MIB.txt`, ent
 configurable). Traps and informs are sent only on request (`snmp_send_trap`,
 `POST /api/snmp/trap`). Each request runs as a trap job in the agent's `snmp_trap` task: the
 call waits at most 5 s (MCP: 3 s by default, `wait_ms` 0..5000) and then answers with the job,
-which you poll; at most 4 jobs are queued or running, and one job takes at most 60 s. A job
+which you poll; at most 4 jobs are queued or running, and one job takes at most 60 s. The
+`snmp_trap` task, its job table and one UDP socket are created at boot and kept, so a job
+allocates nothing in internal RAM. A job
 that reached at least one receiver plays the `trap_sent` alert beep when it ends. v3 passwords are write-only: only keys localized to the engine ID are
 stored; changing the engine ID flags users `needs_password`. `snmpEngineBoots` counts boots.
 A v3 user name plus the engine ID may be at most 30 bytes, so with the automatic 11-byte engine
@@ -530,13 +532,17 @@ snmptable -v2c -c core-switch simstation-154g.local IF-MIB::ifTable
 | `POST /api/sim/snmp/{name}/configure` | `{"enabled","writable","live_uptime","description"}` (writes the sidecar) |
 
 MCP: `snmp_sim_list`, `snmp_sim_info`, `snmp_sim_walk`, `snmp_sim_set`, `snmp_sim_delete`,
-`snmp_sim_save`, `snmp_sim_discard`, `snmp_sim_configure`.
+`snmp_sim_save`, `snmp_sim_discard`, `snmp_sim_configure`. `snmp_sim_save` runs in the
+simulator's worker task: it answers within about 1.5 s with the dataset, or with
+`"state": "saving"`; then poll `snmp_sim_info` until `saving` is false (`last_save` gives the
+result).
 
 **Limits:** 3 MB of PSRAM for all indexes (about 27 B per OID, roughly 110k OIDs fully
 indexed; above that the index is sparse, slower, and needs a file sorted by OID); values up to
 1024 bytes, OIDs up to 64 sub-identifiers over SNMP (longer ones are skipped by GETNEXT);
 records up to 16 KB; up to 32 datasets; edits (web, MCP, SNMP SET on `writable` datasets) are
-kept in RAM until Save; only OIDs under `1.x` are reachable.
+kept in RAM until Save, at most 512 KB of edits over all datasets together (then "out of
+memory"); GETBULK answers at most 50 repetitions; only OIDs under `1.x` are reachable.
 
 **Verified on the device** (2026-12-22): `09_datasets.sh` 31/31 (the five recordings uploaded by
 FTP, indexed, bulk-walked and compared with the source: identical, except 5 winxp OIDs longer
@@ -1246,3 +1252,15 @@ when the table has no `ota_0` partition.
   errors, p99 155-350 ms, internal heap flat. Far more connections than the 24 TCP PCBs within
   one TIME_WAIT period still succeeded, so TIME_WAIT did not block new connections (the count
   of TIME_WAIT PCBs is not visible in `/api/sys/memory`); `TCP_MSL` stays at 60 s.
+- **SNMP leftovers (branch `fix/snmp-leftovers`, host-tested, not yet on the device)**:
+  - trap jobs allocate nothing in internal RAM after boot (lead for the 90 to 80 KB largest
+    block drop after one trap): the `snmp_trap` worker, its signals, the trap mutex and one
+    UDP socket are created at boot; key derivation contexts and dataset-file stdio buffers
+    moved out of internal RAM (`test/host/snmp_agent/test_alloc.c`: 0 internal allocations in
+    20 jobs after warm-up);
+  - MCP `snmp_sim_save` runs in the simulator's worker (answers `saving` after 1.5 s);
+  - audit L7, L8, L9, L12, L13, M13: NVS writes outside the agent lock, big locals and blobs in
+    PSRAM, fixed MIB modules in flash, checked JSON parents, GETBULK max 50 repetitions, a
+    512 KB budget for all dataset edits;
+  - MCP SNMP tools never answer with an empty result (the empty answer seen in an `08_traps`
+    run was a TCP connect timeout: the request never reached the device).
