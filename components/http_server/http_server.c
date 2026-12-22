@@ -12,6 +12,7 @@
 #include "freertos/queue.h"
 #include "freertos/task.h"
 #include "freertos/idf_additions.h"
+#include "json_depth.h"
 
 static const char *TAG = "http";
 
@@ -192,6 +193,11 @@ cJSON *http_recv_json(httpd_req_t *req)
     char *body;
     size_t len;
     if (http_recv_body(req, HTTP_JSON_MAX_BODY, &body, &len) != ESP_OK) {
+        return NULL;
+    }
+    if (json_too_deep(body, len, JSON_DEPTH_MAX)) {
+        http_psram_free(body);
+        http_send_error(req, "400 Bad Request", "JSON nested deeper than %d levels", JSON_DEPTH_MAX);
         return NULL;
     }
     cJSON *o = cJSON_ParseWithLength(body, len);

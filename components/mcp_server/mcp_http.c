@@ -31,6 +31,7 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "http_server.h"
+#include "json_depth.h"
 #include "sdkconfig.h"
 
 static const char *TAG = "mcp_http";
@@ -210,6 +211,13 @@ static esp_err_t serve(httpd_req_t *req, bool in_worker)
     }
     body[len] = '\0';
     const int64_t t_recv = esp_timer_get_time();
+    if (json_too_deep(body, len, JSON_DEPTH_MAX)) {
+        /* cJSON recurses per level: refuse before parsing on a small stack (httpd / mcp). */
+        mcp_free(body);
+        char msg[64];
+        snprintf(msg, sizeof(msg), "JSON nested deeper than %d levels", JSON_DEPTH_MAX);
+        return send_rpc_error(req, "400 Bad Request", -32600, msg);
+    }
 
     char *out = NULL;
     size_t out_len = 0;
