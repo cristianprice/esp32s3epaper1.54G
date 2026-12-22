@@ -34,6 +34,7 @@
 #include "http_server.h"
 #include "net_services.h"
 #include "sd_service.h"
+#include "wifi_manager.h"
 
 static const char *TAG = "audio_api";
 
@@ -669,6 +670,8 @@ static void live_task(void *arg)
         live_job_t j;
         xQueueReceive(s_live_q, &j, portMAX_DELAY);
         ESP_LOGI(TAG, "live: session %lu on fd %d", (unsigned long)j.id, j.fd);
+        wifi_manager_perf_hold(true);   // modem sleep delays a steady 25 messages/s stream
+
         int n = 0;
         uint32_t msgs = 0;
         bool replaced = false;
@@ -699,6 +702,7 @@ static void live_task(void *arg)
             audio_svc_live_close(j.id);
         }
         live_do(&j, send_failed ? LIVE_DROP : LIVE_CLOSE, NULL, 0);   // only if the socket still carries it
+        wifi_manager_perf_hold(false);
         ESP_LOGI(TAG, "live: session %lu ended after %lu messages%s", (unsigned long)j.id, (unsigned long)msgs,
                  replaced ? " (closed or replaced)" : send_failed ? " (send failed or timed out)" : "");
     }

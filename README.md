@@ -961,3 +961,8 @@ when the table has no `ota_0` partition.
   dropped (recordings start at the room's noise floor, about -60 dBFS RMS at 30 dB gain). The
   log shows the driven levels of PA_CTRL (GPIO46) and the codec rail (GPIO42) whenever the
   output or input opens and when the output closes.
+- **Phase 9: recorder card-time log; no modem sleep while listening**: at the end of each
+  recording the log gives the bytes written, the card time, the slowest write and the ring
+  peak (44.1 kHz: 457 KB/s of card time against 88 KB/s needed, slowest write 19 ms, ring
+  peak 2 of 256 KB, 0 overruns). A live-listen session holds Wi-Fi power save off
+  (`wifi_manager_perf_hold()`), as transfers do.

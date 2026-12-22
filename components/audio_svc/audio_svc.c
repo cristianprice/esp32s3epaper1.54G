@@ -20,6 +20,7 @@
 #include "esp_codec_dev_defaults.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/idf_additions.h"
 #include "freertos/queue.h"
@@ -622,12 +623,20 @@ static void job_rec(void)
         return;
     }
     int64_t last_ckpt = now_ms();
+    int64_t write_us = 0, slowest_us = 0;     // card time: the log line at the end
+    uint32_t ring_max = 0;
     int fail = AU_OK;
     for (;;) {
+        const uint32_t used = au_ring_used(&s_rec_ring);
+        ring_max = used > ring_max ? used : ring_max;
         uint32_t n = au_ring_read(&s_rec_ring, s_io_buf, IO_CHUNK);
         if (n) {
             if (!fail) {
+                const int64_t t0 = esp_timer_get_time();
                 fail = au_wavw_write(&w, s_io_buf, n);
+                const int64_t dt = esp_timer_get_time() - t0;
+                write_us += dt;
+                slowest_us = dt > slowest_us ? dt : slowest_us;
                 atomic_store(&s_rec_bytes, w.data_bytes);
                 if (fail) {
                     atomic_store(&s_rec_fail, fail);
@@ -650,6 +659,10 @@ static void job_rec(void)
     if (locked) {
         sd_file_unlock(path);
     }
+    ESP_LOGI(TAG, "recorder: %llu B written in %lld ms of card time (%.0f KB/s), slowest write %lld ms, "
+             "ring peak %lu of %d KB", (unsigned long long)w.data_bytes, write_us / 1000,
+             write_us ? (double)w.data_bytes * 1000.0 / 1024.0 / ((double)write_us / 1000.0) : 0.0,
+             slowest_us / 1000, (unsigned long)(ring_max / 1024), REC_RING_SIZE / 1024);
     audio_rec_result_t *r = &s_job_res.rec;
     snprintf(r->path, sizeof(r->path), "%s", path);
     r->duration_ms = (uint32_t)(w.data_bytes * 1000u / ((uint64_t)w.rate * 2u));
