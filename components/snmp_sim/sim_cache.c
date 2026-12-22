@@ -76,8 +76,8 @@ static FILE *file_of(sim_cache_t *c, sim_index_t *ix)
     if (c->nopen >= c->max_files) close_slot(c, 0);
     FILE *f = fopen(ix->path, "rb");
     if (!f) return NULL;
-    struct stat st;
-    if (fstat(fileno(f), &st) != 0 || (uint32_t)st.st_size != ix->file_size || (int64_t)st.st_mtime != ix->mtime) {
+    struct stat st;   /* by path: FATFS fstat() has no mtime (see sim_index_build) */
+    if (stat(ix->path, &st) != 0 || (uint32_t)st.st_size != ix->file_size || (int64_t)st.st_mtime != ix->mtime) {
         fclose(f);
         ix->stale = true; /* replaced since the index was built */
         return NULL;
