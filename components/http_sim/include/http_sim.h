@@ -45,6 +45,7 @@ typedef struct {
 // and active profile, then starts the enabled listeners. Listeners are enabled by default
 // when /sdcard/http exists; a card inserted later is picked up.
 int http_sim_start(const http_sim_init_t *init);
+// Stops both listeners (blocks on the server lock); worker tasks and timers stay.
 void http_sim_stop(void);
 // True once http_sim_start() got past the core init: the management API below may be used.
 // Before that (or after a failed start) callers must not use it.
@@ -53,6 +54,9 @@ bool http_sim_started(void);
 // ---- management API (portable core) ----
 cJSON *http_sim_status(void);                        // profile, state, listeners, counters
 cJSON *http_sim_list_profiles(void);                 // [{name, routes_json, www, tls}]
+// Makes `name` the active profile and saves the choice in NVS, so call it from a task with an
+// internal-RAM stack. HS_ERR_CONFLICT if the current profile has unsaved route edits (unless
+// force); an invalid routes.json still selects the profile (www/ only, error in the status).
 int http_sim_select_profile(const char *name, bool force, char *err, size_t n);
 cJSON *http_sim_list_routes(void);                   // {profile, dirty, conflict, routes:[...]}
 // Adds or replaces a route (a routes.json route object).
@@ -67,7 +71,7 @@ int http_sim_remove_route(int index, const char *method, const char *path, char 
 // since it was loaded, fails with HS_ERR_CONFLICT unless force.
 int http_sim_save(bool force, char *err, size_t n);
 int http_sim_discard(char *err, size_t n);           // re-reads routes.json, drops edits
-void http_sim_get_config(http_sim_config_t *out);
+void http_sim_get_config(http_sim_config_t *out);  // current listener settings
 int http_sim_configure(const http_sim_config_t *cfg, char *err, size_t n);  // saved in NVS
 cJSON *http_sim_tls_info(void);                      // source, fingerprint, expiry, SANs, error
 int http_sim_tls_regenerate(char *err, size_t n);    // new device certificate
