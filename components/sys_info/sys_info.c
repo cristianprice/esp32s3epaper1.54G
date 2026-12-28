@@ -1,3 +1,8 @@
+// Battery / power-source cache (API in sys_info.h). The "sys_info" task (PSRAM stack) measures
+// VBAT every PERIOD_MS through board_battery_mv(), keeps a 5-minute trend to guess USB power,
+// stores the result in s_batt under the s_mux spinlock and runs the low-battery and power-change
+// hooks. It also logs heap figures every 5 minutes. Without a battery (BOARD_HAS_BATTERY 0, the
+// GEEK) it only publishes a fixed "USB power, no battery" state.
 #include "sys_info.h"
 
 #include "board.h"
@@ -28,6 +33,7 @@ static const struct { int mv, pct; } LIPO[] = {
     { 3690, 10 },  { 3610, 5 },  { 3300, 0 },
 };
 
+// Linear interpolation between the neighbouring rows of LIPO (sorted by falling voltage).
 int sys_info_battery_percent(int mv)
 {
     const int n = sizeof LIPO / sizeof LIPO[0];
@@ -50,6 +56,7 @@ void sys_info_battery(sys_battery_t *out)
     portEXIT_CRITICAL(&s_mux);
 }
 
+// Average of SAMPLES ADC reads 2 ms apart; failed reads (<= 0) are skipped, -1 if all failed.
 static int measure_mv(void)
 {
     int sum = 0, n = 0;
@@ -82,6 +89,7 @@ void sys_info_on_power_change(sys_power_cb_t cb)
     s_power_reported = -1;
 }
 
+// Calls the power-change hook when the reported source differs from the last one reported.
 static void check_power(bool usb)
 {
     sys_power_cb_t cb = s_power_cb;
@@ -91,6 +99,8 @@ static void check_power(bool usb)
     }
 }
 
+// Low-battery thresholds with 3 % hysteresis. The first measurement only seeds s_low_hit, so a
+// boot on a low battery does not alert at once.
 static void check_low(const sys_battery_t *b)
 {
     int fire = 0;
@@ -153,6 +163,8 @@ static void sys_task(void *arg)
             }
             // Oldest slot once the window is full; otherwise no trend yet.
             const int old = trend_n == TREND_SLOTS ? trend[trend_head] : mv;
+            // No charger-status pin: USB power is inferred from a USB host on the Serial/JTAG
+            // port, a full and not falling voltage, or a rising voltage (charging).
             const bool host = usb_serial_jtag_is_connected();
             const bool full = mv >= USB_FULL_MV && mv >= old - 10;
             const bool charging = mv > old + CHARGE_RISE_MV;

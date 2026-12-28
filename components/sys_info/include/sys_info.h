@@ -1,5 +1,7 @@
 // System information cache: battery (and later chip, heap, RTC, RSSI).
 // A low-priority task refreshes the cache; readers never touch the ADC.
+// Boards without a battery (BOARD_HAS_BATTERY 0, the ESP32-S3-GEEK) report valid, present =
+// false, mv/percent -1 and usb = true; the low-battery hook never fires there.
 #pragma once
 
 #include <stdbool.h>
@@ -19,7 +21,9 @@ typedef struct {
     int64_t updated_us;  // esp_timer time of the measurement
 } sys_battery_t;
 
+// Starts the "sys_info" task (5 s period, PSRAM stack). Call once at boot.
 esp_err_t sys_info_start(void);
+// Copies the cached battery state. Non-blocking, any task.
 void sys_info_battery(sys_battery_t *out);
 
 // Low-battery hook: cb(20 or 10, battery) when the charge falls to or below that level on
