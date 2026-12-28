@@ -113,21 +113,36 @@ size_t au_rs_max_out(const au_rs_t *rs, size_t n_in)
     return (size_t)(((uint64_t)n_in * rs->out_rate) / rs->in_rate) + 2;
 }
 
-size_t au_rs_process(au_rs_t *rs, const int16_t *in, size_t n_in, int16_t *out)
+size_t au_rs_max_in(const au_rs_t *rs, size_t out_cap)
 {
-    if (n_in == 0) {
+    if (rs->in_rate == rs->out_rate) {
+        return out_cap;
+    }
+    if (out_cap <= 2 || rs->out_rate == 0) {
+        return 0;
+    }
+    // max_out(n) = floor(n * out / in) + 2 <= out_cap  <=>  n <= (out_cap - 2) * in / out
+    return (size_t)(((uint64_t)(out_cap - 2) * rs->in_rate) / rs->out_rate);
+}
+
+size_t au_rs_process(au_rs_t *rs, const int16_t *in, size_t n_in, int16_t *out, size_t out_cap)
+{
+    if (n_in == 0 || out_cap == 0) {
         return 0;
     }
     if (rs->in_rate == rs->out_rate) {
-        memmove(out, in, n_in * sizeof(int16_t));
+        size_t n = n_in < out_cap ? n_in : out_cap;
+        memmove(out, in, n * sizeof(int16_t));
         rs->last = in[n_in - 1];
-        return n_in;
+        return n;
     }
     size_t n_out = 0;
     const int64_t end = (int64_t)n_in << 32;
     int64_t t = rs->t;
     // Extended input: e[0] = last, e[k] = in[k-1]. Output at t = lerp(e[i], e[i+1], frac).
-    while (t < end) {
+    // out_cap is a hard bound: callers size n_in with au_rs_max_in() so it is never reached;
+    // if it is, the rest of this block's output is dropped (the phase restarts at its end).
+    while (t < end && n_out < out_cap) {
         const int64_t i = t >> 32;        // 0..n_in-1
         const uint32_t frac = (uint32_t)t;
         const int32_t a = i == 0 ? rs->last : in[i - 1];
@@ -135,7 +150,7 @@ size_t au_rs_process(au_rs_t *rs, const int16_t *in, size_t n_in, int16_t *out)
         out[n_out++] = (int16_t)(a + (((int64_t)(b - a) * frac) >> 32));
         t += (int64_t)rs->step;
     }
-    rs->t = t - end;
+    rs->t = t < end ? 0 : t - end;
     rs->last = in[n_in - 1];
     return n_out;
 }

@@ -142,8 +142,12 @@ typedef struct {
 void au_rs_init(au_rs_t *rs, uint32_t in_rate, uint32_t out_rate);
 // Upper bound of output samples for n input samples.
 size_t au_rs_max_out(const au_rs_t *rs, size_t n_in);
-// Consumes all n_in samples; out must hold au_rs_max_out(n_in). Returns samples written.
-size_t au_rs_process(au_rs_t *rs, const int16_t *in, size_t n_in, int16_t *out);
+// Largest n_in whose au_rs_max_out() fits in out_cap samples (0 if none does).
+size_t au_rs_max_in(const au_rs_t *rs, size_t out_cap);
+// Consumes all n_in samples and writes at most out_cap samples. Returns samples written.
+// Size n_in with au_rs_max_in(out_cap): if out_cap is reached early the rest of the block's
+// output is dropped rather than written past the buffer.
+size_t au_rs_process(au_rs_t *rs, const int16_t *in, size_t n_in, int16_t *out, size_t out_cap);
 
 // Volume 0..100 in 0.5 dB steps: 100 = 0 dB, 1 = -49.5 dB, 0 = mute.
 float au_volume_db(int volume);

@@ -554,7 +554,7 @@ static void test_resampler(void)
         au_rs_init(&rs, in_r, out_r);
         size_t cap = au_rs_max_out(&rs, n);
         int16_t *one = malloc(cap * 2);
-        size_t n1 = au_rs_process(&rs, in, n, one);
+        size_t n1 = au_rs_process(&rs, in, n, one, cap);
         CHECK(n1 <= cap, "cap");
         double want = (double)n * out_r / in_r;
         CHECK(fabs((double)n1 - want) <= (double)out_r / in_r + 2, "%u->%u: %zu outputs, want ~%.1f", in_r, out_r, n1, want);
@@ -567,7 +567,7 @@ static void test_resampler(void)
             if (k > n - pos) k = n - pos;
             size_t mo = au_rs_max_out(&rs, k);
             int16_t tmp[4300];
-            size_t got = au_rs_process(&rs, in + pos, k, tmp);
+            size_t got = au_rs_process(&rs, in + pos, k, tmp, sizeof(tmp) / sizeof(tmp[0]));
             CHECK(got <= mo, "chunk bound %zu > %zu", got, mo);
             memcpy(ch + n2, tmp, got * 2);
             n2 += got;
@@ -581,6 +581,17 @@ static void test_resampler(void)
         CHECK(m > 15000 && m < 16500 && off < 400, "%u->%u: 1 kHz mag %.0f, off-tone %.0f", in_r, out_r, m, off);
         free(in); free(one); free(ch);
     }
+    // out_cap is a hard bound: a block that would expand past it writes exactly out_cap samples
+    // (canary after the buffer intact), and au_rs_max_in() sizes blocks that always fit
+    au_rs_t rs;
+    au_rs_init(&rs, 1000, 16000);
+    int16_t in[1024] = { 0 }, out[108];
+    out[100] = 0x5a5a;
+    CHECKQ(au_rs_process(&rs, in, 1024, out, 100) == 100 && out[100] == 0x5a5a);
+    size_t mi = au_rs_max_in(&rs, 6920);
+    CHECK(mi > 0 && au_rs_max_out(&rs, mi) <= 6920 && au_rs_max_out(&rs, mi + 1) > 6920, "max_in %zu", mi);
+    au_rs_init(&rs, 16000, 16000);
+    CHECKQ(au_rs_max_in(&rs, 77) == 77 && au_rs_process(&rs, in, 1024, out, 100) == 100 && out[100] == 0x5a5a);
 }
 
 // Downmix, mono conversion, volume and mixer saturation, level meter.
@@ -944,6 +955,41 @@ static void test_src_rates(void)
     CHECKQ(au_src_open(&io, &s, &info) == AU_ERR_FORMAT);
 }
 
+// WAVs at low input rates resampled up to a codec rate: 1000 Hz (the lowest au_wav accepts) and
+// 2000 Hz expand x16 / x8 to 16 kHz, more than one decoded chunk fits in the resample buffer,
+// so au_src must resample a chunk in pieces (this overflowed the heap before; ASan catches it).
+// 8000 Hz is a codec rate and plays unresampled; 6000 Hz goes to 16 kHz.
+static void test_src_low_rates(void)
+{
+    const struct { uint32_t in, out; uint16_t ch; } R[] = { { 1000, 16000, 1 }, { 1000, 16000, 2 }, { 2000, 16000, 1 },
+                                                            { 6000, 16000, 2 }, { 8000, 8000, 1 }, { 8000, 8000, 2 } };
+    for (size_t i = 0; i < sizeof(R) / sizeof(R[0]); i++) {
+        wavspec_t w = { 1, 16, R[i].ch, R[i].in, 0, 0, 0, 0, 0, 0, 0 };
+        size_t frames = R[i].in * 3 + 17;   // 3 s, several full WAV chunks and a partial one
+        int16_t *exp;
+        buf_t b = build_wav(&w, frames, &exp);
+        write_file("/low.wav", b.b, b.n);
+        au_src_info_t info;
+        size_t n;
+        int err;
+        int16_t *got = decode_src("/low.wav", &info, &n, &err);
+        CHECK(err == AU_OK && got, "%u Hz: %s", R[i].in, au_err_str(err));
+        if (got) {
+            CHECK(info.in_rate == R[i].in && info.out_rate == R[i].out, "%u Hz: out rate %u", R[i].in, info.out_rate);
+            double want = (double)frames * R[i].out / R[i].in;
+            CHECK(fabs((double)n - want) <= (double)R[i].out / R[i].in + 2, "%u Hz: %zu samples, want ~%.0f", R[i].in, n, want);
+            // the first output is the first input; at the same rate every sample matches
+            CHECK(abs(got[0] - exp[0]) <= 1, "%u Hz: first sample %d vs %d", R[i].in, got[0], exp[0]);
+            if (R[i].in == R[i].out) {
+                size_t bad = 0;
+                for (size_t k = 0; k < n && k < frames; k++) bad += abs(got[k] - exp[k]) > 1;
+                CHECK(bad == 0, "%u Hz: %zu samples differ", R[i].in, bad);
+            }
+        }
+        free(got); free(exp); free(b.b);
+    }
+}
+
 // au_rec_name() clash check: does the card path exist.
 static bool exists_cb(const char *vpath, void *arg)
 {
@@ -1036,7 +1082,7 @@ int main(int argc, char **argv)
         { "wav formats", test_wav_formats }, { "wav writer round trip", test_wav_writer_roundtrip },
         { "wav corrupt + fuzz", test_wav_corrupt }, { "wav repair", test_wav_repair },
         { "resampler", test_resampler }, { "convert/volume/mixer/meter", test_convert_mix }, { "beeps", test_beeps },
-        { "source rates", test_src_rates }, { "names", test_names }, { "base64", test_b64 },
+        { "source rates", test_src_rates }, { "source low rates", test_src_low_rates }, { "names", test_names }, { "base64", test_b64 },
     };
     for (size_t i = 0; i < sizeof(T) / sizeof(T[0]); i++) {
         int before = g_fail;

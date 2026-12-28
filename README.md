@@ -887,6 +887,8 @@ The full history, one entry per feature, is in [docs/CHANGES.md](docs/CHANGES.md
   PEM-pair leak on TLS identity errors fixed; board-aware device tests and `test/device/geek/`.
   Everything verified on the GEEK (see [Boards](#boards)); the e-paper env builds identically
   but still has to be reflashed and re-checked on its board.
+- **14.4 (review fixes):** audio resampler bounded (low-rate WAVs overflowed the resample
+  buffer).
 
 ## License
 

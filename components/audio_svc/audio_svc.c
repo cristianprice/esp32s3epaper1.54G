@@ -56,6 +56,8 @@ static const char *TAG = "audio";
 #define LIVE_RING_SIZE      (32 * 1024)    // PSRAM, 51 frames = 1 s: rides out a busy server task
 #define OUT_BLOCK           256            // frames per I2S write
 #define IN_BLOCK_MAX        480            // 10 ms at 48 kHz
+// s_live_tmp: one capture block (>= 8 kHz) resampled to the live rate
+#define LIVE_TMP_SAMPLES    (IN_BLOCK_MAX * AUDIO_LIVE_RATE / 8000 + 4)
 #define IO_CHUNK            (16 * 1024)    // SD write chunk / decode chunk (bytes)
 #define CHECKPOINT_MS       2000
 #define JOB_OPEN_TIMEOUT_MS 8000           // open phase incl. save_as of a 1.5 MB buffer
@@ -1065,7 +1067,7 @@ static void pump_output(void)
 // Resamples a capture block to 16 kHz and pushes whole 20 ms frames to the live ring.
 static void live_push(const int16_t *mono, size_t n)
 {
-    size_t k = au_rs_process(&s_live_rs, mono, n, s_live_tmp);
+    size_t k = au_rs_process(&s_live_rs, mono, n, s_live_tmp, LIVE_TMP_SAMPLES);
     for (size_t i = 0; i < k; i++) {
         s_live_acc[s_live_n++] = s_live_tmp[i];
         if (s_live_n == AUDIO_LIVE_FRAME_SAMPLES) {
@@ -1844,7 +1846,7 @@ esp_err_t audio_svc_start(void)
     s_mono = au_malloc((OUT_BLOCK > IN_BLOCK_MAX ? OUT_BLOCK : IN_BLOCK_MAX) * sizeof(int16_t));
     s_beepbuf = au_malloc(OUT_BLOCK * sizeof(int16_t));
     s_in = au_malloc(IN_BLOCK_MAX * 2 * sizeof(int16_t));
-    s_live_tmp = au_malloc((IN_BLOCK_MAX * AUDIO_LIVE_RATE / 8000 + 4) * sizeof(int16_t));
+    s_live_tmp = au_malloc(LIVE_TMP_SAMPLES * sizeof(int16_t));
     s_io_buf = au_malloc(IO_CHUNK);
     s_q = xQueueCreateWithCaps(CMD_QUEUE_LEN, sizeof(cmd_t), MALLOC_CAP_SPIRAM);
     s_api_lock = xSemaphoreCreateMutex();

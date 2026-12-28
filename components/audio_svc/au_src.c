@@ -43,7 +43,7 @@ struct au_src {
     au_mp3_t *mp3;
     // decoded mono at the input rate, not yet resampled
     int16_t *mono;           // AU_MP3_MAX_FRAME_SAMPLES * 2 (also the MP3 PCM buffer)
-    size_t mono_len;
+    size_t mono_len, mono_pos;   // decoded block, and how much of it is already resampled
     // resampled, waiting for the reader
     int16_t *res;
     size_t res_len, res_pos, res_cap;
@@ -100,10 +100,9 @@ int au_src_open(au_io_t *io, au_src_t **out, au_src_info_t *info)
     }
     if (err == AU_OK) {
         s->mono = au_malloc(AU_MP3_MAX_FRAME_SAMPLES * 2 * sizeof(int16_t));
-        // worst case 8 kHz -> 48 kHz: x6 (+2)
-        // NOTE: 8 kHz is a codec rate and is not resampled; the real worst case is a WAV below
-        // 16 kHz at a non-codec rate, resampled to 16 kHz. au_wav accepts rates down to 1000 Hz
-        // (x16), which needs more than res_cap for a full WAV chunk below about 2.4 kHz.
+        // Sized for one MP3 frame or WAV chunk upsampled x6 (+2). Larger ratios (a WAV down to
+        // the 1000 Hz au_wav accepts, resampled to 16 kHz, is x16) are not a problem: a decoded
+        // block is resampled in pieces that fit (au_rs_max_in), see au_src_read().
         s->res_cap = AU_MP3_MAX_FRAME_SAMPLES * 6 + 8;
         if (WAV_CHUNK_FRAMES * 6 + 8 > s->res_cap) {
             s->res_cap = WAV_CHUNK_FRAMES * 6 + 8;
@@ -173,9 +172,11 @@ static int decode_block(au_src_t *s, size_t *got, uint32_t *rate)
     return AU_OK;
 }
 
-// Refills s->res one decoded block at a time. An MP3 whose frames change rate mid-stream
-// re-initialises the resampler (the output rate stays the one chosen at open). A decode error
-// after some samples ends the stream there instead of failing the read.
+// Refills s->res from the decoded block, in pieces whose resampled size fits res_cap (a block
+// at a low input rate expands up to x16 and is split), decoding the next block when the
+// current one is used up. An MP3 whose frames change rate mid-stream re-initialises the
+// resampler (the output rate stays the one chosen at open). A decode error after some samples
+// ends the stream there instead of failing the read.
 long au_src_read(au_src_t *s, int16_t *out, size_t max)
 {
     size_t done = 0;
@@ -190,29 +191,42 @@ long au_src_read(au_src_t *s, int16_t *out, size_t max)
             done += take;
             continue;
         }
-        if (s->eof) {
-            break;
-        }
-        size_t got;
-        uint32_t rate;
-        int err = decode_block(s, &got, &rate);
-        if (err == AU_EOF) {
-            s->eof = true;
-            break;
-        }
-        if (err < 0) {
-            if (done) {
-                s->eof = true;   // deliver what we have, end there
+        if (s->mono_pos >= s->mono_len) {
+            if (s->eof) {
                 break;
             }
-            return err;
+            size_t got;
+            uint32_t rate;
+            int err = decode_block(s, &got, &rate);
+            if (err == AU_EOF) {
+                s->eof = true;
+                break;
+            }
+            if (err < 0) {
+                if (done) {
+                    s->eof = true;   // deliver what we have, end there
+                    break;
+                }
+                return err;
+            }
+            if (rate != s->cur_in_rate && rate) {
+                s->cur_in_rate = rate;
+                au_rs_init(&s->rs, rate, s->info.out_rate);
+            }
+            s->mono_len = got;
+            s->mono_pos = 0;
         }
-        if (rate != s->cur_in_rate && rate) {
-            s->cur_in_rate = rate;
-            au_rs_init(&s->rs, rate, s->info.out_rate);
+        size_t n = s->mono_len - s->mono_pos;
+        size_t fit = au_rs_max_in(&s->rs, s->res_cap);
+        if (fit == 0) {
+            return AU_ERR_INVALID;   // cannot happen: the worst ratio (1000 Hz -> 16 kHz) still fits 432
         }
-        s->res_len = au_rs_process(&s->rs, s->mono, got, s->res);
+        if (n > fit) {
+            n = fit;
+        }
+        s->res_len = au_rs_process(&s->rs, s->mono + s->mono_pos, n, s->res, s->res_cap);
         s->res_pos = 0;
+        s->mono_pos += n;
     }
     s->samples_out += done;
     return (long)done;

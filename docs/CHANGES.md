@@ -320,3 +320,9 @@ replaced the per-phase one (phase 13).
 
   Worst case 502 KB free (combined), at least 768 KB free for single operations. E-paper: no
   budget (unlimited), 0 warnings.
+- **Phase 14.4: review fixes**:
+  - Audio resampler overflow: a WAV below about 2.4 kHz (au_wav accepts 1000 Hz) resampled to
+    16 kHz wrote past the 6920-sample resample buffer. `au_rs_process()` now takes the output
+    capacity and never writes past it, and `au_src_read()` resamples each decoded block in
+    pieces that fit (`au_rs_max_in()`). Host test `source low rates` (1000, 2000, 6000 and
+    8000 Hz WAVs; ASan reported the overflow before the fix).
