@@ -335,3 +335,5 @@ replaced the per-phase one (phase 13).
     semaphores are created once in `device_api_init()` (from `device_api_register_rest()`), one
     scan runs at a time, and a caller that arrives while a scan runs waits for it and gets the
     same results (`"shared": true`). 409 only when the Wi-Fi manager itself is busy.
+  - `wifi_manager_rssi()` took the manager mutex without checking that the manager had started
+    (NULL mutex); it now returns 0 (not connected) until `wifi_manager_start()` has run.

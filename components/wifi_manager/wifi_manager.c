@@ -821,9 +821,13 @@ esp_netif_t *wifi_manager_netif(bool sta)
     return sta ? s_sta_netif : s_ap_netif;
 }
 
+/* 0 (not connected) before wifi_manager_start() has created the mutex and started Wi-Fi. */
 int wifi_manager_rssi(void)
 {
     wifi_ap_record_t ap;
+    if (!s_started || !s_mtx) {
+        return 0;
+    }
     xSemaphoreTake(s_mtx, portMAX_DELAY);
     bool up = s_st.sta_connected;
     xSemaphoreGive(s_mtx);
