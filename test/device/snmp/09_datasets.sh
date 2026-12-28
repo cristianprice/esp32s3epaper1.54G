@@ -51,10 +51,15 @@ for f in $FILES; do
     contains "$n: REST walk of the system group" "$rest" "\"oid\":\"${first:-1.3.6.1.2.1.1.1.0}\""
 done
 
-# v2c: snmptable through a dataset
-out=$(snmptable -v2c -c linux-full-walk -Ci "$D" IF-MIB::ifTable 2>&1)
-info "$out"
-contains "snmptable ifTable of linux-full-walk" "$out" 'ifDescr\|lo\|eth'
+# v2c: snmptable through a dataset (when linux-full-walk is among FILES)
+case " $FILES " in
+*" linux-full-walk.snmprec "*)
+    out=$(snmptable -v2c -c linux-full-walk -Ci "$D" IF-MIB::ifTable 2>&1)
+    info "$out"
+    contains "snmptable ifTable of linux-full-walk" "$out" 'ifDescr\|lo\|eth'
+    ;;
+*) info "snmptable through a dataset: skipped (linux-full-walk not in FILES)" ;;
+esac
 
 # the board's own community still reaches the real MIBs; unknown communities get no answer
 out=$(snmpget $V2 "$D" sysDescr.0 2>&1)

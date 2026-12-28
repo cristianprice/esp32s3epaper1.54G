@@ -33,7 +33,10 @@ contains "ifXTable ap0" "$out" 'ap0'
 out=$(snmptable $V2 -Ci "$D" ENTITY-MIB::entPhysicalTable 2>&1)
 info "$(printf '%s' "$out" | head -25)"
 rows=$(printf '%s' "$out" | grep -cE '^ *[0-9]+ ')
-if [ "$rows" -eq 18 ] || [ "$rows" -eq 17 ]; then pass "entPhysicalTable rows: $rows (18 with a card)"; else fail "entPhysicalTable rows: $rows"; fi
+if [ "$BOARD" = geek ]; then
+    # chassis, module, CPU, radio, LCD, TF slot, (SD card), RSSI, USB-A
+    if [ "$rows" -eq 9 ] || [ "$rows" -eq 8 ]; then pass "entPhysicalTable rows: $rows (GEEK: 9 with a card)"; else fail "entPhysicalTable rows: $rows (GEEK)"; fi
+elif [ "$rows" -eq 18 ] || [ "$rows" -eq 17 ]; then pass "entPhysicalTable rows: $rows (18 with a card)"; else fail "entPhysicalTable rows: $rows"; fi
 out=$(snmptable $V2 -Ci "$D" ENTITY-MIB::entPhysicalContainsTable 2>&1)
 contains "entPhysicalContainsTable answers" "$out" 'entPhysicalChildIndex\|index'
 out=$(snmpwalk $V2 "$D" ENTITY-MIB::entAliasMappingTable 2>&1)
@@ -41,7 +44,11 @@ info "$out"
 contains "entAliasMapping radio -> ifIndex.1" "$out" 'ifIndex.1'
 out=$(snmptable $V2 -Ci "$D" ENTITY-SENSOR-MIB::entPhySensorTable 2>&1)
 info "$out"
-contains "sensor table: celsius" "$out" 'celsius'
+if [ "$BOARD" = geek ]; then
+    if printf '%s' "$out" | grep -q 'celsius\|voltsDC'; then fail "GEEK sensor table lists a sensor it does not have"; else pass "GEEK sensor table: no temperature/humidity/battery rows"; fi
+else
+    contains "sensor table: celsius" "$out" 'celsius'
+fi
 contains "sensor table: dBm" "$out" 'dBm'
 
 t=$(snmpget $V2 -Oqv "$D" ENTITY-SENSOR-MIB::entPhySensorValue.12 2>&1)

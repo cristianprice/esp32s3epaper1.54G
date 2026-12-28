@@ -461,6 +461,7 @@ class Soak:
         self.stop = threading.Event()
         self.audio_lock = threading.Lock()
         self.enabled = [j for j in JOBS if j not in a.disable]
+        self.features = {}        # /api/status board.features (firmware with board profiles)
         self.last_uptime = None
         self.unreachable = 0
         self.rest_i = 0
@@ -510,6 +511,18 @@ class Soak:
         self.last_uptime = st.get("uptime_s")
         self.rec.event("start", f"firmware {info['firmware']} uptime {info['uptime_s']} s "
                                 f"reset_reason {info['reset_reason']} jobs {','.join(self.enabled)}")
+        # Boards without some hardware (ESP32-S3-GEEK: no audio, sensors, battery): skip the jobs
+        # that need it; REST and MCP then check the "not available on this board" answers instead.
+        board = st.get("board") or {}
+        self.features = board.get("features") or {}
+        if board:
+            self.rec.event("setup", f"board {board.get('id')} ({board.get('model')}), features " +
+                           ",".join(k for k, v in self.features.items() if v))
+        if self.features.get("audio") is False:
+            gone = [j for j in ("audio", "live") if j in self.enabled]
+            self.enabled = [j for j in self.enabled if j not in ("audio", "live")]
+            if gone:
+                self.rec.event("setup", f"board has no audio: {','.join(gone)} skipped")
         need_sd = {"sd", "ftp", "image", "http", "audio"} & set(self.enabled)
         if need_sd:
             sd = self.dev.get("/api/sd")
@@ -670,10 +683,17 @@ class Soak:
         path = paths[self.rest_i % len(paths)]
         self.rest_i += 1
 
+        feature = "sensors" if path.startswith("/api/sensors") else "audio" if path.startswith("/api/audio") else None
+        missing = feature is not None and self.features.get(feature) is False
+
         def go():
             st, _, data = self.dev.request("GET", path)
             if st in (409, 503):
                 raise Busy(f"{st}")
+            if missing:
+                if st != 501 or b"not available on this board" not in data:
+                    raise Fail(f"wanted 501 not available, got {st} {data[:150]!r}")
+                return "501 not available on this board (expected)"
             if st == 404 and path in ("/api/audio", "/api/sim/http", "/api/snmp", "/api/sim/snmp"):
                 raise Skip("404")
             if st != 200:
@@ -696,7 +716,16 @@ class Soak:
                 r = self.dev.tool(name, args)
                 return f"{len(json.dumps(r))} B"
             return go
-        self.run_op("mcp", "sensor_read", call("sensor_read"))
+        if self.features.get("sensors") is False:
+            def sensor_na():
+                r = self.dev.mcp("tools/call", {"name": "sensor_read", "arguments": {}})
+                text = " ".join(c.get("text", "") for c in r.get("content", []))
+                if not r.get("isError") or "not available on this board" not in text:
+                    raise Fail(f"sensor_read on a board without sensors: {text[:150]}")
+                return "tool error: not available on this board (expected)"
+            self.run_op("mcp", "sensor_read", sensor_na)
+        else:
+            self.run_op("mcp", "sensor_read", call("sensor_read"))
         self.run_op("mcp", "display_status", call("display_status"))
         self.run_op("mcp", "sd_list", call("sd_list", {"path": "/", "limit": 50}))
 

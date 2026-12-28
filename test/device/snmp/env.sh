@@ -59,3 +59,7 @@ mcp() {
 jget() { python3 -c 'import json,sys; j=json.load(sys.stdin); print('"$1"')'; }
 
 V2="-v2c -c public -t 3 -r 1"
+# Board profile of the device (/api/status board.id): "epaper154g" (default when the firmware
+# predates board profiles) or "geek" (no SHTC3/battery: fewer ENTITY-MIB rows, RSSI sensor only).
+BOARD=$(curl -s -m 10 "http://$D:8080/api/status" | python3 -c 'import json,sys; print((json.load(sys.stdin).get("board") or {}).get("id", "epaper154g"))' 2>/dev/null)
+BOARD=${BOARD:-epaper154g}

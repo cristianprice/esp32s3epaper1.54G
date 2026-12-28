@@ -16,7 +16,11 @@ contains "authPriv SHA/DES ifTable" "$out" 'Wi-Fi station'
 out=$(snmptable $O -v3 -l authPriv -u md5aes -a MD5 -A md5pass123 -x AES -X aespass123 -Ci "$D" ENTITY-MIB::entPhysicalTable 2>&1)
 contains "authPriv MD5/AES entPhysicalTable" "$out" 'Waveshare'
 out=$(snmptable $O -v3 -l authPriv -u md5aes -a MD5 -A md5pass123 -x AES -X aespass123 -Ci "$D" ENTITY-SENSOR-MIB::entPhySensorTable 2>&1)
-contains "authPriv MD5/AES entPhySensorTable" "$out" 'celsius'
+if [ "$BOARD" = geek ]; then
+    contains "authPriv MD5/AES entPhySensorTable" "$out" 'dBm'
+else
+    contains "authPriv MD5/AES entPhySensorTable" "$out" 'celsius'
+fi
 n=$(snmpbulkwalk $O -v3 -l authPriv -u shades -a SHA -A shapass123 -x DES -X despass123 -On "$D" .1.3.6.1.2.1 2>&1 | wc -l)
 if [ "$n" -gt 100 ]; then pass "authPriv GETBULK walk of MIB-II: $n lines"; else fail "authPriv GETBULK walk: $n lines"; fi
 
