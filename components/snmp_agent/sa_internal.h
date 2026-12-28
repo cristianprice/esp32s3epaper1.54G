@@ -136,7 +136,7 @@ typedef struct {
     uint8_t eid[SNMP_AGENT_ENGINE_ID_MAX];
     uint8_t eid_len;
     uint32_t boots;
-    uint32_t time_offset_s;
+    int64_t time_offset_s;      /* 64-bit uptime (s) at which snmpEngineTime was last 0 */
     sa_user_t users[SNMP_AGENT_MAX_USERS];
     char if_alias[SNMP_AGENT_IF_COUNT][SNMP_AGENT_IF_ALIAS_MAX + 1];
     char ent_alias[SNMP_AGENT_ENT_ROWS][SNMP_AGENT_ENT_STR_MAX + 1];
@@ -241,6 +241,8 @@ int sa_trap_socket_open(void);
  * buffer between jobs. Never blocks. */
 void sa_trap_socket_drain(int sock);
 extern int sa_trap_call_max_ms;   /* wall-clock cap of one call (SNMP_AGENT_TRAP_CALL_MAX_MS; tests lower it) */
+/* RFC 3414 maximum of snmpEngineTime and snmpEngineBoots */
+#define SA_ENGINE_TIME_MAX 2147483647
 uint32_t sa_engine_time(void);
 
 /* dataset dispatcher registered by snmp_sim (sa_trap.c), or NULL */

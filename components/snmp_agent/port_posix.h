@@ -17,6 +17,7 @@ typedef struct {
     int hash_fail;         /* > 0: that many sa_hash_begin() calls fail (out of memory)... */
     int hash_fail_skip;    /* ...after this many more have succeeded */
     int kv_writes;         /* sa_kv_set() calls */
+    int out_traps;         /* sa_lwip_count_trap() calls (snmpOutTraps on the device) */
     int64_t now_us;
 } sa_fake_t;
 

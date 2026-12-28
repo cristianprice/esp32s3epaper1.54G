@@ -347,7 +347,7 @@ snmptable -v2c -c public -Ci $D IF-MIB::ifXTable       # wlan0/ap0, HC counters,
 snmptable -v2c -c public -Ci $D ENTITY-MIB::entPhysicalTable          # 18 rows with the SD card
 snmptable -v2c -c public -Ci $D ENTITY-MIB::entPhysicalContainsTable
 snmpwalk  -v2c -c public $D ENTITY-MIB::entAliasMappingTable          # 4.0 -> ifIndex.1
-snmptable -v2c -c public -Ci $D ENTITY-SENSOR-MIB::entPhySensorTable  # 12 celsius 235-style, 13 %RH, 16 3987 mV, 17 dBm
+snmptable -v2c -c public -Ci $D ENTITY-SENSOR-MIB::entPhySensorTable  # 12 celsius 235-style, 13 %RH, 16 3987 mV, 17 other(1) in dBm
 snmpbulkwalk -v2c -c public -Cr50 $D .1.3.6.1          # GETBULK across all MIBs
 snmpwalk -v2c -c public $D IP-MIB::ipAdEntIfIndex      # 1 for the station address (not lwIP's netif number)
 ```

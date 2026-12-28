@@ -59,10 +59,25 @@ static esp_err_t t_list_users(const cJSON *args, mcp_result_t *res)
     return json_or_oom(res, snmp_agent_json_users());
 }
 
+// Zeroes the passwords in the parsed arguments once the keys are derived, like the REST path
+// (snmp_api.c wipe()), so they do not linger in the PSRAM heap after the call. The argument
+// tree belongs to the MCP server and is freed right after the handler returns.
+static void wipe_passwords(const cJSON *args)
+{
+    static const char *const KEYS[] = { "auth_pass", "priv_pass" };
+    for (size_t i = 0; i < sizeof KEYS / sizeof KEYS[0]; i++) {
+        const cJSON *p = cJSON_GetObjectItemCaseSensitive(args, KEYS[i]);
+        if (cJSON_IsString(p) && p->valuestring) {
+            memset(p->valuestring, 0, strlen(p->valuestring));
+        }
+    }
+}
+
 static esp_err_t t_add_user(const cJSON *args, mcp_result_t *res)
 {
     char msg[MSG_LEN] = "";
     esp_err_t err = snmp_agent_json_add_user(args, msg, sizeof msg);
+    wipe_passwords(args);
     if (err != ESP_OK) {
         return fail(res, err, msg);
     }
@@ -73,6 +88,7 @@ static esp_err_t t_update_user(const cJSON *args, mcp_result_t *res)
 {
     char msg[MSG_LEN] = "";
     esp_err_t err = snmp_agent_json_update_user(args, msg, sizeof msg);
+    wipe_passwords(args);
     if (err != ESP_OK) {
         return fail(res, err, msg);
     }
@@ -348,7 +364,8 @@ static const mcp_tool_t TOOLS[] = {
     { "snmp_get_config",
       "SNMP agent configuration (UDP 161): versions (v1 always off), v2c read community, enterprise OID, sysObjectID, "
       "sysDescr, engine ID, sysName/sysContact/sysLocation, ifAlias of wlan0 (ifIndex 1) and ap0 (2), "
-      "entPhysicalAlias/AssetID of the 18 ENTITY-MIB rows.",
+      "entPhysicalAlias/AssetID of the ENTITY-MIB rows (entPhysicalIndex 1..18; a row of hardware this board "
+      "lacks has no name and does not exist over SNMP).",
       "{\"type\":\"object\",\"properties\":{}}", t_get_config },
     { "snmp_set_config",
       "Changes the SNMP agent configuration (partial: only the keys given). The agent is read-only over SNMP, so "

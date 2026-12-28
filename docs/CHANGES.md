@@ -337,3 +337,15 @@ replaced the per-phase one (phase 13).
     same results (`"shared": true`). 409 only when the Wi-Fi manager itself is busy.
   - `wifi_manager_rssi()` took the manager mutex without checking that the manager had started
     (NULL mutex); it now returns 0 (not connected) until `wifi_manager_start()` has run.
+  - SNMP: MCP `snmp_add_user` / `snmp_update_user` zero `auth_pass` / `priv_pass` in the parsed
+    arguments after key derivation, like the REST path. snmpOutTraps (RFC 3418: Trap PDUs
+    generated) counts once per notification and receiver: v3 engine discovery probes (Get
+    PDUs), inform retransmissions and the resends after a notInTimeWindow / unknownEngineID
+    report are no longer counted. snmpEngineTime comes from the 64-bit uptime (it wrapped with
+    the 32-bit centisecond sysUpTime after 497 days); at 2^31-1 s snmpEngineBoots is incremented
+    (RAM only) and the time restarts at 0 (RFC 3414 2.2.2), the same for traps and lwIP. The
+    Wi-Fi RSSI sensor row reports entPhySensorType other(1) with units "dBm": RFC 3433 has no
+    dBm(14) (only vendor MIBs do). `snmp_get_config` no longer claims 18 entity rows. Host
+    tests: engine time past the 497-day wrap and at the RFC maximum, snmpOutTraps for a v2c
+    inform with retries (1) and a v3 inform whose discovery fails (0), RSSI type other(1).
+    Pending: build + test on the device.

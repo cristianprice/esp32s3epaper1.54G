@@ -341,7 +341,8 @@ u32_t snmpv3_get_engine_boots(void)
 
 void snmpv3_set_engine_boots(u32_t boots)
 {
-    /* only reached when snmpEngineTime wraps (68 years); kept in RAM */
+    /* lwIP calls this when snmpEngineTime reaches its maximum; sa_engine_time() already wraps
+     * before that (68 years), so in practice unused. Kept in RAM. */
     sa_lock();
     g_sa.boots = boots;
     sa_unlock();
@@ -355,7 +356,7 @@ u32_t snmpv3_get_engine_time(void)
 void snmpv3_reset_engine_time(void)
 {
     sa_lock();
-    g_sa.time_offset_s = sa_uptime_cs() / 100;
+    g_sa.time_offset_s = sa_now_us() / 1000000;
     sa_unlock();
 }
 

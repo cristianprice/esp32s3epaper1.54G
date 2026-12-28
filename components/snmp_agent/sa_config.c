@@ -925,12 +925,29 @@ esp_err_t snmp_agent_remove_user(const char *name)
 
 /* ------------------------------------------------------------------ engine, counters */
 
-/* snmpEngineTime in seconds since boot (minus the offset lwIP sets when it resets the engine
- * time, sa_lwip.c snmpv3_reset_engine_time). */
+/* snmpEngineTime: seconds since snmpEngineBoots last changed, from the 64-bit uptime
+ * (sa_now_us(); the 32-bit centisecond sysUpTime wraps after 497 days and must not be used
+ * here). RFC 3414 2.2.2: when it would reach 2147483647, snmpEngineBoots is incremented as if
+ * the engine had rebooted and the time restarts at 0. The new boots value stays in RAM: the
+ * callers (SNMP task, trap worker) have PSRAM stacks and must not write NVS; the next boot
+ * increments the stored value as usual. Read the time before boots when both are needed. */
 uint32_t sa_engine_time(void)
 {
-    uint32_t t = sa_uptime_cs() / 100;
-    return t - g_sa.time_offset_s;
+    const int64_t up_s = sa_now_us() / 1000000;
+    sa_lock();
+    int64_t t = up_s - g_sa.time_offset_s;
+    if (t < 0) {
+        t = 0;
+    }
+    if (t >= SA_ENGINE_TIME_MAX) {
+        g_sa.time_offset_s = up_s;
+        if (g_sa.boots < SA_ENGINE_TIME_MAX) {
+            g_sa.boots++;
+        }
+        t = 0;
+    }
+    sa_unlock();
+    return (uint32_t)t;
 }
 
 void snmp_agent_get_engine(snmp_agent_engine_t *out)
@@ -941,8 +958,8 @@ void snmp_agent_get_engine(snmp_agent_engine_t *out)
     out->id_len = g_sa.eid_len;
     sa_hex(g_sa.eid, g_sa.eid_len, out->id_hex);
     out->configured = g_sa.cfg.engine_id_hex[0] != 0;
+    out->time_s = sa_engine_time();   /* first: it may increment boots (wrap) */
     out->boots = g_sa.boots;
-    out->time_s = sa_engine_time();
     out->max_msg = 1472;   /* 1500-byte Ethernet MTU minus IP and UDP headers */
     sa_unlock();
 }

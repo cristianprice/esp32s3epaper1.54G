@@ -389,7 +389,7 @@ bool sa_port_resolve(const char *host, uint32_t *ip)
 /* ------------------------------------------------------------------ lwIP stand-ins */
 
 void sa_lwip_counters(snmp_agent_counters_t *c) { (void)c; }
-void sa_lwip_count_trap(void) { }
+void sa_lwip_count_trap(void) { __atomic_fetch_add(&sa_fake.out_traps, 1, __ATOMIC_RELAXED); }
 
 /* The system group lwIP serves on the device, then our own modules. */
 bool sa_host_system_get(const uint32_t *oid, size_t len, sa_val_t *v)

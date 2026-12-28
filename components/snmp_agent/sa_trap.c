@@ -510,7 +510,8 @@ static void rate_pace(void)
     }
 }
 
-/* One datagram; a successful send counts in snmpOutTraps. */
+/* One datagram. snmpOutTraps is counted by the caller (count_notification()), not here: an
+ * engine discovery probe is a Get, not a notification. */
 static bool send_to(int sock, uint32_t ip, uint16_t port, const uint8_t *buf, size_t len)
 {
     struct sockaddr_in to;
@@ -518,11 +519,19 @@ static bool send_to(int sock, uint32_t ip, uint16_t port, const uint8_t *buf, si
     to.sin_family = AF_INET;
     to.sin_port = htons(port);
     to.sin_addr.s_addr = ip;
-    bool ok = sendto(sock, buf, len, 0, (struct sockaddr *)&to, sizeof(to)) == (int)len;
-    if (ok) {
+    return sendto(sock, buf, len, 0, (struct sockaddr *)&to, sizeof(to)) == (int)len;
+}
+
+/* snmpOutTraps (RFC 3418: "Trap PDUs which have been generated"): once per notification and
+ * receiver, at its first successful send. Inform retransmissions and the resends after a
+ * notInTimeWindow / unknownEngineID report carry the same notification and are not counted;
+ * v3 engine discovery probes never are. */
+static void count_notification(bool *counted)
+{
+    if (!*counted) {
+        *counted = true;
         sa_lwip_count_trap();
     }
-    return ok;
 }
 
 typedef bool (*match_fn)(const reply_t *, int, const void *);
@@ -756,6 +765,7 @@ static void send_one(int sock, const snmp_agent_trap_receiver_t *rc, const trap_
     }
     int64_t t0 = sa_now_us();
     int tries = rc->inform ? retries + 1 : 1;
+    bool counted = false;
     if (!rc->v3) {
         int32_t reqid = rand_id();
         size_t len = build_v2c(buf, MSG_MAX, rc->community[0] ? rc->community : "public", t, rc->inform, reqid);
@@ -770,6 +780,7 @@ static void send_one(int sock, const snmp_agent_trap_receiver_t *rc, const trap_
                 snprintf(res->error, sizeof(res->error), "sendto failed (errno %d)", errno);
                 return;
             }
+            count_notification(&counted);
             if (!rc->inform) {
                 snprintf(res->status, sizeof(res->status), "sent");
                 return;
@@ -804,8 +815,8 @@ static void send_one(int sock, const snmp_agent_trap_receiver_t *rc, const trap_
         sa_lock();   /* traps: this agent is the authoritative engine */
         memcpy(eid, g_sa.eid, g_sa.eid_len);
         elen = g_sa.eid_len;
+        etime = sa_engine_time();   /* first: it may increment boots (RFC 3414 wrap) */
         boots = g_sa.boots;
-        etime = sa_engine_time();
         sa_unlock();
     } else {
         have_eng = engine_get(ip, port, &eng);
@@ -876,6 +887,7 @@ static void send_one(int sock, const snmp_agent_trap_receiver_t *rc, const trap_
             snprintf(res->error, sizeof(res->error), "sendto failed (errno %d)", errno);
             return;
         }
+        count_notification(&counted);
         if (!rc->inform) {
             snprintf(res->status, sizeof(res->status), "sent");
             return;

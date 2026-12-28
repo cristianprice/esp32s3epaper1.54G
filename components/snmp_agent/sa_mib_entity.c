@@ -294,10 +294,11 @@ const sa_mib_module_t sa_mod_entity = {   /* flash, not DRAM (audit L8) */
 /* ------------------------------------------------------------------ entPhySensorTable */
 
 /* Sensor type, scale and status values (EntitySensorDataType, EntitySensorDataScale,
- * EntitySensorStatus of RFC 3433; ST_DBM = 14 is not in RFC 3433's type list). A value reads
- * with its scale and precision: 235 with units(9) and precision 1 = 23.5 C, 3987 with
- * milli(8) and precision 0 = 3.987 V. */
-enum { ST_CELSIUS = 8, ST_PERCENT_RH = 9, ST_VOLTS_DC = 4, ST_DBM = 14 };
+ * EntitySensorStatus of RFC 3433). RFC 3433's EntitySensorDataType ends at truthvalue(12):
+ * dBm(14) exists only in vendor MIBs (CISCO-ENTITY-SENSOR-MIB), so the RSSI row reports
+ * other(1) with entPhySensorUnitsDisplay "dBm". A value reads with its scale and precision:
+ * 235 with units(9) and precision 1 = 23.5 C, 3987 with milli(8) and precision 0 = 3.987 V. */
+enum { ST_OTHER = 1, ST_CELSIUS = 8, ST_PERCENT_RH = 9, ST_VOLTS_DC = 4 };
 enum { SC_MILLI = 8, SC_UNITS = 9 };
 enum { SS_OK = 1, SS_UNAVAILABLE = 2, SS_NONOPERATIONAL = 3 };
 
@@ -372,7 +373,7 @@ static bool sensor_table(const sa_mib_obj_t *o, uint32_t col, const uint32_t *id
     case SA_ENT_TEMP:   type = ST_CELSIUS;    scale = SC_UNITS; prec = 1; units = "C"; break;
     case SA_ENT_HUM:    type = ST_PERCENT_RH; scale = SC_UNITS; prec = 1; units = "%RH"; break;
     case SA_ENT_BATT_V: type = ST_VOLTS_DC;   scale = SC_MILLI; prec = 0; units = "V"; rate_ms = 300000; break;
-    case SA_ENT_RSSI:   type = ST_DBM;        scale = SC_UNITS; prec = 0; units = "dBm"; break;
+    case SA_ENT_RSSI:   type = ST_OTHER;      scale = SC_UNITS; prec = 0; units = "dBm"; break;
     default: return false;
     }
     int32_t value;

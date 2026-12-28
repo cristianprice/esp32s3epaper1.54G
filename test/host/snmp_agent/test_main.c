@@ -170,6 +170,40 @@ static void test_engine_id(void)
     CHECK(e.configured && !strcmp(e.id_hex, "800000000401020304"));
 }
 
+/* snmpEngineTime from the 64-bit uptime: keeps rising past the 32-bit centisecond sysUpTime
+ * wrap (497 days), and at 2^31-1 s increments snmpEngineBoots and restarts at 0 (RFC 3414
+ * 2.2.2), the same for the trap path (sa_engine_time) and lwIP (snmpv3_get_engine_time). */
+static void test_engine_time(void)
+{
+    boot();
+    snmp_agent_engine_t e;
+    snmp_agent_get_engine(&e);
+    const uint32_t boots0 = e.boots;
+    sa_fake.now_us = 1000LL * 1000000;
+    CHECK_EQ(sa_engine_time(), 1000);
+    /* 2^32 cs = 42949672.96 s: just before and after the sysUpTime wrap */
+    sa_fake.now_us = 42949672LL * 1000000;
+    CHECK_EQ(sa_engine_time(), 42949672);
+    sa_fake.now_us = 42949680LL * 1000000;
+    CHECK_EQ(sa_engine_time(), 42949680);
+    sa_fake.now_us = 100000000LL * 1000000;   /* 1157 days */
+    snmp_agent_get_engine(&e);
+    CHECK_EQ(e.time_s, 100000000);
+    CHECK_EQ(e.boots, boots0);
+    /* just below the RFC 3414 maximum, then at it: boots + 1, time restarts */
+    sa_fake.now_us = (int64_t)(SA_ENGINE_TIME_MAX - 1) * 1000000;
+    CHECK_EQ(sa_engine_time(), SA_ENGINE_TIME_MAX - 1);
+    sa_fake.now_us = (int64_t)SA_ENGINE_TIME_MAX * 1000000;
+    snmp_agent_get_engine(&e);
+    CHECK_EQ(e.time_s, 0);
+    CHECK_EQ(e.boots, boots0 + 1);
+    sa_fake.now_us += 5LL * 1000000;
+    CHECK_EQ(sa_engine_time(), 5);
+    snmp_agent_get_engine(&e);
+    CHECK_EQ(e.boots, boots0 + 1);
+    sa_fake.now_us = 0;
+}
+
 /* ------------------------------------------------------------------ configuration */
 
 /* Defaults, rejection of invalid settings, ifAlias / entity aliases, and persistence across a reboot. */
@@ -616,7 +650,8 @@ static void test_sensors(void)
     CHECK_EQ(get_int(S(4, 16)), 3987);
     CHECK_EQ(get_u(S(8, 16)), 300000);
     CHECK(!strcmp(get_str(S(6, 16)), "V"));
-    CHECK_EQ(get_int(S(1, 17)), 14);
+    CHECK_EQ(get_int(S(1, 17)), 1);     /* other(1): RFC 3433 has no dBm type */
+    CHECK(!strcmp(get_str(S(6, 17)), "dBm"));
     CHECK_EQ(get_int(S(4, 17)), -61);
     CHECK_EQ(get_int(S(5, 17)), 1);
     CHECK_EQ(get_u(S(7, 17)), 2000);
@@ -857,9 +892,25 @@ static void test_traps_local(void)
     strcpy(dead.host, "127.0.0.1");
     req.receivers = &dead;
     req.timeout_ms = 200;
+    int traps0 = sa_fake.out_traps;
     CHECK_EQ(snmp_agent_send_trap(&req, &res, NULL, err, sizeof(err)), ESP_OK);
     CHECK(!strcmp(res.status, "timeout"));
     CHECK_EQ(res.attempts, 4);
+    /* snmpOutTraps: one notification generated, its 3 retransmissions are not counted */
+    CHECK_EQ(sa_fake.out_traps - traps0, 1);
+    /* v3 inform to the closed port: only engine discovery probes go out (Get PDUs, not
+     * notifications), so snmpOutTraps does not move */
+    snmp_agent_trap_receiver_t dead3 = dead;
+    dead3.v3 = true;
+    strcpy(dead3.user, "probe");
+    strcpy(dead3.auth, "sha");
+    strcpy(dead3.auth_pass, "authpass1");
+    req.receivers = &dead3;
+    traps0 = sa_fake.out_traps;
+    CHECK_EQ(snmp_agent_send_trap(&req, &res, NULL, err, sizeof(err)), ESP_OK);
+    CHECK(!strcmp(res.status, "timeout") && strstr(res.error, "discovery"));
+    CHECK_EQ(sa_fake.out_traps - traps0, 0);
+    req.receivers = &dead;
 
     /* pacing: 25 traps go out at 10/s */
     listener_t *l2 = listener_start(0);
@@ -873,6 +924,7 @@ static void test_traps_local(void)
     req.nreceivers = 25;
     snmp_agent_counters_t c0, c1;
     snmp_agent_get_counters(&c0);
+    traps0 = sa_fake.out_traps;
     int64_t t0 = sa_now_us();
     CHECK_EQ(snmp_agent_send_trap(&req, mres, NULL, err, sizeof(err)), ESP_OK);
     int64_t dt = sa_now_us() - t0;
@@ -881,6 +933,7 @@ static void test_traps_local(void)
     CHECK(dt >= 1300000 && dt < 4000000);
     snmp_agent_get_counters(&c1);
     CHECK_EQ(c1.traps_sent - c0.traps_sent, 25);
+    CHECK_EQ(sa_fake.out_traps - traps0, 25);   /* 25 traps, one each */
     CHECK(c1.traps_paced > c0.traps_paced);
     listener_stop(l2);
     sa_fake.fake_clock = true;
@@ -1430,6 +1483,7 @@ int main(int argc, char **argv)
     test_oid_limits();
     test_key_localization();
     test_engine_id();
+    test_engine_time();
     test_config();
     test_users();
     test_key_oom();
