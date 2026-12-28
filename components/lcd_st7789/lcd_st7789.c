@@ -16,6 +16,12 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 
+// Memory: only the 7.5 KB strip buffer is internal DMA-capable RAM, the SPI DMA source; the
+// caller's frame can sit anywhere (PSRAM) because it is copied and byte-swapped strip by strip.
+// Locking: s_lock serialises lcd_show() callers (one frame at a time); s_done is given from
+// the SPI transaction-done ISR so the copy into s_strip never overwrites a strip still being
+// transmitted.
+
 static const char *TAG = "lcd";
 
 #define LCD_HOST     SPI2_HOST
@@ -27,6 +33,8 @@ static SemaphoreHandle_t s_done;      // a strip has left the DMA buffer
 static SemaphoreHandle_t s_lock;
 static uint16_t *s_strip;
 
+// Colour-transfer-done callback (ISR context, so IRAM and FromISR only): the strip buffer is
+// free again. Returns whether a higher-priority task was woken.
 static bool IRAM_ATTR on_done(esp_lcd_panel_io_handle_t io, esp_lcd_panel_io_event_data_t *e, void *ctx)
 {
     (void)io;
@@ -62,6 +70,7 @@ static esp_err_t send_rows(const uint16_t *fb, int y, int n)
     return err;
 }
 
+// Whole frame in STRIP_ROWS strips (the last one shorter: 135 = 8 x 16 + 7). NULL = black.
 static esp_err_t send_frame(const uint16_t *fb)
 {
     for (int y = 0; y < BOARD_DISP_H; y += STRIP_ROWS) {
@@ -85,6 +94,8 @@ esp_err_t lcd_show(const uint8_t *fb)
     return err;
 }
 
+// Order: backlight off, buffers, SPI bus, panel IO, ST7789 reset/init and
+// orientation, a black frame, display on, then backlight on.
 esp_err_t lcd_init(void)
 {
     if (s_panel != NULL) {

@@ -18,8 +18,11 @@ extern "C" {
 esp_err_t lcd_init(void);
 
 // Sends the whole frame. Thread-safe (one caller at a time).
-esp_err_t lcd_show(const uint8_t *fb);
+// Blocks until the last strip has been sent (about 15 ms). ESP_ERR_INVALID_STATE before
+// lcd_init(), ESP_ERR_TIMEOUT if a strip transfer does not complete within 500 ms.
+esp_err_t lcd_show(const uint8_t *fb);  // fb: BOARD_DISP_W x BOARD_DISP_H x 2 bytes
 
+// Backlight GPIO (BOARD_LCD_BL, active high); no PWM dimming.
 void lcd_backlight(bool on);
 
 #ifdef __cplusplus
