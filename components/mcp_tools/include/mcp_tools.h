@@ -6,10 +6,14 @@
 // Handlers call the same service functions as the REST API (device_api), so web and MCP
 // behave the same.
 //
-// This component registers the system, Wi-Fi, sensor, SD and display tools and sets the
-// server instructions:
+// This component registers the system, Wi-Fi, sensor, SD, display, HTTP simulator, audio and
+// SNMP tools and sets the server instructions:
 //   device_info, reboot, power_off, time_configure, wifi_status, wifi_scan, wifi_configure,
 //   wifi_forget, sensor_read, sensor_history, sensor_set_calibration (mcp_tools.c)
+//
+// Boards: tools of hardware a board lacks (power_off and sensor_* on the ESP32-S3-GEEK) are
+// registered with mcp_tools_register_array_if(..., available = false), following board_caps().
+// Handlers run in the MCP server's request task, one call at a time.
 #pragma once
 
 #include <stdbool.h>

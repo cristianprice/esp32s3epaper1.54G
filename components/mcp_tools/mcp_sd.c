@@ -1,5 +1,9 @@
-// SD card MCP tools: sd_info, sd_list, sd_read, sd_write, sd_delete, sd_mkdir, sd_move.
-// Same sd_service functions and path rules as the REST API.
+// SD card MCP tools: sd_info, sd_list, sd_read, sd_write, sd_delete, sd_mkdir, sd_move, plus
+// ftp_status and ftp_configure. Same sd_service functions and path rules as the REST API.
+// Read and write buffers are PSRAM; the whole chunk of a call is held in memory, so the per-call
+// limits below follow the board's PSRAM size (BOARD_PSRAM_SMALL on the 2 MB GEEK).
+// Note: board.h is not included directly; BOARD_PSRAM_SMALL arrives through device_api.h
+// (display_svc.h, gfx.h). An undefined macro would silently select the 8 MB limits.
 #include <stdio.h>
 #include <string.h>
 #include "device_api.h"
@@ -32,6 +36,7 @@ static const char *TAG = "mcp_sd";
 #define READ_DEFAULT (64 * 1024)
 #define LIST_DEFAULT 200
 
+// Tool error "<path>: <sd_err_str text>".
 static esp_err_t sd_fail(mcp_result_t *res, esp_err_t err, const char *path)
 {
     return mcp_result_error(res, "%s: %s", path, sd_err_str(err));
@@ -87,6 +92,8 @@ static bool looks_text(const uint8_t *p, size_t n)
     return true;
 }
 
+// Reads one window [offset, offset+length) clipped to the file size; offset is read as a double
+// so files over 2 GB can be addressed. Text is returned as is, anything else as base64.
 static esp_err_t t_sd_read(const cJSON *args, mcp_result_t *res)
 {
     const char *path = mcp_arg_str(args, "path", NULL);
@@ -162,6 +169,8 @@ static esp_err_t t_sd_read(const cJSON *args, mcp_result_t *res)
     return ESP_OK;
 }
 
+// Writes one chunk. "create" is checked with sd_stat() before the open (not atomic). Base64 is
+// decoded into a PSRAM buffer first, so the request plus its decoded data must fit in PSRAM.
 static esp_err_t t_sd_write(const cJSON *args, mcp_result_t *res)
 {
     const char *path = mcp_arg_str(args, "path", NULL);

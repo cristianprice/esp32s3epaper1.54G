@@ -1,6 +1,12 @@
 // Display MCP tools: status, set image (SD path or base64 data, with a dry-run preview),
 // get the screen as PNG, draw text and shapes, clear, status screen. Thin wrappers over
 // device_api / display_svc, like the REST routes.
+//
+// Tool handlers run in the MCP server's request task (one call at a time, see mcp_tools.h);
+// the image calls (set_image, get_image, draw, clear) block until display_svc's disp_img task
+// has finished the job. Results and the decoded base64 data are PSRAM. Per board: the D_*
+// strings below give the e-paper or LCD (GEEK) wording, sizes and colour schemas in the tool
+// descriptions.
 #include <string.h>
 #include "device_api.h"
 #include "esp_heap_caps.h"
@@ -40,6 +46,7 @@ static const char *TAG = "mcp_display";
 #endif
 
 
+// display_result_t is large (paths, message, PNG pointer): allocated in PSRAM, not on the stack.
 static display_result_t *new_result(void)
 {
     return heap_caps_calloc(1, sizeof(display_result_t), MALLOC_CAP_SPIRAM);
@@ -93,6 +100,8 @@ static esp_err_t t_display_status(const cJSON *args, mcp_result_t *res)
     return ESP_OK;
 }
 
+// Exactly one of path / data. data is base64 (a "data:...;base64," URL prefix is skipped) and
+// is decoded into a PSRAM buffer of slen / 4 * 3 + 3 bytes, enough for any valid input.
 static esp_err_t t_display_set_image(const cJSON *args, mcp_result_t *res)
 {
     const char *path = mcp_arg_str(args, "path", NULL);
@@ -182,6 +191,7 @@ static esp_err_t t_display_clear(const cJSON *args, mcp_result_t *res)
     return finish(res, display_svc_clear(c, r), r, false, "");
 }
 
+// on defaults to true when absent or not a boolean.
 static esp_err_t t_display_show_status(const cJSON *args, mcp_result_t *res)
 {
     const cJSON *on = cJSON_GetObjectItem(args, "on");
@@ -195,6 +205,7 @@ static esp_err_t t_display_show_status(const cJSON *args, mcp_result_t *res)
     return ESP_OK;
 }
 
+// JSON schema properties of the image options of display_set_image: rotate, fit, dither.
 #define OPTS_SCHEMA                                                                                              \
     "\"rotate\":{\"type\":\"integer\",\"enum\":[0,90,180,270],\"default\":0,\"description\":\"clockwise, before fitting\"}," \
     "\"fit\":{\"type\":\"string\",\"enum\":[\"fit\",\"fill\",\"stretch\"],\"default\":\"fit\","                   \
@@ -202,6 +213,7 @@ static esp_err_t t_display_show_status(const cJSON *args, mcp_result_t *res)
     "\"dither\":{\"type\":\"string\",\"enum\":[\"floyd-steinberg\",\"none\"],\"default\":\"floyd-steinberg\","     \
     "\"description\":\"" D_DITHER_DESC "\"}"
 
+// Tool table: name, description (board wording from the D_* macros), input JSON schema, handler.
 static const mcp_tool_t TOOLS[] = {
     { "display_status",
       D_PANEL " state: shown screen (image or status), current image (SD path, rotate/fit/dither, source format "

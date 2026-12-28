@@ -1,4 +1,6 @@
-// Core MCP tools: system, Wi-Fi, sensors. Thin wrappers over device_api.
+// Core MCP tools: system, Wi-Fi, sensors. Thin wrappers over device_api, which also produces the
+// error texts (msg buffers of MSG_LEN). Also the shared registration helpers, including the
+// "not available on this board" wrapper used for missing hardware (board_caps()).
 #include "mcp_tools.h"
 
 #include <string.h>
@@ -63,6 +65,7 @@ esp_err_t mcp_tools_register_array_if(const mcp_tool_t *tools, size_t count, boo
     return first;
 }
 
+// Hands a device_api JSON object to the result (which takes ownership); NULL means out of memory.
 static esp_err_t json_or_oom(mcp_result_t *res, cJSON *o)
 {
     if (o == NULL) {
@@ -195,6 +198,8 @@ static esp_err_t t_sensor_history(const cJSON *args, mcp_result_t *res)
     return json_or_oom(res, api_sensor_history_json((uint32_t)minutes, (uint32_t)points));
 }
 
+// Either offset may be omitted: the missing one keeps its current value (read back from
+// api_sensors_json()).
 static esp_err_t t_sensor_set_calibration(const cJSON *args, mcp_result_t *res)
 {
     const cJSON *t = cJSON_GetObjectItem(args, "temp_offset_c");
@@ -214,6 +219,7 @@ static esp_err_t t_sensor_set_calibration(const cJSON *args, mcp_result_t *res)
     return json_or_oom(res, api_sensors_json());
 }
 
+// Registered through mcp_tools_register_array_if(): only usable when board_caps()->power_off.
 static const mcp_tool_t POWER_TOOLS[] = {
     { "power_off",
       "Powers the device off like a 3 s PWR press: draws a 'Powered off' page (about 21 s), then releases "
@@ -260,6 +266,7 @@ static const mcp_tool_t TOOLS[] = {
       t_wifi_forget },
 };
 
+// Registered through mcp_tools_register_array_if(): only usable when board_caps()->sensors.
 static const mcp_tool_t SENSOR_TOOLS[] = {
     { "sensor_read",
       "Current SHTC3 temperature (degC) and relative humidity (%), calibrated, with age in seconds.",
@@ -280,6 +287,8 @@ static const mcp_tool_t SENSOR_TOOLS[] = {
       t_sensor_set_calibration },
 };
 
+// The instructions text is chosen at compile time by display type (BOARD_DISPLAY_EPD: e-paper
+// board, else the GEEK LCD board).
 esp_err_t mcp_tools_register_core(void)
 {
     mcp_server_set_instructions(

@@ -1,6 +1,10 @@
 // Audio MCP tools: thin wrappers over audio_svc and the JSON of audio_api.c, so MCP and REST
 // behave the same. Handlers run in the http_server or mcp task (internal stacks), so the
-// blocking audio_svc calls (bounded by AUDIO_CMD_TIMEOUT_MS) are fine here.
+// blocking audio_svc calls (bounded by AUDIO_CMD_TIMEOUT_MS) are fine here. Temporary
+// audio_state_t / audio_rec_result_t copies (~0.7 KB) go to PSRAM to keep those stacks small.
+//
+// Per board: on boards without audio the tools are registered as not available
+// (mcp_tools_register_array_if), so these handlers never run there.
 #include <string.h>
 #include "audio_api.h"
 #include "audio_svc.h"
@@ -14,6 +18,9 @@ static const char *TAG = "mcp_audio";
 
 #define MSG_LEN 192
 
+// Turns an audio_svc error into an MCP tool error: busy names the current mode and hints at
+// force, other errors add the service's last_error when there is one. Returns ESP_OK because
+// the tool call itself was handled.
 static esp_err_t audio_fail(mcp_result_t *res, esp_err_t err, const char *what)
 {
     audio_state_t *s = heap_caps_malloc(sizeof(*s), MALLOC_CAP_SPIRAM);
@@ -32,6 +39,7 @@ static esp_err_t audio_fail(mcp_result_t *res, esp_err_t err, const char *what)
     return ESP_OK;
 }
 
+// Tool result = the same state JSON as GET /api/audio.
 static esp_err_t state_result(mcp_result_t *res)
 {
     cJSON *o = api_audio_state_json();
@@ -96,6 +104,7 @@ static esp_err_t t_record_stop(const cJSON *args, mcp_result_t *res)
     return err == ESP_OK ? ESP_OK : audio_fail(res, err, "audio_record_stop (nothing is being recorded?)");
 }
 
+// Exactly one of path (SD file) or data (base64, decoded into PSRAM by audio_svc) is required.
 static esp_err_t t_play(const cJSON *args, mcp_result_t *res)
 {
     const char *path = mcp_arg_str(args, "path", NULL);
@@ -204,6 +213,7 @@ static esp_err_t t_beep(const cJSON *args, mcp_result_t *res)
     return ESP_OK;
 }
 
+// With neither events nor beep_level_db it only reports the current settings.
 static esp_err_t t_set_alerts(const cJSON *args, mcp_result_t *res)
 {
     char msg[MSG_LEN];
@@ -218,6 +228,7 @@ static esp_err_t t_set_alerts(const cJSON *args, mcp_result_t *res)
 #define FORCE_PROP "\"force\":{\"type\":\"boolean\",\"default\":false,\"description\":\"stop a running recording or playback first\"}"
 #define NO_ARGS    "{\"type\":\"object\",\"properties\":{}}"
 
+// Tool table: name, description shown to the MCP client, JSON input schema, handler.
 static const mcp_tool_t AUDIO_TOOLS[] = {
     { "audio_status",
       "Audio state: mode (idle, recording, monitoring, playing, paused), path, format, rate, elapsed_ms, "

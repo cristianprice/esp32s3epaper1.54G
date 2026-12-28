@@ -1,6 +1,11 @@
 // SNMP MCP tools: the real agent (configuration, v3 users, engine, traps) and the SNMP
 // simulation (datasets on /sdcard/snmp). Thin wrappers over snmp_agent_json.h and device_api's
 // snmp_api.h, the same functions the REST routes use.
+//
+// The handlers run in the MCP request task (the 8080 server task for small bodies), so nothing
+// here may block for long: trap sends and dataset saves are handed to their own worker tasks
+// and only waited for a bounded time. User add/update derive keys (about 1 s) in this task,
+// which has an internal stack because it saves to NVS. The tools are the same on every board.
 #include <stdio.h>
 #include <string.h>
 #include "esp_log.h"
@@ -14,6 +19,7 @@ static const char *TAG = "mcp_snmp";
 
 #define MSG_LEN 192
 
+// Result from a new cJSON tree (taken over), or an "out of memory" tool error for NULL.
 static esp_err_t json_or_oom(mcp_result_t *res, cJSON *o)
 {
     if (o == NULL) {
@@ -23,6 +29,7 @@ static esp_err_t json_or_oom(mcp_result_t *res, cJSON *o)
     return ESP_OK;
 }
 
+// Tool error with the API's message, or the esp_err_t name when there is none.
 static esp_err_t fail(mcp_result_t *res, esp_err_t err, const char *msg)
 {
     return mcp_result_error(res, "%s", msg && msg[0] ? msg : esp_err_to_name(err));
@@ -137,6 +144,8 @@ static esp_err_t t_trap_status(const cJSON *args, mcp_result_t *res)
 
 // ---- simulation ----
 
+// After a dataset edit: the error message, or the dataset's current info ("done" if that
+// cannot be built).
 static esp_err_t sim_done(mcp_result_t *res, int err, const char *name, const char *msg)
 {
     if (err != 0) {
@@ -152,6 +161,7 @@ static esp_err_t sim_done(mcp_result_t *res, int err, const char *name, const ch
     return ESP_OK;
 }
 
+// The "name" argument; when missing, the tool error is already set and NULL is returned.
 static const char *need_name(const cJSON *args, mcp_result_t *res)
 {
     const char *name = mcp_arg_str(args, "name", NULL);
@@ -278,6 +288,7 @@ static esp_err_t t_sim_configure(const cJSON *args, mcp_result_t *res)
 }
 
 // ---- registry ----
+// Input schemas are JSON text built from the string macros below (shared by several tools).
 
 #define CONFIG_PROPS                                                                                              \
     "\"versions\":{\"type\":\"object\",\"properties\":{\"v2c\":{\"type\":\"boolean\"},\"v3\":{\"type\":\"boolean\"}},"   \

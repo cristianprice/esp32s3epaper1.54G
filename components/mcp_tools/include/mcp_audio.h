@@ -10,6 +10,9 @@
 extern "C" {
 #endif
 
+// Registers the audio tools with the MCP server (call once at start, after audio_svc_start()).
+// On boards without audio (board_caps()->audio false, the GEEK) the tools are still listed,
+// marked not available, and every call answers a tool error. Returns the registration result.
 esp_err_t mcp_tools_register_audio(void);
 
 #ifdef __cplusplus

@@ -4,6 +4,8 @@
 #include "device_api.h"
 #include "mcp_tools.h"
 
+// api_http_sim() answers an HTTP status like the REST route: 200 gives the JSON result, any
+// other status a tool error carrying its message.
 static esp_err_t run(const char *op, const cJSON *args, mcp_result_t *res)
 {
     char err[200];
