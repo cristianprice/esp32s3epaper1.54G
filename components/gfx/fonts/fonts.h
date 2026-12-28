@@ -53,6 +53,8 @@
 #include <stdint.h>
 // #include <avr/pgmspace.h>
 //ASCII
+// sFONT table layout: 95 glyphs for ' '..'~', each Height rows of (Width + 7) / 8 bytes,
+// MSB = leftmost pixel (see gfx_char() in gfx.c). The GB2312 types below are unused here.
 typedef struct _tFont
 {    
   const uint8_t *table;

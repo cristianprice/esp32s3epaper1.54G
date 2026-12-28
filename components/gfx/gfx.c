@@ -1,3 +1,9 @@
+// Drawing primitives, bitmap text and colour names for the board's frame buffer (format: see
+// gfx.h). The pixel layer below depends on the display type: on the e-paper board it forwards
+// to the epd_1in54g 2-bit buffer helpers, on the GEEK (BOARD_DISPLAY_LCD) it writes RGB565
+// words. The colour names also differ (GFX_COLOR_FULL: extra names and #rrggbb on RGB565).
+// The drawing and text code is built on gfx_pixel() / gfx_fill_rect(), so it is shared.
+// Pure functions on a caller-owned buffer: no locking, no allocation.
 #include "gfx.h"
 
 #include <stdio.h>
@@ -46,6 +52,7 @@ gfx_color_t gfx_get_pixel(const uint8_t *fb, int x, int y)
     return 0;
 }
 
+// Clips the rectangle to the frame once, then fills row by row (faster than gfx_pixel()).
 void gfx_fill_rect(uint8_t *fb, int x, int y, int w, int h, gfx_color_t c)
 {
     if (x < 0) {
@@ -82,6 +89,8 @@ void gfx_fill(uint8_t *fb, gfx_color_t c)
 
 // ---- colour names ----
 
+// Name table used both ways (parse and name). On the e-paper board only the four panel colours
+// exist; the extra names are compiled in on RGB565 boards only.
 static const struct {
     const char *name;
     gfx_color_t c;
@@ -117,6 +126,8 @@ bool gfx_parse_color(const char *s, gfx_color_t *out)
     return false;
 }
 
+// Unnamed RGB565 values are expanded back to 8 bits per channel by bit replication (the top
+// bits repeated into the low bits), so 0x1F / 0x3F map to 0xFF.
 const char *gfx_color_name(gfx_color_t c, char *buf, size_t len)
 {
     for (size_t i = 0; i < sizeof COLORS / sizeof COLORS[0]; i++) {
@@ -151,6 +162,7 @@ void gfx_vline(uint8_t *fb, int x, int y, int h, gfx_color_t c)
     }
 }
 
+// Bresenham line (integer error term, all octants), both end points included.
 void gfx_line(uint8_t *fb, int x0, int y0, int x1, int y1, gfx_color_t c)
 {
     const int dx = abs(x1 - x0), sx = x0 < x1 ? 1 : -1;
@@ -185,6 +197,8 @@ void gfx_rect(uint8_t *fb, int x, int y, int w, int h, gfx_color_t c)
 }
 
 
+// Glyph bitmap: Height rows of (Width + 7) / 8 bytes, MSB = leftmost pixel; glyph 0 is ' '.
+// Characters outside printable ASCII are drawn as '?'.
 int gfx_char(uint8_t *fb, int x, int y, char ch, const sFONT *font, gfx_color_t fg, int bg)
 {
     if (ch < ' ' || ch > '~') {
@@ -237,6 +251,7 @@ static const uint8_t GLYPH_PLUG[7] = {
     0x08, // ...#...
 };
 
+// Draws a 7x7 bitmap, each set dot as a k x k block.
 static void blit7(uint8_t *fb, int x, int y, const uint8_t rows[7], int k, gfx_color_t c)
 {
     for (int r = 0; r < 7; r++) {
@@ -252,6 +267,8 @@ static void blit7(uint8_t *fb, int x, int y, const uint8_t rows[7], int k, gfx_c
     }
 }
 
+// WIFI_OFF is the Wi-Fi glyph with a k-pixel-thick diagonal stroke from bottom-left to
+// top-right.
 void gfx_glyph_scaled(uint8_t *fb, int x, int y, gfx_glyph_t g, int k, gfx_color_t c)
 {
     if (k < 1) {

@@ -60,9 +60,11 @@ typedef enum {
 
 #define GFX_GLYPH_SIZE 7
 
+// None of these lock or allocate: the caller owns the frame buffer and serialises access to
+// it. fb must be GFX_FB_BYTES long.
 // Frame buffer helpers (clipped to GFX_W x GFX_H).
 void gfx_pixel(uint8_t *fb, int x, int y, gfx_color_t c);
-gfx_color_t gfx_get_pixel(const uint8_t *fb, int x, int y);
+gfx_color_t gfx_get_pixel(const uint8_t *fb, int x, int y);  // 0 outside the frame on RGB565
 void gfx_fill(uint8_t *fb, gfx_color_t c);
 void gfx_hline(uint8_t *fb, int x, int y, int w, gfx_color_t c);
 void gfx_vline(uint8_t *fb, int x, int y, int h, gfx_color_t c);
@@ -74,7 +76,7 @@ void gfx_fill_rect(uint8_t *fb, int x, int y, int w, int h, gfx_color_t c);
 // or GFX_TRANSPARENT. Returns the x just after the last character. No wrapping.
 int gfx_char(uint8_t *fb, int x, int y, char ch, const sFONT *font, gfx_color_t fg, int bg);
 int gfx_text(uint8_t *fb, int x, int y, const char *s, const sFONT *font, gfx_color_t fg, int bg);
-int gfx_text_width(const char *s, const sFONT *font);
+int gfx_text_width(const char *s, const sFONT *font);  // fixed-width fonts: strlen x Width
 
 // 7x7 glyphs, top-left at (x, y), each dot drawn as a scale x scale block (scale >= 1).
 void gfx_glyph(uint8_t *fb, int x, int y, gfx_glyph_t g, gfx_color_t c);
