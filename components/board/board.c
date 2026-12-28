@@ -1,3 +1,15 @@
+// Board support shared by every profile: capability table, shared PSRAM budget, power pins,
+// shutdown hooks, battery ADC, the shared I2C bus and button polling.
+//
+// Per-board differences come only from the BOARD_* macros of the selected board.h:
+// - epaper154g: battery latch, switched e-paper and audio rails, VBAT ADC, I2C bus (RTC, SHTC3,
+//   codec), BOOT and PWR buttons, no PSRAM budget (BOARD_PSRAM_SHARED_BUDGET 0).
+// - geek: none of the power pins, no battery, no I2C devices, BOOT button only, and an 820 KB
+//   shared PSRAM budget for its 2 MB of PSRAM.
+//
+// Locking: the PSRAM budget and the hook table use spinlocks (portMUX), so they may be called
+// from any task. The buttons are polled from an esp_timer callback (esp_timer task).
+
 #include "board.h"
 
 #include "esp_adc/adc_cali.h"
@@ -9,6 +21,7 @@
 
 static const char *TAG = "board";
 
+// Static capability table built from the profile macros; never changes at run time.
 const board_caps_t *board_caps(void)
 {
     static const board_caps_t caps = {
@@ -36,6 +49,8 @@ const board_caps_t *board_caps(void)
 static portMUX_TYPE s_psram_mux = portMUX_INITIALIZER_UNLOCKED;
 static size_t s_psram_used;
 
+// Reserve bytes of the shared budget; fails (never waits) when the reservation would exceed
+// BOARD_PSRAM_SHARED_BUDGET. Callers decide whether to retry (image jobs) or answer 503 (MCP).
 bool board_psram_take(size_t bytes)
 {
     bool ok = true;
@@ -49,6 +64,7 @@ bool board_psram_take(size_t bytes)
     return ok;
 }
 
+// Return a reservation; clamps at 0 so an unbalanced give cannot wrap the counter.
 void board_psram_give(size_t bytes)
 {
     portENTER_CRITICAL(&s_psram_mux);
@@ -87,9 +103,12 @@ void board_power_init(void)
     board_audio_power(false);
 }
 
+// Both rails are switched by active-low enables (low = powered).
 void board_epd_power(bool on)   { gpio_set_level(BOARD_EPD_PWR, on ? 0 : 1); }
 void board_audio_power(bool on) { gpio_set_level(BOARD_AUDIO_PWR, on ? 0 : 1); }
 
+// Rails off, latch low, then hold all three pads so the levels stay put, also through deep
+// sleep (board_power_init() releases the holds on the next boot).
 void board_power_release(void)
 {
     board_epd_power(false);
@@ -139,6 +158,8 @@ esp_err_t board_shutdown_register(const char *name, board_shutdown_fn_t fn, void
     return err;
 }
 
+// The once-flag and count are read under the lock; the hooks themselves run outside it,
+// because they may block (spinlocks must not be held across blocking calls).
 void board_shutdown_run(void)
 {
     portENTER_CRITICAL(&s_hook_mux);
@@ -156,6 +177,8 @@ void board_shutdown_run(void)
 }
 
 #if BOARD_HAS_BATTERY
+// Lazily creates the ADC1 one-shot unit and a curve-fitting calibration on the first call,
+// then returns the calibrated reading scaled by the board's resistor divider.
 int board_battery_mv(void)
 {
     static adc_oneshot_unit_handle_t adc;
@@ -192,6 +215,8 @@ int board_battery_mv(void)
 // ---- I2C ----
 #if BOARD_HAS_I2C
 
+// I2C0 master bus, created once by board_i2c_init() (idempotent); devices are added by their
+// drivers.
 static i2c_master_bus_handle_t s_i2c;
 
 esp_err_t board_i2c_init(void)
@@ -228,6 +253,8 @@ i2c_master_bus_handle_t board_i2c_bus(void)
 
 // ---- Buttons ----
 
+// Polling every 20 ms debounces the buttons without interrupts: a press must last at least
+// BTN_SHORT_MIN to count, BTN_LONG_MS of holding sends the long event once.
 #define BTN_POLL_MS   20
 #define BTN_SHORT_MIN 50
 #define BTN_LONG_MS   3000
@@ -250,11 +277,14 @@ static btn_state_t s_btn[] = { { .pin = BOARD_BTN_BOOT } };
 #define BTN_COUNT ((int)(sizeof s_btn / sizeof s_btn[0]))
 static board_btn_cb_t s_btn_cb;
 
+// Instant level read (active low), no debouncing.
 bool board_button_held(gpio_num_t button)
 {
     return gpio_get_level(button) == 0;
 }
 
+// esp_timer callback: per button, wait until it is seen released once (armed), then track
+// press time and emit SHORT on release or LONG once while still held.
 static void btn_poll(void *arg)
 {
     (void)arg;
@@ -286,6 +316,8 @@ static void btn_poll(void *arg)
     }
 }
 
+// Configures the button pins as inputs with pull-ups and starts the periodic poll timer.
+// Only one callback is supported: a second call returns ESP_ERR_INVALID_STATE.
 esp_err_t board_buttons_start(board_btn_cb_t cb)
 {
     if (s_btn_cb != NULL) {

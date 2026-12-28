@@ -37,12 +37,14 @@ typedef struct {
     const char *sd_bus;         // "sdmmc-1bit", "spi"
 } board_caps_t;
 
+// Returns the static capability table of this build's profile (never NULL, any task).
 const board_caps_t *board_caps(void);
 
 // Shared PSRAM budget (BOARD_PSRAM_SHARED_BUDGET bytes; 0 = unlimited, every take succeeds) for
 // the big transient PSRAM users: image jobs and large MCP requests. take() never blocks.
 bool board_psram_take(size_t bytes);
 void board_psram_give(size_t bytes);
+// Bytes currently reserved (for status pages).
 size_t board_psram_in_use(void);
 
 // Configures the power-control pins (e-paper board: latches battery power on and leaves the
@@ -50,9 +52,11 @@ size_t board_psram_in_use(void);
 // previous deep sleep first (see board_power_release()).
 void board_power_init(void);
 #if BOARD_DISPLAY_EPD
+// Switch the e-paper panel rail.
 void board_epd_power(bool on);
 #endif
 #if BOARD_HAS_AUDIO
+// Switch the codec / speaker amplifier rail.
 void board_audio_power(bool on);
 #endif
 
