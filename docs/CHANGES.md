@@ -357,3 +357,6 @@ replaced the per-phase one (phase 13).
     `BOARD_IMG_MAX_FILE_BYTES`: 144 KB on the GEEK, 1536 KB on the e-paper board). The board
     JSON has `display.refresh_s`; the web app's SD and Screen toasts use it instead of "~20 s".
     Pending: build + test on the device.
+  - `lcd_init()` (ST7789, GEEK) releases everything it created on a failure (panel, panel IO,
+    SPI bus, semaphores, DMA strip) and publishes the panel handle only on success, so a later
+    call starts clean. Pending: build + test on the device.

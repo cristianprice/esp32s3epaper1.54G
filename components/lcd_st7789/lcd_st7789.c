@@ -51,7 +51,7 @@ void lcd_backlight(bool on)
 }
 
 // Rows y..y+n-1 from `fb` (CPU-order RGB565, or NULL = black).
-static esp_err_t send_rows(const uint16_t *fb, int y, int n)
+static esp_err_t send_rows(esp_lcd_panel_handle_t panel, const uint16_t *fb, int y, int n)
 {
     const int px = BOARD_DISP_W * n;
     if (fb) {
@@ -63,7 +63,7 @@ static esp_err_t send_rows(const uint16_t *fb, int y, int n)
     } else {
         memset(s_strip, 0, (size_t)px * 2);
     }
-    esp_err_t err = esp_lcd_panel_draw_bitmap(s_panel, 0, y, BOARD_DISP_W, y + n, s_strip);
+    esp_err_t err = esp_lcd_panel_draw_bitmap(panel, 0, y, BOARD_DISP_W, y + n, s_strip);
     if (err == ESP_OK && xSemaphoreTake(s_done, pdMS_TO_TICKS(500)) != pdTRUE) {
         err = ESP_ERR_TIMEOUT;
     }
@@ -71,11 +71,11 @@ static esp_err_t send_rows(const uint16_t *fb, int y, int n)
 }
 
 // Whole frame in STRIP_ROWS strips (the last one shorter: 135 = 8 x 16 + 7). NULL = black.
-static esp_err_t send_frame(const uint16_t *fb)
+static esp_err_t send_frame(esp_lcd_panel_handle_t panel, const uint16_t *fb)
 {
     for (int y = 0; y < BOARD_DISP_H; y += STRIP_ROWS) {
         const int n = y + STRIP_ROWS > BOARD_DISP_H ? BOARD_DISP_H - y : STRIP_ROWS;
-        const esp_err_t err = send_rows(fb, y, n);
+        const esp_err_t err = send_rows(panel, fb, y, n);
         if (err != ESP_OK) {
             return err;
         }
@@ -89,13 +89,40 @@ esp_err_t lcd_show(const uint8_t *fb)
         return ESP_ERR_INVALID_STATE;
     }
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    const esp_err_t err = send_frame((const uint16_t *)fb);
+    const esp_err_t err = send_frame(s_panel, (const uint16_t *)fb);
     xSemaphoreGive(s_lock);
     return err;
 }
 
+// Undoes a partial lcd_init() in reverse order, so that a later call can start again from a
+// clean state (the SPI bus freed, no stale handles or semaphores).
+static void lcd_cleanup(esp_lcd_panel_handle_t panel, esp_lcd_panel_io_handle_t io, bool bus)
+{
+    if (panel) {
+        esp_lcd_panel_del(panel);
+    }
+    if (io) {
+        esp_lcd_panel_io_del(io);
+    }
+    if (bus) {
+        spi_bus_free(LCD_HOST);
+    }
+    if (s_lock) {
+        vSemaphoreDelete(s_lock);
+        s_lock = NULL;
+    }
+    if (s_done) {
+        vSemaphoreDelete(s_done);
+        s_done = NULL;
+    }
+    heap_caps_free(s_strip);
+    s_strip = NULL;
+}
+
 // Order: backlight off, buffers, SPI bus, panel IO, ST7789 reset/init and
-// orientation, a black frame, display on, then backlight on.
+// orientation, a black frame, display on, then backlight on. s_panel is published only when
+// everything succeeded (lcd_show() refuses until then); any failure releases what was
+// created, so lcd_init() may simply be called again.
 esp_err_t lcd_init(void)
 {
     if (s_panel != NULL) {
@@ -105,46 +132,55 @@ esp_err_t lcd_init(void)
     gpio_config(&bl);
     lcd_backlight(false);
 
+    esp_lcd_panel_handle_t panel = NULL;
+    esp_lcd_panel_io_handle_t io = NULL;
+    bool bus_ok = false;
     s_strip = heap_caps_malloc(STRIP_PX * sizeof(uint16_t), MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
     s_done = xSemaphoreCreateBinary();
     s_lock = xSemaphoreCreateMutex();
-    if (s_strip == NULL || s_done == NULL || s_lock == NULL) {
-        return ESP_ERR_NO_MEM;
+    esp_err_t err = s_strip && s_done && s_lock ? ESP_OK : ESP_ERR_NO_MEM;
+    if (err == ESP_OK) {
+        const spi_bus_config_t bus = {
+            .mosi_io_num = BOARD_LCD_MOSI, .miso_io_num = -1, .sclk_io_num = BOARD_LCD_SCLK,
+            .quadwp_io_num = -1, .quadhd_io_num = -1, .max_transfer_sz = STRIP_PX * sizeof(uint16_t),
+        };
+        err = spi_bus_initialize(LCD_HOST, &bus, SPI_DMA_CH_AUTO);
+        bus_ok = err == ESP_OK;
     }
-    const spi_bus_config_t bus = {
-        .mosi_io_num = BOARD_LCD_MOSI, .miso_io_num = -1, .sclk_io_num = BOARD_LCD_SCLK,
-        .quadwp_io_num = -1, .quadhd_io_num = -1, .max_transfer_sz = STRIP_PX * sizeof(uint16_t),
-    };
-    esp_err_t err = spi_bus_initialize(LCD_HOST, &bus, SPI_DMA_CH_AUTO);
-    if (err != ESP_OK) {
-        return err;
+    if (err == ESP_OK) {
+        const esp_lcd_panel_io_spi_config_t ioc = {
+            .dc_gpio_num = BOARD_LCD_DC, .cs_gpio_num = BOARD_LCD_CS, .pclk_hz = BOARD_LCD_PCLK_HZ,
+            .lcd_cmd_bits = 8, .lcd_param_bits = 8, .spi_mode = 0, .trans_queue_depth = 2,
+            .on_color_trans_done = on_done,
+        };
+        err = esp_lcd_new_panel_io_spi((esp_lcd_spi_bus_handle_t)LCD_HOST, &ioc, &io);
+        if (err != ESP_OK) {
+            io = NULL;
+        }
     }
-    esp_lcd_panel_io_handle_t io;
-    const esp_lcd_panel_io_spi_config_t ioc = {
-        .dc_gpio_num = BOARD_LCD_DC, .cs_gpio_num = BOARD_LCD_CS, .pclk_hz = BOARD_LCD_PCLK_HZ,
-        .lcd_cmd_bits = 8, .lcd_param_bits = 8, .spi_mode = 0, .trans_queue_depth = 2,
-        .on_color_trans_done = on_done,
-    };
-    err = esp_lcd_new_panel_io_spi((esp_lcd_spi_bus_handle_t)LCD_HOST, &ioc, &io);
-    if (err != ESP_OK) {
-        return err;
+    if (err == ESP_OK) {
+        const esp_lcd_panel_dev_config_t pc = {
+            .reset_gpio_num = BOARD_LCD_RST, .rgb_ele_order = LCD_RGB_ELEMENT_ORDER_RGB, .bits_per_pixel = 16,
+        };
+        err = esp_lcd_new_panel_st7789(io, &pc, &panel);
+        if (err != ESP_OK) {
+            panel = NULL;
+        }
     }
-    const esp_lcd_panel_dev_config_t pc = {
-        .reset_gpio_num = BOARD_LCD_RST, .rgb_ele_order = LCD_RGB_ELEMENT_ORDER_RGB, .bits_per_pixel = 16,
-    };
-    err = esp_lcd_new_panel_st7789(io, &pc, &s_panel);
-    if (err == ESP_OK) err = esp_lcd_panel_reset(s_panel);
-    if (err == ESP_OK) err = esp_lcd_panel_init(s_panel);
-    if (err == ESP_OK) err = esp_lcd_panel_invert_color(s_panel, true);
-    if (err == ESP_OK) err = esp_lcd_panel_swap_xy(s_panel, true);
-    if (err == ESP_OK) err = esp_lcd_panel_mirror(s_panel, true, false);
-    if (err == ESP_OK) err = esp_lcd_panel_set_gap(s_panel, BOARD_LCD_X_GAP, BOARD_LCD_Y_GAP);
-    if (err == ESP_OK) err = send_frame(NULL);
-    if (err == ESP_OK) err = esp_lcd_panel_disp_on_off(s_panel, true);
+    if (err == ESP_OK) err = esp_lcd_panel_reset(panel);
+    if (err == ESP_OK) err = esp_lcd_panel_init(panel);
+    if (err == ESP_OK) err = esp_lcd_panel_invert_color(panel, true);
+    if (err == ESP_OK) err = esp_lcd_panel_swap_xy(panel, true);
+    if (err == ESP_OK) err = esp_lcd_panel_mirror(panel, true, false);
+    if (err == ESP_OK) err = esp_lcd_panel_set_gap(panel, BOARD_LCD_X_GAP, BOARD_LCD_Y_GAP);
+    if (err == ESP_OK) err = send_frame(panel, NULL);
+    if (err == ESP_OK) err = esp_lcd_panel_disp_on_off(panel, true);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "ST7789 init failed: %s", esp_err_to_name(err));
+        lcd_cleanup(panel, io, bus_ok);
         return err;
     }
+    s_panel = panel;
     lcd_backlight(true);
     ESP_LOGI(TAG, "ST7789 %dx%d ready (SPI %d MHz)", BOARD_DISP_W, BOARD_DISP_H, BOARD_LCD_PCLK_HZ / 1000000);
     return ESP_OK;
