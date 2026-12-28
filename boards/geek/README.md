@@ -33,9 +33,9 @@ measured to keep at least 400 KB free):
 - MCP requests: 256 KB each (about 180 KB of base64 data), 384 KB in flight. `sd_read` returns
   at most 64 KB per call; `sd_write` takes chunks of about 128 KB of base64.
 - JPEG input: 384 KB and 8 MP at most. The decoder scales down to the smallest size that still
-  covers the 240x119 area, and decodes to RGB565 (at most 256 KB after scaling). Interlaced PNG:
-  up to 0.25 MP. The web app re-encodes uploads to at most 800 px, so photos fit.
+  covers the 240x119 area, and decodes to RGB565 (at most 256 KB after scaling). Interlaced PNG
+  (decoded whole): up to 0.1 MP; non-interlaced PNG and BMP are streamed row by row. The web app re-encodes uploads to at most 800 px, so photos fit.
 - SNMP simulation: index budget 384 KB (the index then switches to sparse mode), block cache
   64 KB, live-edit overlays 128 KB.
 - HTTPS simulator: 1 session.
-- Wi-Fi dynamic buffers: 64 RX and 32 TX.
+- Wi-Fi dynamic RX buffers: 64 (TX buffers are the static default).

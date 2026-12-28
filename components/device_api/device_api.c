@@ -89,7 +89,9 @@ cJSON *api_time_json(void)
         cJSON_AddStringToObject(o, "last_sync_local", buf);
         cJSON_AddNumberToObject(o, "last_sync_s_ago",
                                 (double)((esp_timer_get_time() - net_services_last_sync_us()) / 1000000));
-        cJSON_AddNumberToObject(o, "rtc_drift_s", net_services_last_drift_s());
+        if (board_caps()->rtc) {
+            cJSON_AddNumberToObject(o, "rtc_drift_s", net_services_last_drift_s());
+        }
     } else {
         cJSON_AddNullToObject(o, "last_sync_utc");
     }

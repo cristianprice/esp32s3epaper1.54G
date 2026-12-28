@@ -296,7 +296,13 @@ esp_err_t net_services_init(void)
         return err;
     }
 
+#if BOARD_HAS_RTC
     err = rtc_pcf85063_init();
+#else
+    err = ESP_ERR_NOT_SUPPORTED;   // no RTC on this board: the clock comes from NTP only
+    ESP_LOGI(TAG, "no RTC on this board: time from NTP only");
+    return ESP_OK;
+#endif
     s_rtc_ok = err == ESP_OK;
     if (!s_rtc_ok) {
         ESP_LOGW(TAG, "RTC not available: %s", esp_err_to_name(err));

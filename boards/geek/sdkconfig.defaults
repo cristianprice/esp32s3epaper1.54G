@@ -17,6 +17,5 @@ CONFIG_WIFI_MGR_AP_SSID="SimStation-GEEK"
 # also take PSRAM while the call runs), 384 KB for all bodies in flight
 CONFIG_MCP_MAX_BODY_KB=256
 CONFIG_MCP_MAX_INFLIGHT_KB=384
-# Wi-Fi dynamic buffers come from PSRAM: half the e-paper board's count
+# Wi-Fi dynamic RX buffers come from PSRAM: half the e-paper board's count
 CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=64
-CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM=32

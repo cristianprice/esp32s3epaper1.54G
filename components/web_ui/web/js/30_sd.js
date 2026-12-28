@@ -100,7 +100,7 @@ App.tab({
         const actsEl = el("span", { class: "acts" });
         if (!f.dir) actsEl.append(el("a", { class: "ico", href: sdFileUrl(full, "&download=1"), title: "Download" }, "⤓"));
         if (!f.dir && /\.(jpe?g|png|bmp)$/i.test(f.name)) {
-          actsEl.append(el("button", { type: "button", class: "ico", title: "Show on the e-paper", onclick: () => showOnScreen(full) }, "▣"));
+          actsEl.append(el("button", { type: "button", class: "ico", title: "Show on the screen", onclick: () => showOnScreen(full) }, "▣"));
         }
         actsEl.append(
           el("button", { type: "button", class: "ico", title: "Rename or move", onclick: () => rename(full, f.name) }, "✎"),

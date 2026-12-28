@@ -62,7 +62,7 @@
 #define BOARD_IMG_MAX_FILE_BYTES   (384u * 1024)         // JPEG input, decoded from PSRAM whole
 #define BOARD_IMG_MAX_DECODED      (256u * 1024)         // RGB565 bytes of a JPEG after its scaling
 #define BOARD_IMG_MAX_PIXELS       (8u * 1000 * 1000)    // JPEG width x height (8 MP at 1/8: 250 KB)
-#define BOARD_IMG_MAX_INTERLACED   (250u * 1000)         // pixels of an interlaced PNG
+#define BOARD_IMG_MAX_INTERLACED   (100u * 1000)         // pixels of an interlaced PNG (held whole: 400 KB RGBA)
 // SNMP simulation: index of all datasets, block cache, live-edit overlays
 #define BOARD_SNMP_SIM_INDEX_BUDGET   (384u * 1024)
 #define BOARD_SNMP_SIM_CACHE_SIZE     (64u * 1024)

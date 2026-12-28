@@ -234,8 +234,8 @@ static const mcp_tool_t TOOLS[] = {
       "{\"type\":\"object\",\"properties\":{}}", t_device_info },
     { "reboot", "Reboots the device after 1 s.", "{\"type\":\"object\",\"properties\":{}}", t_reboot },
     { "time_configure",
-      "Clock state: UTC and local time (with offset), POSIX time zone, source (sntp or rtc), last NTP "
-      "sync and RTC drift. Pass `tz` (POSIX TZ string, saved) to change the zone; default Europe/Bucharest "
+      "Clock state: UTC and local time (with offset), POSIX time zone, source (sntp, or rtc on boards "
+      "with an RTC), last NTP sync and RTC drift (with an RTC). Pass `tz` (POSIX TZ string, saved) to change the zone; default Europe/Bucharest "
       "EET-2EEST,M3.5.0/3,M10.5.0/4. Without arguments it only reports.",
       "{\"type\":\"object\",\"properties\":{\"tz\":{\"type\":\"string\",\"maxLength\":63}}}",
       t_time_configure },

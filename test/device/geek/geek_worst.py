@@ -103,6 +103,39 @@ for k in range(5):
 for t in th:
     t.join()
 mem("after 2 REST uploads + FTP download + previews in parallel")
+# 5. combined: a large SNMP dataset indexed and walked, the largest JPEG set over REST and MCP
+#    sd_write chunks, all at the same time
+import subprocess
+real = os.path.expanduser("~/epd_tools/snmp/realdata/linux-full-walk.snmprec")
+if os.path.exists(real):
+    f = ftplib.FTP(); f.connect(HOST, 21, timeout=60); f.login()
+    with open(real, "rb") as fh:
+        f.storbinary("STOR /snmp/linux-full-walk.snmprec", fh)
+    f.quit()
+    time.sleep(2)
+    subprocess.run(["snmpwalk", "-v2c", "-c", "linux-full-walk", "-t", "5", "-r", "3", HOST, "1.3.6.1.2.1.1"],
+                   capture_output=True, timeout=120)
+    st, b = req("GET", "/api/sim/snmp/linux-full-walk")
+    d = json.loads(b) if b[:1] == b"{" else {}
+    print("linux-full-walk:", d.get("state"), d.get("oid_count"), "OIDs, index", d.get("index_mode"), d.get("index_bytes", ""))
+    mem("after indexing linux-full-walk")
+    def walk():
+        subprocess.run(["snmpwalk", "-v2c", "-c", "linux-full-walk", "-t", "5", "-r", "2", HOST, "1.3.6.1.2.1.2"],
+                       capture_output=True, timeout=300)
+    def mcpw():
+        for i in range(4):
+            mcp("sd_write", {"path": "/worst2.bin", "encoding": "base64", "data": base64.b64encode(blob[:128 * 1024]).decode(),
+                             "mode": "overwrite" if i == 0 else "append"})
+    th = [threading.Thread(target=walk), threading.Thread(target=mcpw)]
+    for t in th:
+        t.start()
+    st, b = req("POST", "/api/display/image", {"path": "/images/worst-8mp.jpg", "fit": "fill"})
+    j = json.loads(b) if b[:1] == b"{" else {}
+    print("combined: set 8 MP JPEG during the walk and the MCP writes:", st, (j.get("last_job") or {}).get("psram_min_free"))
+    for t in th:
+        t.join()
+    mem("after the combined case")
+    req("DELETE", "/api/sd/file?path=/worst2.bin")
 for n in range(3):
     req("DELETE", f"/api/sd/file?path=/worst-{n}.bin")
 req("DELETE", "/api/sd/file?path=/worst.bin")

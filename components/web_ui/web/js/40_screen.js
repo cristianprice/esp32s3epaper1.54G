@@ -45,7 +45,8 @@ async function screenPost(src, opts, dry) {
 function screenImageText(im) {
   if (!im) return null;
   if (im.kind === "file") {
-    let t = `${im.path} (rotate ${im.rotate}°, ${im.fit}, ${im.dither})`;
+    const dither = App.board.display.type === "lcd" ? "" : `, ${im.dither}`;   // the LCD shows full colour
+    let t = `${im.path} (rotate ${im.rotate}°, ${im.fit}${dither})`;
     if (im.loading) t += " — loading";
     if (im.missing) t += " — missing: " + im.error;
     return t;
