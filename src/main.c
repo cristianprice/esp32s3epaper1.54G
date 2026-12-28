@@ -1,3 +1,15 @@
+// SimStation app_main: brings up the board, services and network in dependency order, then
+// returns (the services run in their own tasks; app_main's task ends). Runs once in the main
+// task, whose stack is internal RAM (CONFIG_ESP_MAIN_TASK_STACK_SIZE): that matters for the
+// NVS writes done here (nvs_init, snmp_agent_init), since flash writes need an internal stack.
+// Also holds the glue that is not owned by one component: audio alert beeps for SD, battery,
+// MCP and Wi-Fi events, the button actions and the BOOT-held Wi-Fi reset.
+//
+// Per board (board.h): BOARD_HAS_I2C / BOARD_HAS_SHTC3 start the sensor; BOARD_HAS_AUDIO
+// selects the real audio service or its stub (the GEEK: audio_svc_start() only logs, and
+// audio_svc_alert() does nothing); BOARD_HAS_PWR_BUTTON enables power off by PWR long press.
+// BOARD_BTN_STATUS is PWR on the e-paper board and BOOT on the GEEK. Routes and MCP tools of
+// missing hardware are still registered and answer "not available on this board".
 #include <string.h>
 #include "audio_api.h"
 #include "audio_svc.h"
@@ -37,6 +49,7 @@ static const char *TAG = "main";
 #define BOOT_RESET_WINDOW  30000  // ... when the hold starts within this time after boot
 #define BOOT_POLL_MS       100
 
+// NVS init; a full or newer-format partition is erased and initialised again.
 static void nvs_init(void)
 {
     esp_err_t err = nvs_flash_init();
@@ -133,6 +146,7 @@ static void boot_reset_poll(void *arg)
     }
 }
 
+// Starts boot_reset_poll every BOOT_POLL_MS (esp_timer task); it stops itself.
 static void boot_reset_watch(void)
 {
     static esp_timer_handle_t t;

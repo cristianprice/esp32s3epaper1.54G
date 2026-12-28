@@ -1,3 +1,6 @@
+# Main component: app_main (main.c) starts every service, so it requires all of them. The
+# board-specific parts come from board.h (root CMakeLists.txt adds boards/<profile>/ to the
+# include path), not from this list.
 idf_component_register(SRCS "main.c"
                        INCLUDE_DIRS "."
                        REQUIRES board display_svc sensors sys_info net_services wifi_manager
