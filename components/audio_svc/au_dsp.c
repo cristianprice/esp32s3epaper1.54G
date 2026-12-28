@@ -1,4 +1,7 @@
 // Sample conversion, linear resampler, volume, mixer, level meter, beep generator.
+// Portable core (see au_core.h); pure computation on caller buffers, no allocation, no locks.
+// On the device all of it runs in the audio task except the playback conversion and
+// resampling, which au_src calls from the audio_io worker.
 #include <math.h>
 #include <string.h>
 #include "au_core.h"
@@ -11,6 +14,8 @@ static inline int16_t sat16(int32_t v)
 // ---------------------------------------------------------------------------------------
 // Conversion
 // ---------------------------------------------------------------------------------------
+// One little-endian sample -> s16 range: 8-bit WAV is unsigned (offset 128), 24/32-bit keep
+// their top 16 bits, float is scaled by 32768 and clamped (NaN -> 0).
 static int32_t sample_at(const uint8_t *p, uint16_t format, uint16_t bits)
 {
     switch (bits) {
@@ -314,6 +319,8 @@ uint32_t au_beep_total_frames(const au_beep_t *b)
     return t;
 }
 
+// Renders segment by segment; each tone gets a linear BEEP_FADE_MS fade in and out (shorter for
+// very short tones) so it starts and ends without a click. Phase restarts at each segment.
 size_t au_beep_render(au_beep_t *b, int16_t *out, size_t n)
 {
     size_t done = 0;

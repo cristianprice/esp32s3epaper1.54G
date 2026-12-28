@@ -7,6 +7,18 @@
 //   recording: esp_codec_dev_read (I2S RX DMA) -> mic slot -> meter -> s_rec_ring -> worker
 //              -> WAV on the card (header checkpoint every 2 s)
 //              \-> resample to 16 kHz -> 20 ms frames -> s_live_ring -> WebSocket consumer
+//
+// Tasks and locks: API callers send a cmd_t to s_q and wait on s_reply_sem (s_api_lock lets one
+// caller at a time wait for a reply; replies are matched by seq). The audio task owns
+// the control state; s_state_lock guards the s_state copy that audio_svc_get_state()
+// returns. The worker and the audio task hand jobs over with s_job_opened / s_job_done.
+//
+// Memory: rings, work buffers, the command queue storage and the ~5 KB context G are PSRAM
+// (au_malloc). The audio task stack is internal because it writes NVS (flash) and talks I2C; the
+// I2S DMA buffers are allocated internal by the driver, only while the codec is powered.
+//
+// Per board: compiled only when BOARD_HAS_AUDIO (ES8311 board); on boards without audio (the
+// GEEK) audio_stub.c provides the same API instead.
 #include <math.h>
 #include <stdatomic.h>
 #include <string.h>
@@ -121,7 +133,7 @@ static int16_t *s_out;              // OUT_BLOCK * 2 (stereo)
 static int16_t *s_mono;             // max(OUT_BLOCK, IN_BLOCK_MAX)
 static int16_t *s_beepbuf;          // OUT_BLOCK
 static int16_t *s_in;               // IN_BLOCK_MAX * 2 (stereo)
-static int16_t *s_live_tmp;         // IN_BLOCK_MAX / 3 * ... resampled block
+static int16_t *s_live_tmp;         // one input block resampled to 16 kHz (sized in audio_svc_start)
 static size_t s_live_n;
 static au_rs_t s_live_rs;
 static uint8_t *s_io_buf;           // worker chunk (PSRAM)
@@ -229,6 +241,7 @@ static int64_t now_ms(void)
 static void state_lock(void) { xSemaphoreTake(s_state_lock, portMAX_DELAY); }
 static void state_unlock(void) { xSemaphoreGive(s_state_lock); }
 
+// Stores "what: reason" in s_state.last_error (shown by REST/MCP) and logs it.
 static void set_error(const char *what, esp_err_t err)
 {
     state_lock();
@@ -237,6 +250,8 @@ static void set_error(const char *what, esp_err_t err)
     ESP_LOGW(TAG, "%s: %s", what, audio_svc_err_str(err));
 }
 
+// Sets the mode (atomic, read lock-free by the API side) and mirrors it into s_state; idle and
+// monitoring clear the per-file fields.
 static void publish_mode(audio_mode_t m)
 {
     atomic_store(&s_mode, m);
@@ -255,7 +270,8 @@ static void publish_mode(audio_mode_t m)
 }
 
 // ---------------------------------------------------------------------------------------
-// NVS (audio task only: its stack is internal)
+// NVS: all writes run in the audio task (internal stack). nvs_load() is the exception: it runs
+// once from audio_svc_start() in the caller's task, before the audio task exists.
 // ---------------------------------------------------------------------------------------
 static void nvs_load(void)
 {
@@ -302,6 +318,8 @@ static void nvs_save_settings(void)
     s_nvs_dirty = false;
 }
 
+// "rec_open" names the recording being written; it is cleared once the header is final, so a
+// marker found at boot or card insert means "repair this file" (start_repair()).
 static void nvs_set_marker(const char *path)
 {
     nvs_handle_t h;
@@ -328,6 +346,8 @@ static void mark_dirty(void)
 // ---------------------------------------------------------------------------------------
 // Codec and I2S (audio task only)
 // ---------------------------------------------------------------------------------------
+// Deletes the codec objects and I2S channels and cuts the codec/amplifier rail. Also the error
+// path of codec_power_up(), so every handle may be NULL here.
 static void codec_power_down(void)
 {
     if (s_play_dev) {
@@ -360,6 +380,8 @@ static void codec_power_down(void)
     state_unlock();
 }
 
+// Rail on, one duplex I2S port, then a fresh ES8311 instance: es8311_codec_new() writes the
+// codec registers, so the codec is recreated at every power-up (INTEGRATION.md, codec power).
 static esp_err_t codec_power_up(void)
 {
     if (s_powered) {
@@ -454,6 +476,7 @@ static void log_pa(const char *what)
              (unsigned long)((out1 >> (BOARD_AUDIO_PWR - 32)) & 1));
 }
 
+// Closes both directions (amplifier off) and starts the idle timers of housekeeping().
 static void codec_close(void)
 {
     if (s_out_open) {
@@ -512,6 +535,7 @@ static bool exists_cb(const char *vpath, void *arg)
     return au_fexists(vpath);
 }
 
+// save_as of a played buffer: creates the parent folder and writes the data in IO_CHUNK pieces.
 static int save_buffer(const char *vpath, const uint8_t *data, size_t len)
 {
     char dir[AUDIO_PATH_MAX];
@@ -540,6 +564,9 @@ static int save_buffer(const char *vpath, const uint8_t *data, size_t len)
     return err ? err : e2;
 }
 
+// Playback job. Open phase (save_as, open, sniff/parse) ends with s_job_opened; then it decodes
+// into s_play_ring while there is room for a whole chunk, until EOF or s_job_stop. The file is
+// locked in sd_service so it cannot be deleted or renamed while it plays. Always frees s_job.buf.
 static void job_play(void)
 {
     au_io_t io;
@@ -592,6 +619,10 @@ static void job_play(void)
     s_job.buf = NULL;
 }
 
+// Recording job: picks the file name, writes the placeholder header (open phase), then drains
+// s_rec_ring to the card with a header checkpoint every CHECKPOINT_MS. A write error is reported
+// to the audio task with CMD_EV_REC_FAILED; the ring is still drained so the producer never
+// blocks. On stop the header is finalised and the result left in s_job_res.rec.
 static void job_rec(void)
 {
     memset(&s_job_res, 0, sizeof(s_job_res));
@@ -671,6 +702,7 @@ static void job_rec(void)
     r->err = au2esp(fail ? fail : cerr);
 }
 
+// Repair job: fixes the header of a recording cut by a power loss or card removal.
 static void job_repair(void)
 {
     bool changed = false;
@@ -685,6 +717,7 @@ static void job_repair(void)
     xSemaphoreGive(s_job_opened);
 }
 
+// "audio_io" worker loop: one job per task notification, s_job_done when it has finished.
 static void io_task(void *arg)
 {
     (void)arg;
@@ -761,6 +794,7 @@ static void live_reset_resampler(uint32_t rate)
     s_live_n = 0;
 }
 
+// Stops the playback job and drops what is still buffered.
 static void stop_playback(void)
 {
     job_wait(true, 3000);
@@ -769,6 +803,8 @@ static void stop_playback(void)
     s_idle_since_ms = now_ms();
 }
 
+// Stops the recording job (header finalised by the worker), clears the NVS marker on success
+// and, if a live listener is attached, keeps the microphone open as monitoring at 16 kHz.
 static audio_rec_result_t stop_recording(void)
 {
     job_wait(true, 5000);
@@ -832,6 +868,8 @@ static esp_err_t make_room(bool for_capture, bool force)
     return ESP_OK;
 }
 
+// CMD_REC_START: validate, make room (busy rule), start the worker job, set the NVS marker,
+// then open the microphone at the recording rate.
 static esp_err_t do_rec_start(const cmd_t *c)
 {
     uint32_t rate = c->u.rec.rate ? c->u.rec.rate : AUDIO_REC_DEFAULT_RATE;
@@ -903,6 +941,8 @@ static esp_err_t do_rec_start(const cmd_t *c)
     return ESP_OK;
 }
 
+// CMD_PLAY: takes the buffer out of the command (the job owns it from here), starts the worker
+// job, opens the output at the source's rate and waits up to ~1.5 s for PREFILL_MS of audio.
 static esp_err_t do_play(cmd_t *c)
 {
     uint8_t *buf = c->u.play.buf;
@@ -963,6 +1003,7 @@ static esp_err_t do_play(cmd_t *c)
     return ESP_OK;
 }
 
+// Starts the next queued beep when none plays; opens the output at 48 kHz if nothing else runs.
 static void beep_next(void)
 {
     if (s_beep_on || s_beep_n == 0) {
@@ -1021,6 +1062,7 @@ static void pump_output(void)
     }
 }
 
+// Resamples a capture block to 16 kHz and pushes whole 20 ms frames to the live ring.
 static void live_push(const int16_t *mono, size_t n)
 {
     size_t k = au_rs_process(&s_live_rs, mono, n, s_live_tmp);
@@ -1074,6 +1116,7 @@ static void pump_capture(void)
     }
 }
 
+// Every 100 ms: meter reading, counters and position into s_state for audio_svc_get_state().
 static void update_state(void)
 {
     int64_t t = now_ms();
@@ -1105,6 +1148,9 @@ static void update_state(void)
     state_unlock();
 }
 
+// While idle: amplifier off after PA_OFF_MS, codec rail off after POWER_OFF_MS, and the delayed
+// NVS save of volume/mic gain (only while idle or paused, so a flash write never interrupts
+// playback).
 static void housekeeping(void)
 {
     int64_t t = now_ms();
@@ -1121,6 +1167,7 @@ static void housekeeping(void)
     }
 }
 
+// Runs a repair job for the file named by the NVS marker (at start and on card insert).
 static void start_repair(void)
 {
     if (!s_rec_marker[0] || s_job_active || atomic_load(&s_mode) == AUDIO_RECORDING || !sd_is_mounted()) {
@@ -1141,6 +1188,7 @@ static void start_repair(void)
 // ---------------------------------------------------------------------------------------
 // Command handling (audio task)
 // ---------------------------------------------------------------------------------------
+// Answers the waiting API caller (seq 0 = fire-and-forget command, no answer).
 static void reply(const cmd_t *c, esp_err_t err, uint32_t value, const audio_rec_result_t *rec)
 {
     if (!c->seq) {
@@ -1155,6 +1203,7 @@ static void reply(const cmd_t *c, esp_err_t err, uint32_t value, const audio_rec
     xSemaphoreGive(s_reply_sem);
 }
 
+// Executes one command in the audio task. After CMD_SHUTDOWN everything else is refused.
 static void handle(cmd_t *c)
 {
     audio_mode_t m = atomic_load(&s_mode);
@@ -1309,6 +1358,9 @@ static void handle(cmd_t *c)
     }
 }
 
+// "audio" task loop: drain the command queue (without waiting while busy), then pump one I2S
+// block (capture or output) or do the idle housekeeping, then refresh the state copy. While
+// busy the blocking I2S read/write paces the loop.
 static void ctrl_task(void *arg)
 {
     (void)arg;
@@ -1347,6 +1399,9 @@ static esp_err_t not_sent(cmd_t *c, esp_err_t err)
     return err;
 }
 
+// Sends c to the audio task and waits for the reply with the same seq (a late reply to an
+// earlier, timed-out call is skipped). Refused from the audio task itself (it would wait for
+// itself) and before audio_svc_start().
 static esp_err_t call(cmd_t *c, uint32_t *value, audio_rec_result_t *rec)
 {
     if (!s_started) {
@@ -1668,7 +1723,7 @@ void audio_svc_alert(audio_alert_t ev)
     if (m == AUDIO_RECORDING || m == AUDIO_MONITORING) {
         return;
     }
-    // A small command on the stack: the type and the beep are all the queue copies matter.
+    // A zeroed command from au_calloc (off the caller's stack): only the type and the beep matter.
     cmd_t *c = au_calloc(1, sizeof(*c));
     if (!c) {
         return;
@@ -1744,6 +1799,8 @@ void audio_svc_get_state(audio_state_t *out)
 // ---------------------------------------------------------------------------------------
 // Start, shutdown hook, SD events
 // ---------------------------------------------------------------------------------------
+// board_shutdown_register() hook: stops (and finalises) whatever runs and powers the codec off.
+// Registered after sd_service's hook, so it runs before the card is unmounted.
 static void shutdown_hook(void *arg)
 {
     (void)arg;
@@ -1754,6 +1811,7 @@ static void shutdown_hook(void *arg)
     ESP_LOGI(TAG, "shutdown: %s", audio_svc_err_str(err));
 }
 
+// SD event listener: a card insert with a pending NVS marker queues a repair.
 static void on_sd_event(sd_event_t ev, void *arg)
 {
     (void)arg;

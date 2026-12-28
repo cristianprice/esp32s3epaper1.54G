@@ -1,5 +1,6 @@
 // Host (Linux) implementation of au_port.h for the tests in test/host/audio_svc.
 // A folder (au_posix_set_root) stands in for the SD card; the clock is settable.
+// Not part of the firmware build (see CMakeLists.txt): built by the host test Makefile only.
 #include <dirent.h>
 #include <errno.h>
 #include <stdio.h>
@@ -15,6 +16,8 @@ static time_t s_wall;
 static bool s_wall_valid;
 static int64_t s_fake_ms = -1;
 
+// Test hooks: card root folder, wall clock (valid = "time is set") and a fixed monotonic clock
+// (ms >= 0 freezes au_now_ms(), -1 returns to the real clock).
 void au_posix_set_root(const char *root) { snprintf(s_root, sizeof(s_root), "%s", root); }
 void au_posix_set_wall(time_t t, bool valid) { s_wall = t; s_wall_valid = valid; }
 void au_posix_set_ms(int64_t ms) { s_fake_ms = ms; }
@@ -39,10 +42,12 @@ bool au_wall_time(time_t *out)
     return s_wall_valid;
 }
 
+// Files: plain stdio; au_fsync() only flushes (no fsync), enough for the tests.
 struct au_file {
     FILE *fp;
 };
 
+// Virtual card path -> path below s_root.
 static void abs_path(const char *vpath, char *out, size_t len)
 {
     snprintf(out, len, "%s%s%s", s_root, vpath[0] == '/' ? "" : "/", vpath);

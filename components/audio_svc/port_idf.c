@@ -6,6 +6,13 @@
 // internal RAM instead of about 14 KB, and each new 16 KB block split the largest free block
 // further (65 KB -> 35 KB after two recordings). Audio needs at most ~190 KB/s, far below what
 // 4 KB card commands give.
+//
+// Callers: only the audio_io worker opens files (play, record, repair); au_malloc() is also used
+// by the audio task, the API callers and libhelix (its malloc/free are redirected here by
+// CMakeLists.txt). s_stage_mtx guards s_stage and s_open.
+//
+// Per board: this file is compiled on every board, but on boards without audio (BOARD_HAS_AUDIO
+// 0, the GEEK) nothing references it, so the linker drops it.
 #include <string.h>
 #include <time.h>
 #include "au_port.h"
@@ -24,6 +31,7 @@ static int s_open;                        // audio files open (guarded by s_stag
 
 #define TIME_VALID_EPOCH 1704067200   // 2024-01-01: earlier = clock not set (RTC/SNTP)
 
+// PSRAM first (rings, decoder state, file chunks), internal RAM only as a fallback.
 void *au_malloc(size_t n)
 {
     void *p = heap_caps_malloc(n ? n : 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -46,12 +54,14 @@ int64_t au_now_ms(void)
     return esp_timer_get_time() / 1000;
 }
 
+// Time is valid once the RTC or SNTP has set it past TIME_VALID_EPOCH (recording names).
 bool au_wall_time(time_t *out)
 {
     *out = time(NULL);
     return *out >= TIME_VALID_EPOCH;
 }
 
+// sd_service esp_err_t -> AU_* (ESP_ERR_INVALID_RESPONSE = no card, INVALID_SIZE = card full).
 static int map_err(esp_err_t e)
 {
     switch (e) {
@@ -84,7 +94,7 @@ int au_fopen(const char *vpath, au_open_mode_t mode, au_file_t **out)
     if (err != ESP_OK) {
         return map_err(err);
     }
-    if (s_stage_mtx == NULL) {             // opens come from the audio task and the web server
+    if (s_stage_mtx == NULL) {             // created once, race-safe even with several opener tasks
         static portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
         static StaticSemaphore_t mtx_buf;
         taskENTER_CRITICAL(&mux);
@@ -117,6 +127,8 @@ static uint8_t *stage_take(const void *buf)
     return s_stage;
 }
 
+// Reads through the staging buffer in STAGE_LEN pieces when buf is in PSRAM; a short read
+// means end of file. Holds s_stage_mtx for the whole call.
 long au_fread(au_file_t *f, void *buf, size_t n)
 {
     esp_err_t err = ESP_OK;
@@ -143,6 +155,7 @@ long au_fread(au_file_t *f, void *buf, size_t n)
     return (long)done;
 }
 
+// Same staging as au_fread(); a short count means the card is full.
 long au_fwrite(au_file_t *f, const void *buf, size_t n)
 {
     esp_err_t err = ESP_OK;
@@ -184,6 +197,7 @@ int au_fsync(au_file_t *f)
     return map_err(sd_sync((sd_file_t *)f));
 }
 
+// Frees the staging buffer when the last audio file closes (internal RAM back to the heap).
 int au_fclose(au_file_t *f)
 {
     if (f == NULL) {
@@ -205,6 +219,7 @@ bool au_fexists(const char *vpath)
     return sd_stat(vpath, &e) == ESP_OK;
 }
 
+// sd_mkdir() answers ESP_ERR_NOT_ALLOWED when the folder already exists: that is success here.
 int au_mkdir(const char *vpath)
 {
     esp_err_t err = sd_mkdir(vpath, true);

@@ -2,7 +2,8 @@
 // the same API as audio_svc.c, but nothing starts (no I2S, no codec, no task) and every action
 // answers ESP_ERR_NOT_SUPPORTED, whose text is BOARD_NOT_AVAILABLE. The REST routes and MCP
 // tools are also gated at registration; this keeps every other caller (alert beeps, the SNMP
-// private MIB, live listen) safe and consistent.
+// private MIB, live listen) safe and consistent. No task, no allocation, no locks: every
+// function is safe from any task. Name tables match audio_svc.c so parsing behaves the same.
 #include "board.h"
 #if !BOARD_HAS_AUDIO
 #include <string.h>
@@ -33,6 +34,7 @@ esp_err_t audio_svc_start(void)
     return ESP_ERR_NOT_SUPPORTED;
 }
 
+// Idle, silent meter, and last_error = BOARD_NOT_AVAILABLE so status pages can show why.
 void audio_svc_get_state(audio_state_t *out)
 {
     memset(out, 0, sizeof *out);
@@ -68,6 +70,7 @@ esp_err_t audio_svc_play_file(const char *path, bool force)
     return ESP_ERR_NOT_SUPPORTED;
 }
 
+// No buffer is ever handed out, so audio_svc_buffer_free() has nothing to free.
 uint8_t *audio_svc_buffer_alloc(size_t len)
 {
     (void)len;
@@ -79,6 +82,8 @@ void audio_svc_buffer_free(uint8_t *data)
     (void)data;
 }
 
+// NOTE: unlike audio_svc.c this does not take ownership of data (nothing is freed here). No
+// caller passes a buffer today (MCP uses audio_svc_play_base64(), which allocates nothing here).
 esp_err_t audio_svc_play_buffer(uint8_t *data, size_t len, const char *save_as, bool force)
 {
     (void)data;
@@ -192,6 +197,7 @@ esp_err_t audio_svc_live_open(bool force, uint32_t *id)
     return ESP_ERR_NOT_SUPPORTED;
 }
 
+// -1 = "session closed": a reader exits at once (live_open never hands out an id here).
 int audio_svc_live_read(uint32_t id, int16_t *frame, uint32_t timeout_ms)
 {
     (void)id;

@@ -27,6 +27,12 @@
 // that finalises a recording takes up to ~1 s on a slow card; a play with save_as writes the
 // buffer to the card first). audio_svc_alert() and
 // audio_svc_get_state() never block.
+//
+// Per board: the description above is the ES8311 board (BOARD_HAS_AUDIO 1, audio_svc.c). On
+// boards without audio (BOARD_HAS_AUDIO 0, the ESP32-S3-GEEK) audio_stub.c implements this same
+// API: audio_svc_start() returns ESP_ERR_NOT_SUPPORTED, every action returns
+// ESP_ERR_NOT_SUPPORTED ("not available on this board"), the state reads idle and alerts are
+// silently ignored.
 #pragma once
 
 #include <stdbool.h>

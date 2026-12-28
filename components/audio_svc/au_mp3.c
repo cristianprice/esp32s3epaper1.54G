@@ -1,11 +1,15 @@
 // MP3 stream decoder on libhelix: ID3v2 skip, validated frame sync with resync after
 // garbage, Xing/Info/VBRI header (frame count for VBR duration; the header frame is not
-// played), CBR duration estimate.
+// played), CBR duration estimate. Portable core (see au_core.h); used through au_src by the
+// audio_io worker. All buffers, including libhelix's own decoder state (~28 KB, its malloc is
+// redirected to au_malloc() in CMakeLists.txt), are PSRAM on the device.
 #include <string.h>
 #include "au_core.h"
 #include "mp3dec.h"
 
 #define IN_BUF_SIZE      8192      // > 2 max frames (1441 bytes at 320 kbit/s 32 kHz)
+// Give up (AU_ERR_FORMAT) after this many bytes without a valid frame, or this many corrupt
+// frames in a row: a non-MP3 file must not keep the worker busy for its whole length.
 #define MAX_GARBAGE      (256 * 1024)
 #define MAX_BAD_FRAMES   64
 
@@ -33,6 +37,8 @@ typedef struct {
     uint32_t samples;        // per frame
 } hdr_t;
 
+// Bitrate (kbit/s) by index for MPEG-1 / MPEG-2 Layer III, and sample rates by version
+// (ISO/IEC 11172-3 and 13818-3). Frame bytes = 144 (MPEG-1) or 72 (MPEG-2) * bitrate / rate + pad.
 static const uint16_t BR_V1[16] = { 0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0 };
 static const uint16_t BR_V2[16] = { 0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0 };
 static const uint32_t SR[3][3] = { { 44100, 48000, 32000 }, { 22050, 24000, 16000 }, { 11025, 12000, 8000 } };
@@ -102,12 +108,15 @@ static long find_frame(const uint8_t *p, size_t n, bool allow_unverified, uint32
     return -1;
 }
 
+// Drops n bytes from the front of the input window.
 static void consume(au_mp3_t *m, size_t n)
 {
     m->rd += n;
     m->len -= n;
 }
 
+// Moves the unread bytes to the start of buf and tops it up to IN_BUF_SIZE from io; sets eof
+// when the source has no more data.
 static int refill(au_mp3_t *m)
 {
     if (m->eof) {
@@ -137,6 +146,8 @@ static uint32_t be32(const uint8_t *p)
 }
 
 // Xing/Info (LAME) or VBRI header in the first frame. Returns true if this frame is one.
+// Xing/Info sits right after the 4-byte header and the side info (17/32 bytes for MPEG-1
+// mono/stereo, 9/17 for MPEG-2); flag bit 0 = frame count present. VBRI is at a fixed offset 36.
 static bool parse_vbr_header(const uint8_t *f, const hdr_t *h, size_t avail, au_mp3_info_t *info)
 {
     size_t side = h->version == 0 ? (h->channels == 1 ? 17 : 32) : (h->channels == 1 ? 9 : 17);
@@ -157,7 +168,8 @@ static bool parse_vbr_header(const uint8_t *f, const hdr_t *h, size_t avail, au_
     return false;
 }
 
-// Skips ID3v2 tags (there may be several) from the current position.
+// Skips ID3v2 tags (there may be several) from the current position. The tag size is a 28-bit
+// "syncsafe" integer (7 bits per byte); flag 0x10 means a 10-byte footer follows.
 static int skip_id3v2(au_io_t *io, uint64_t *pos)
 {
     for (int i = 0; i < 4; i++) {
@@ -265,6 +277,9 @@ fail:
     return err;
 }
 
+// Each loop pass: keep at least two max-size frames buffered, find the next verified frame of
+// the same rate, then pass the buffer from that frame on to MP3Decode(). Underflow results
+// are normal at the start and after a resync (empty bit reservoir); other errors skip the frame.
 int au_mp3_decode(au_mp3_t *m, int16_t *pcm, size_t *frames, uint16_t *channels, uint32_t *rate)
 {
     *frames = 0;

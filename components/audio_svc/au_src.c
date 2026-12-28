@@ -1,5 +1,9 @@
 // Player source (WAV or MP3 sniffed by content -> s16 mono at the output rate), recording
-// names and base64.
+// names and base64. Portable core (see au_core.h). On the device a source is opened, read and
+// closed by the audio_io worker only; its buffers come from au_malloc() (PSRAM).
+//
+// Pipeline per au_src_read(): decode_block() (one WAV chunk or one MP3 frame, mixed to mono at
+// the input rate) -> au_rs_process() into s->res -> copied out to the caller as asked.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -7,6 +11,7 @@
 
 #define WAV_CHUNK_FRAMES 1024
 
+// Rates the ES8311 clock table supports with MCLK = 256 fs (see au_core.h).
 static const uint32_t CODEC_RATES[] = { 8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000 };
 
 bool au_codec_rate_ok(uint32_t rate)
@@ -48,6 +53,8 @@ struct au_src {
     bool eof;
 };
 
+// Sniffs the first 16 bytes: RIFF/WAVE -> WAV parser, anything else is tried as MP3 (a tagless
+// MP3 may start with junk; au_mp3_open() resyncs or rejects it).
 int au_src_open(au_io_t *io, au_src_t **out, au_src_info_t *info)
 {
     *out = NULL;
@@ -94,6 +101,9 @@ int au_src_open(au_io_t *io, au_src_t **out, au_src_info_t *info)
     if (err == AU_OK) {
         s->mono = au_malloc(AU_MP3_MAX_FRAME_SAMPLES * 2 * sizeof(int16_t));
         // worst case 8 kHz -> 48 kHz: x6 (+2)
+        // NOTE: 8 kHz is a codec rate and is not resampled; the real worst case is a WAV below
+        // 16 kHz at a non-codec rate, resampled to 16 kHz. au_wav accepts rates down to 1000 Hz
+        // (x16), which needs more than res_cap for a full WAV chunk below about 2.4 kHz.
         s->res_cap = AU_MP3_MAX_FRAME_SAMPLES * 6 + 8;
         if (WAV_CHUNK_FRAMES * 6 + 8 > s->res_cap) {
             s->res_cap = WAV_CHUNK_FRAMES * 6 + 8;
@@ -163,6 +173,9 @@ static int decode_block(au_src_t *s, size_t *got, uint32_t *rate)
     return AU_OK;
 }
 
+// Refills s->res one decoded block at a time. An MP3 whose frames change rate mid-stream
+// re-initialises the resampler (the output rate stays the one chosen at open). A decode error
+// after some samples ends the stream there instead of failing the read.
 long au_src_read(au_src_t *s, int16_t *out, size_t max)
 {
     size_t done = 0;
@@ -252,6 +265,7 @@ int au_rec_name(char *out, size_t len, const char *dir, time_t now, bool time_va
     return AU_ERR_FULL;
 }
 
+// au_list() callback of au_rec_next_counter(): tracks the highest undated counter + 1.
 static bool counter_cb(const char *name, bool is_dir, uint64_t size, void *arg)
 {
     (void)size;
@@ -284,6 +298,7 @@ size_t au_b64_max(size_t len)
     return len / 4 * 3 + 3;
 }
 
+// Also accepts the URL-safe alphabet of RFC 4648 section 5 ('-' and '_').
 static int b64v(unsigned char c)
 {
     if (c >= 'A' && c <= 'Z') return c - 'A';
@@ -294,6 +309,8 @@ static int b64v(unsigned char c)
     return -1;
 }
 
+// Streams 6 bits per character into acc and emits a byte per 8 bits. A data character after
+// a '=' is an error. In-place decoding works because the output never overtakes the input.
 long au_b64_decode(const char *in, size_t len, uint8_t *out)
 {
     uint32_t acc = 0;

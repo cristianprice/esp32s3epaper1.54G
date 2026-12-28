@@ -1,4 +1,10 @@
-// Lock-free SPSC ring buffer and byte sources (file / memory).
+// Lock-free SPSC ring buffer and byte sources (file / memory). Portable core code (also built
+// for the host tests); the ring storage comes from au_malloc() (PSRAM on the device).
+//
+// Ring: head and tail are free-running 32-bit counters; used = head - tail stays correct across
+// their wrap because the size is a power of two (index = counter & (size - 1)). The producer
+// publishes head with release after copying, the consumer reads it with acquire before copying
+// (and the reverse for tail), so no lock is needed between exactly one writer and one reader.
 #include <string.h>
 #include "au_core.h"
 
@@ -40,6 +46,7 @@ uint32_t au_ring_space(const au_ring_t *r)
     return r->size - (head - tail);
 }
 
+// Copies n bytes in at counter position head, in up to two pieces when it wraps the end.
 static void copy_in(au_ring_t *r, uint32_t head, const uint8_t *src, uint32_t n)
 {
     uint32_t off = head & (r->size - 1);
@@ -51,6 +58,7 @@ static void copy_in(au_ring_t *r, uint32_t head, const uint8_t *src, uint32_t n)
     memcpy(r->buf, src + first, n - first);
 }
 
+// Copies n bytes out from counter position tail, in up to two pieces.
 static void copy_out(const au_ring_t *r, uint32_t tail, uint8_t *dst, uint32_t n)
 {
     uint32_t off = tail & (r->size - 1);
@@ -116,6 +124,8 @@ bool au_ring_read_all(au_ring_t *r, void *dst, uint32_t n)
     return true;
 }
 
+// Moves tail up to head: a consumer-side operation. audio_svc also calls it from the producer
+// task, but only while the other side is stopped (e.g. the recording ring after the worker ended).
 void au_ring_flush(au_ring_t *r)
 {
     uint32_t head = atomic_load_explicit(&r->head, memory_order_acquire);
@@ -125,6 +135,7 @@ void au_ring_flush(au_ring_t *r)
 // ---------------------------------------------------------------------------------------
 // Byte sources
 // ---------------------------------------------------------------------------------------
+// au_io_t backends: file_* wrap au_port files, mem_* read from a buffer the caller keeps alive.
 static long file_read(au_io_t *io, void *buf, size_t n)
 {
     long got = au_fread(io->f, buf, n);

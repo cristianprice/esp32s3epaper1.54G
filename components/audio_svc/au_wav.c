@@ -1,7 +1,13 @@
-// WAV reader, crash-safe writer and interrupted-recording repair.
+// WAV reader, crash-safe writer and interrupted-recording repair (portable core, see au_core.h).
+//
+// Format: RIFF/WAVE (Microsoft/IBM RIFF spec): "RIFF" <size> "WAVE", then chunks of
+// <4-byte id> <32-bit little-endian length> <data>, odd lengths padded with one byte. The writer
+// always produces the canonical 44-byte header (fmt chunk of 16 bytes, then data last), which is
+// what au_wav_repair() relies on. Runs in the audio_io worker on the device (file I/O only).
 #include <string.h>
 #include "au_core.h"
 
+// Little-endian field helpers (RIFF is little-endian; RIFX big-endian files are refused).
 static uint16_t rd16(const uint8_t *p) { return (uint16_t)(p[0] | (p[1] << 8)); }
 static uint32_t rd32(const uint8_t *p)
 {
@@ -18,6 +24,9 @@ bool au_sniff_wav(const uint8_t *p, size_t n)
     return n >= 12 && (!memcmp(p, "RIFF", 4) || !memcmp(p, "RIFX", 4)) && !memcmp(p + 8, "WAVE", 4);
 }
 
+// Parses a fmt chunk body of len bytes (c holds at most its first 40). Accepts PCM 8/16/24/32
+// and IEEE float 32, also behind WAVE_FORMAT_EXTENSIBLE (0xFFFE); anything compressed is
+// AU_ERR_FORMAT.
 static int parse_fmt(const uint8_t *c, uint32_t len, au_wav_info_t *o)
 {
     if (len < 16) {
@@ -192,6 +201,8 @@ int au_wavw_write(au_wavw_t *w, const void *pcm, size_t bytes)
     return AU_OK;
 }
 
+// Rewrites the RIFF size (offset 4) and the data chunk size (just before data_offset), then
+// seeks back to end so the writer can continue. Used by checkpoint, close and repair.
 static int patch_sizes(au_file_t *f, uint64_t data_offset, uint32_t data_bytes, uint64_t end)
 {
     uint8_t b[4];
@@ -208,6 +219,8 @@ static int patch_sizes(au_file_t *f, uint64_t data_offset, uint32_t data_bytes, 
     return au_fseek(f, end);
 }
 
+// Called every CHECKPOINT_MS (2 s) by the recorder: patches the real sizes and syncs, which
+// also updates the FAT directory size, so a file cut by a power loss stays repairable.
 int au_wavw_checkpoint(au_wavw_t *w)
 {
     if (!w->f) {
