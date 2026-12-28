@@ -2,16 +2,21 @@
 // ftp_status and ftp_configure. Same sd_service functions and path rules as the REST API.
 // Read and write buffers are PSRAM; the whole chunk of a call is held in memory, so the per-call
 // limits below follow the board's PSRAM size (BOARD_PSRAM_SMALL on the 2 MB GEEK).
-// Note: board.h is not included directly; BOARD_PSRAM_SMALL arrives through device_api.h
-// (display_svc.h, gfx.h). An undefined macro would silently select the 8 MB limits.
+// board.h is included directly for BOARD_PSRAM_SMALL (an undefined macro would silently select
+// the 8 MB limits); the #error below catches a profile that does not define it.
 #include <stdio.h>
 #include <string.h>
+#include "board.h"
 #include "device_api.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "mbedtls/base64.h"
 #include "mcp_tools.h"
 #include "sd_service.h"
+
+#ifndef BOARD_PSRAM_SMALL
+#error "board.h must define BOARD_PSRAM_SMALL"
+#endif
 
 // Chunk advice for sd_write, from the board's MCP request limit (CONFIG_MCP_MAX_BODY_KB).
 #if BOARD_PSRAM_SMALL

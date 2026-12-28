@@ -365,3 +365,5 @@ replaced the per-phase one (phase 13).
   - `audio_stub.c` (boards without audio): `audio_svc_play_buffer()` now frees the buffer it
     takes ownership of, and `audio_svc_buffer_free()` frees what it is given, as in
     `audio_svc.c`. Pending: build + test.
+  - `mcp_sd.c` includes `board.h` directly for `BOARD_PSRAM_SMALL` (it relied on indirect
+    headers) and stops the build if the profile does not define it. Pending: build + test.
