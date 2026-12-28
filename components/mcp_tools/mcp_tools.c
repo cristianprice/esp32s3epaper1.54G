@@ -207,11 +207,26 @@ static esp_err_t t_sensor_set_calibration(const cJSON *args, mcp_result_t *res)
     if (!cJSON_IsNumber(t) && !cJSON_IsNumber(rh)) {
         return mcp_result_error(res, "Pass temp_offset_c and/or rh_offset_pct (numbers).");
     }
-    cJSON *cur = api_sensors_json();
-    const cJSON *cal = cJSON_GetObjectItem(cur, "calibration");
-    const double tv = cJSON_IsNumber(t) ? t->valuedouble : cJSON_GetObjectItem(cal, "temp_offset_c")->valuedouble;
-    const double rv = cJSON_IsNumber(rh) ? rh->valuedouble : cJSON_GetObjectItem(cal, "rh_offset_pct")->valuedouble;
-    cJSON_Delete(cur);
+    double tv = cJSON_IsNumber(t) ? t->valuedouble : 0;
+    double rv = cJSON_IsNumber(rh) ? rh->valuedouble : 0;
+    if (!cJSON_IsNumber(t) || !cJSON_IsNumber(rh)) {
+        // the missing offset keeps its current value; without a readable current calibration
+        // (no sensor on this board, out of memory) both must be passed
+        cJSON *cur = api_sensors_json();
+        const cJSON *cal = cJSON_GetObjectItem(cur, "calibration");
+        const cJSON *ct = cJSON_GetObjectItem(cal, "temp_offset_c");
+        const cJSON *crh = cJSON_GetObjectItem(cal, "rh_offset_pct");
+        const bool ok = cJSON_IsNumber(ct) && cJSON_IsNumber(crh);
+        if (ok) {
+            tv = cJSON_IsNumber(t) ? tv : ct->valuedouble;
+            rv = cJSON_IsNumber(rh) ? rv : crh->valuedouble;
+        }
+        cJSON_Delete(cur);
+        if (!ok) {
+            return mcp_result_error(res, "The current calibration is not available (no sensor on this board, or "
+                                         "out of memory): pass both temp_offset_c and rh_offset_pct.");
+        }
+    }
     char msg[MSG_LEN];
     if (api_sensor_calibrate(tv, rv, msg, sizeof msg) != ESP_OK) {
         return mcp_result_error(res, "%s", msg);

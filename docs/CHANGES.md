@@ -326,3 +326,7 @@ replaced the per-phase one (phase 13).
     capacity and never writes past it, and `au_src_read()` resamples each decoded block in
     pieces that fit (`au_rs_max_in()`). Host test `source low rates` (1000, 2000, 6000 and
     8000 Hz WAVs; ASan reported the overflow before the fix).
+  - MCP `sensor_set_calibration` with one offset read the other from the current calibration
+    without checking it exists (NULL dereference when `calibration` or a field is missing, for
+    example out of memory). It now answers a tool error asking for both offsets. On the GEEK the
+    tool is the "not available on this board" wrapper, so the handler is not reached there.

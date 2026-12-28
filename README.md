@@ -888,7 +888,7 @@ The full history, one entry per feature, is in [docs/CHANGES.md](docs/CHANGES.md
   Everything verified on the GEEK (see [Boards](#boards)); the e-paper env builds identically
   but still has to be reflashed and re-checked on its board.
 - **14.4 (review fixes):** audio resampler bounded (low-rate WAVs overflowed the resample
-  buffer).
+  buffer); MCP `sensor_set_calibration` NULL dereference fixed.
 
 ## License
 
