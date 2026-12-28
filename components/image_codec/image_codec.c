@@ -1064,8 +1064,12 @@ esp_err_t image_codec_render(const img_reader_t *in, const img_opts_t *opts, uin
     if (msg && ml) {
         msg[0] = '\0';
     }
-    if (!image_codec_valid_rotate(opts->rotate) || y0 < 0 || y0 + IMG_AREA_H > BOARD_DISP_H) {
+    if (!image_codec_valid_rotate(opts->rotate)) {
         return fail(msg, ml, ESP_ERR_INVALID_ARG, "rotate must be 0, 90, 180 or 270");
+    }
+    if (y0 < 0 || y0 + IMG_AREA_H > BOARD_DISP_H) {
+        return fail(msg, ml, ESP_ERR_INVALID_ARG, "image area row %d out of range (0..%d)", y0,
+                    BOARD_DISP_H - IMG_AREA_H);
     }
     const int64_t t0 = esp_timer_get_time();
     replay_t rp = { .in = in };

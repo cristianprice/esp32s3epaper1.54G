@@ -360,3 +360,5 @@ replaced the per-phase one (phase 13).
   - `lcd_init()` (ST7789, GEEK) releases everything it created on a failure (panel, panel IO,
     SPI bus, semaphores, DMA strip) and publishes the panel handle only on success, so a later
     call starts clean. Pending: build + test on the device.
+  - `image_codec_render()` reported an out-of-range image area row as "rotate must be ...";
+    it now says "image area row N out of range (0..M)". Pending: build + test.
