@@ -72,8 +72,8 @@ static esp_err_t get_wifi(httpd_req_t *req)
     return send_or_500(req, api_wifi_json());
 }
 
-// GET /api/wifi/scan: blocks this httpd task for up to 15 s (504 on timeout, 409 if a scan
-// is already running).
+// GET /api/wifi/scan: blocks this httpd task for up to 15 s (504 on timeout). A request that
+// arrives while a scan runs shares its results; 409 only if the Wi-Fi manager is busy.
 static esp_err_t get_wifi_scan(httpd_req_t *req)
 {
     char msg[MSG_LEN];
@@ -235,6 +235,10 @@ static esp_err_t post_power_off(httpd_req_t *req)
 // Registers the other files' routes first, then this table; returns the first error.
 esp_err_t device_api_register_rest(void)
 {
+    esp_err_t ierr = device_api_init();
+    if (ierr != ESP_OK) {
+        return ierr;
+    }
     // `available` false: the route answers 501 "not available on this board" (api_route()).
     const board_caps_t *b = board_caps();
     const struct {

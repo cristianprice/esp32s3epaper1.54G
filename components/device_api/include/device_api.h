@@ -88,7 +88,11 @@ cJSON *api_sensor_history_json(uint32_t minutes, uint32_t max_points);
 // Display state, current image, toolbar, last refresh and last image job. NULL if out of memory.
 cJSON *api_display_json(void);
 
-// Blocks until the scan finishes (up to 15 s). *out = {"networks":[...]}.
+// Creates the Wi-Fi scan semaphores; called by device_api_register_rest() before any route or
+// MCP tool can scan.
+esp_err_t device_api_init(void);
+// Blocks until the scan finishes (up to 15 s). *out = {"networks":[...]}. A caller arriving
+// while a scan runs shares that scan's results ("shared": true).
 esp_err_t api_wifi_scan(cJSON **out, char *msg, size_t len);
 // Joins a network after API_APPLY_DELAY_MS. ssid 1..32 chars, password empty or 8..64.
 // *out describes what happens next (expected address).

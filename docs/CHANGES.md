@@ -330,3 +330,8 @@ replaced the per-phase one (phase 13).
     without checking it exists (NULL dereference when `calibration` or a field is missing, for
     example out of memory). It now answers a tool error asking for both offsets. On the GEEK the
     tool is the "not available on this board" wrapper, so the handler is not reached there.
+  - Wi-Fi scan: a second scan request while one ran bumped the scan generation, so the first
+    caller timed out (504 after 15 s); the semaphore was created lazily without a lock. Now the
+    semaphores are created once in `device_api_init()` (from `device_api_register_rest()`), one
+    scan runs at a time, and a caller that arrives while a scan runs waits for it and gets the
+    same results (`"shared": true`). 409 only when the Wi-Fi manager itself is busy.
