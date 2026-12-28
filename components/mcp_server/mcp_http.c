@@ -50,14 +50,15 @@ static const char *TAG = "mcp_http";
 /* Inline requests wait at most this long for a running one (in httpd: the web app waits too). */
 #define INLINE_LOCK_WAIT_MS (CONFIG_MCP_LOCK_WAIT_MS < 2000 ? CONFIG_MCP_LOCK_WAIT_MS : 2000)
 
-static char s_session_id[33];
+static char s_session_id[33];         // random per boot; sent, never checked
 static uint32_t s_req_count;
-static SemaphoreHandle_t s_run_mtx;
+static SemaphoreHandle_t s_run_mtx;      // serialises execution (mcp_rpc_handle)
 static bool s_registered;
 
 static portMUX_TYPE s_budget_mux = portMUX_INITIALIZER_UNLOCKED;
 static size_t s_inflight;        // bytes of request bodies reserved
 
+/* A large body handed from an async worker to the "mcp" task; the worker waits on `done`. */
 typedef struct {
     const char *body;
     size_t len;
@@ -67,6 +68,8 @@ typedef struct {
 } exec_job_t;
 static QueueHandle_t s_exec_q;
 
+/* Reserves n bytes of the in-flight budget; *now is the amount in use afterwards. Spinlock,
+ * so callable from any task without blocking. */
 static bool budget_take(size_t n, size_t *now)
 {
     bool ok = false;
@@ -87,6 +90,7 @@ static void budget_give(size_t n)
     portEXIT_CRITICAL(&s_budget_mux);
 }
 
+/* Session id and CORS headers on every /mcp response. */
 static void set_common_headers(httpd_req_t *req)
 {
     httpd_resp_set_hdr(req, "Mcp-Session-Id", s_session_id);
@@ -189,6 +193,7 @@ static bool execute(const char *body, size_t len, char **out, size_t *out_len, u
     return true;
 }
 
+/* "mcp" task (internal-RAM stack): executes the bodies received by async workers. */
 static void exec_task(void *arg)
 {
     (void)arg;
@@ -276,6 +281,7 @@ static esp_err_t serve(httpd_req_t *req, bool in_worker)
     return err;
 }
 
+/* Async worker entry; returns the request's budget share when done. */
 static esp_err_t serve_async(httpd_req_t *req)
 {
     const size_t len = req->content_len;
@@ -284,6 +290,8 @@ static esp_err_t serve_async(httpd_req_t *req)
     return err;
 }
 
+/* POST /mcp in the httpd task: checks Content-Length against the per-body limit and the
+ * in-flight budget, then serves small bodies inline and hands large ones to an async worker. */
 static esp_err_t post_mcp(httpd_req_t *req)
 {
     const size_t len = req->content_len;
@@ -346,6 +354,8 @@ static esp_err_t options_mcp(httpd_req_t *req)
     return httpd_resp_send(req, NULL, 0);
 }
 
+/* Creates the run mutex, the exec queue and the "mcp" task, picks the session id and registers
+ * the four /mcp routes. Returns the first route registration error. */
 esp_err_t mcp_server_register_http(void)
 {
     if (s_registered) {

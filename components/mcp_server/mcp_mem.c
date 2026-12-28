@@ -38,6 +38,8 @@ void mcp_mem_init(void)
     if (s_hooks_installed) {
         return;
     }
+    /* http_server_json_init() installs an equivalent PSRAM-first allocator; whichever runs last
+     * wins, and both free with heap_caps_free(). */
     /* Global for all cJSON users in the firmware, which is what we want. */
     cJSON_Hooks hooks = {.malloc_fn = mcp_alloc, .free_fn = mcp_free};
     cJSON_InitHooks(&hooks);

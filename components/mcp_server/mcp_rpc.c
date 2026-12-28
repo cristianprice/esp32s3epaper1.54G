@@ -2,8 +2,9 @@
  * @file mcp_rpc.c
  * @brief JSON-RPC 2.0 parsing and MCP method dispatch.
  *
- * Runs in the http_server task under the MCP mutex (see mcp_http.c), one HTTP body at a
- * time. Handles single messages and batches; notifications and client
+ * Runs under the MCP run mutex (see mcp_http.c), one HTTP body at a time: in the http_server
+ * task for small bodies, in the "mcp" task for larger ones (over CONFIG_MCP_INLINE_MAX_KB).
+ * Handles single messages and batches; notifications and client
  * responses produce no output. Protocol errors use the standard JSON-RPC
  * codes; tool failures are reported inside a successful result with
  * `isError: true`, as MCP requires, so the LLM can read and correct them.
@@ -17,6 +18,7 @@
 
 static const char *TAG = "mcp_rpc";
 
+/* Standard JSON-RPC 2.0 error codes (specification section 5.1). */
 enum {
     RPC_PARSE_ERROR = -32700,
     RPC_INVALID_REQUEST = -32600,
@@ -30,6 +32,8 @@ static const char *const PROTOCOL_VERSIONS[] = {"2025-06-18", "2025-03-26", "202
 
 /* ---- Message builders --------------------------------------------------- */
 
+/* Response skeleton echoing the request id; id NULL gives "id": null, which JSON-RPC requires
+ * when the id could not be determined (parse error, invalid request). */
 static cJSON *make_response(const cJSON *id)
 {
     cJSON *resp = cJSON_CreateObject();
@@ -38,6 +42,7 @@ static cJSON *make_response(const cJSON *id)
     return resp;
 }
 
+/* Success response; takes ownership of result. */
 static cJSON *make_result(const cJSON *id, cJSON *result)
 {
     cJSON *resp = make_response(id);
@@ -45,6 +50,7 @@ static cJSON *make_result(const cJSON *id, cJSON *result)
     return resp;
 }
 
+/* Error response {code, message}; also logged. */
 static cJSON *make_error(const cJSON *id, int code, const char *msg)
 {
     ESP_LOGW(TAG, "rpc error %d: %s", code, msg);
@@ -90,6 +96,8 @@ char *mcp_rpc_error_json(int code, const char *msg)
 
 /* ---- Methods ------------------------------------------------------------ */
 
+/* MCP initialize: protocol version negotiation, capabilities (tools only, no list_changed
+ * notifications), serverInfo and the optional instructions text. */
 static cJSON *do_initialize(const cJSON *id, const cJSON *params)
 {
     /* Echo the client's version when we support it, otherwise offer ours. */
@@ -130,6 +138,7 @@ static cJSON *do_tools_list(const cJSON *id)
     return make_result(id, res);
 }
 
+/* Set at boot; a plain static read without a lock. */
 static mcp_call_hook_t s_call_hook;
 
 void mcp_server_set_call_hook(mcp_call_hook_t hook)
@@ -137,6 +146,8 @@ void mcp_server_set_call_hook(mcp_call_hook_t hook)
     s_call_hook = hook;
 }
 
+/* tools/call: a missing or unknown tool and non-object arguments are protocol errors (-32602);
+ * everything the tool reports, including a non-ESP_OK return, becomes a result with isError. */
 static cJSON *do_tools_call(const cJSON *id, const cJSON *params)
 {
     const char *name = cJSON_GetStringValue(cJSON_GetObjectItem(params, "name"));
@@ -231,6 +242,10 @@ static cJSON *handle_one(const cJSON *msg)
     return make_error(id, RPC_METHOD_NOT_FOUND, msg_buf);
 }
 
+/* Batches follow JSON-RPC 2.0 section 6: one response per request in the array, none for
+ * notifications, no reply at all when the batch held only notifications, and an empty array
+ * is an Invalid Request. `need` tracks whether some reply must be sent, so that an allocation
+ * failure falls back to the static MCP_RPC_OOM_JSON instead of an empty 202. */
 void mcp_rpc_handle(const char *body, size_t len, char **out_json, size_t *out_len)
 {
     mcp_mem_init();

@@ -30,6 +30,7 @@ static size_t s_count;
 static char *s_instructions;
 static SemaphoreHandle_t s_mtx;
 
+/* Registration mutex; also taken by find/list because a tool may still be registering. */
 static void lock(void)
 {
     /* Lazily created: registration may happen before mcp_server_start(). */
@@ -44,6 +45,8 @@ static void unlock(void)
     xSemaphoreGive(s_mtx);
 }
 
+/* The schema is parsed once here (after mcp_mem_init(), so into PSRAM) and duplicated into
+ * each tools/list reply. The tool struct itself is kept by pointer, not copied. */
 esp_err_t mcp_server_register_tool(const mcp_tool_t *tool)
 {
     mcp_mem_init();
@@ -79,6 +82,7 @@ esp_err_t mcp_server_register_tool(const mcp_tool_t *tool)
     return err;
 }
 
+/* Replaces the stored copy (PSRAM); NULL clears it. */
 void mcp_server_set_instructions(const char *text)
 {
     mcp_mem_init();
@@ -95,6 +99,7 @@ void mcp_server_set_instructions(const char *text)
     unlock();
 }
 
+/* Read without the mutex: instructions and tools are set at boot (see the file header). */
 const char *mcp_registry_instructions(void)
 {
     return s_instructions;
@@ -152,6 +157,7 @@ static char *vformat(const char *fmt, va_list ap)
     return buf;
 }
 
+/* Appends an MCP TextContent item; NULL text (allocation failed) becomes a placeholder. */
 static void add_text(mcp_result_t *r, const char *text)
 {
     cJSON *item = cJSON_CreateObject();
@@ -170,6 +176,7 @@ void mcp_result_text(mcp_result_t *r, const char *fmt, ...)
     mcp_free(text);
 }
 
+/* Replaces any earlier structured object; NULL obj is ignored. */
 void mcp_result_json(mcp_result_t *r, cJSON *obj)
 {
     if (!obj) {
@@ -182,6 +189,8 @@ void mcp_result_json(mcp_result_t *r, cJSON *obj)
     r->structured = obj;
 }
 
+/* MCP ImageContent item {type: "image", mimeType, data: base64}. The encoded size is
+ * 4 * ceil(len / 3) + 1 (NUL); the length check keeps that from overflowing size_t. */
 esp_err_t mcp_result_image(mcp_result_t *r, const char *mime, const uint8_t *data, size_t len)
 {
     if (!mime || !data || !len || len > (SIZE_MAX - 4) / 4 * 3) {
@@ -246,6 +255,7 @@ const char *mcp_arg_str(const cJSON *args, const char *key, const char *def)
     return cJSON_IsString(v) ? v->valuestring : def;
 }
 
+/* cJSON's valueint truncates a fraction and saturates at INT_MIN / INT_MAX. */
 int mcp_arg_int(const cJSON *args, const char *key, int def)
 {
     const cJSON *v = cJSON_GetObjectItemCaseSensitive(args, key);
