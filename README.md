@@ -79,7 +79,7 @@ not hidden:
 Build and flash one board: `pio run -e esp32s3geek -t upload` (or `-e esp32s3epaper154g`). Each
 env's upload port is that board's by-id USB serial path, so an env never flashes the other board.
 
-**GEEK verification (2026-12-28, firmware 150c053..e55d306).** The scripts are in `test/device/geek/`.
+**GEEK verification (2026-12-28, firmware 150c053..82bf4ef).** The scripts are in `test/device/geek/`.
 
 - **Boot:** LCD up in 17 ms per frame. TF card mounted: SDHC 4 GB, SDMMC 1-bit, 40 MHz.
 - **Memory, idle:** internal free 184 KB (minimum 131 KB, largest block 104 KB); PSRAM free
@@ -115,7 +115,11 @@ env's upload port is that board's by-id USB serial path, so an env never flashes
     chunks at once) leaves 502 KB free. The shared budget refuses MCP requests that do not fit.
   - Before: 97 KB at 150c053 with a 12 MP JPEG; 67 KB in the combined case before the shared
     budget. Minimum internal free 131 KB.
-- **Soak:** 10-minute quick soak on e55d306: PASS, 677 operations (REST, MCP, SD, FTP, HTTP and HTTPS, SNMP incl. a dataset, images), 0 errors, no reboot; internal minimum 128 KB, PSRAM free 1.30-1.42 MB during the run (583 KB minimum since boot, from the image setup).
+- **Soak:** 10-minute quick soak on 82bf4ef (the final firmware): PASS.
+  - 677 operations (REST, MCP, SD, FTP, HTTP and HTTPS, SNMP including a dataset, images),
+    0 errors, no reboot.
+  - Internal minimum 128 KB; PSRAM minimum since boot 1.26 MB.
+  - The same soak on e55d306 also passed.
 
 ## Features and status
 
