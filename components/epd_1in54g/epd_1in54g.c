@@ -1,3 +1,12 @@
+// Waveshare 1.54" e-Paper (G) driver; see epd_1in54g.h.
+//
+// Bus: SPI2_HOST at 20 MHz, mode 0, write only; CS and DC are plain GPIOs driven by this file.
+// The frame may be in PSRAM: it is copied through s_dma, a CHUNK-byte DMA-capable internal
+// buffer, and sent with polling transactions.
+//
+// Threading: s_lock serialises whole refresh cycles, so epd_show() and epd_show_color() may be
+// called from any task; a second caller waits for the running cycle (~20 s). The frame-buffer
+// helpers only touch the caller's buffer and take no lock.
 #include "epd_1in54g.h"
 
 #include <string.h>
@@ -18,6 +27,7 @@ static spi_device_handle_t s_spi;
 static uint8_t *s_dma;          // CHUNK bytes, DMA-capable internal RAM
 static SemaphoreHandle_t s_lock;
 
+// Sends len bytes in CHUNK-sized pieces through the DMA bounce buffer.
 static esp_err_t spi_write(const uint8_t *data, size_t len)
 {
     while (len > 0) {
@@ -34,6 +44,7 @@ static esp_err_t spi_write(const uint8_t *data, size_t len)
     return ESP_OK;
 }
 
+// DC low: a command byte. DC high (send_data): its parameters or frame data. CS framed by hand.
 static esp_err_t send_cmd(uint8_t cmd)
 {
     gpio_set_level(BOARD_EPD_DC, 0);
@@ -60,8 +71,11 @@ static esp_err_t send_data(const uint8_t *data, size_t len)
         if (e_ != ESP_OK) { return e_; } \
     } while (0)
 
+// Returns from the calling function when x fails.
 #define TRY(x) do { esp_err_t e_ = (x); if (e_ != ESP_OK) { return e_; } } while (0)
 
+// Waits for BUSY to go high (low means the controller is busy) after a 10 ms initial delay,
+// polling every 20 ms. ESP_ERR_TIMEOUT after BUSY_TIMEOUT_MS.
 static esp_err_t wait_idle(void)
 {
     vTaskDelay(pdMS_TO_TICKS(10));
@@ -75,6 +89,7 @@ static esp_err_t wait_idle(void)
     return ESP_OK;
 }
 
+// Hardware reset pulse (low for 20 ms); this also wakes the controller from deep sleep.
 static void hw_reset(void)
 {
     gpio_set_level(BOARD_EPD_RST, 1);
@@ -117,7 +132,7 @@ esp_err_t epd_bus_init(void)
         .sclk_io_num = BOARD_EPD_SCK,
         .quadwp_io_num = -1,
         .quadhd_io_num = -1,
-        .max_transfer_sz = CHUNK,
+        .max_transfer_sz = CHUNK,   // matches the bounce buffer
     };
     const spi_device_interface_config_t dev = {
         .clock_speed_hz = 20 * 1000 * 1000,
@@ -129,6 +144,8 @@ esp_err_t epd_bus_init(void)
     return spi_bus_add_device(SPI2_HOST, &dev, &s_spi);
 }
 
+// Reset and init sequence from Waveshare's example (0x4D and 0xE9 are used there without
+// documentation), then power on (0x04) and wait for BUSY.
 static esp_err_t panel_init(void)
 {
     gpio_set_level(BOARD_EPD_CS, 1);
@@ -145,6 +162,8 @@ static esp_err_t panel_init(void)
     return wait_idle();
 }
 
+// Power off (0x02), then deep sleep (0x07 with check code 0xA5). Deep sleep is sent even if the
+// power-off wait timed out; the power-off error is returned.
 static esp_err_t panel_sleep(void)
 {
     CMD(0x02, 0x00); // power off
@@ -153,12 +172,14 @@ static esp_err_t panel_sleep(void)
     return err;
 }
 
+// Panel supply on, with 10 ms to settle before the reset.
 static void rail_on(void)
 {
     board_epd_power(true);
     vTaskDelay(pdMS_TO_TICKS(10));
 }
 
+// Supply off, then the control lines low so they do not back-feed the unpowered panel.
 static void rail_off(void)
 {
     board_epd_power(false);
@@ -167,6 +188,8 @@ static void rail_off(void)
     gpio_set_level(BOARD_EPD_CS, 0);
 }
 
+// 0x10 starts the frame data, 0x12 refreshes the panel. Without buf the screen is filled with one
+// colour: color * 0x55 repeats the 2-bit code in all four pixels of a byte, sent row by row.
 static esp_err_t refresh(const uint8_t *buf, int color)
 {
     TRY(panel_init());
@@ -184,6 +207,8 @@ static esp_err_t refresh(const uint8_t *buf, int color)
     return wait_idle();
 }
 
+// One full power cycle under s_lock. The rail is switched off on every path; the refresh error
+// wins over the sleep error.
 static esp_err_t cycle(const uint8_t *buf, int color)
 {
     TRY(epd_bus_init());
@@ -211,6 +236,7 @@ void epd_buf_fill(uint8_t *buf, epd_color_t color)
     memset(buf, color * 0x55, EPD_BUF_LEN);
 }
 
+// Out-of-range coordinates are ignored.
 void epd_buf_set_pixel(uint8_t *buf, int x, int y, epd_color_t color)
 {
     if (x < 0 || y < 0 || x >= EPD_WIDTH || y >= EPD_HEIGHT) {
@@ -221,6 +247,7 @@ void epd_buf_set_pixel(uint8_t *buf, int x, int y, epd_color_t color)
     *b = (*b & ~(0x3 << shift)) | (color << shift);
 }
 
+// Out-of-range coordinates read as white.
 epd_color_t epd_buf_get_pixel(const uint8_t *buf, int x, int y)
 {
     if (x < 0 || y < 0 || x >= EPD_WIDTH || y >= EPD_HEIGHT) {
@@ -229,6 +256,7 @@ epd_color_t epd_buf_get_pixel(const uint8_t *buf, int x, int y)
     return (epd_color_t)((buf[y * EPD_ROW_LEN + x / 4] >> (6 - 2 * (x % 4))) & 0x3);
 }
 
+// Clipped to the screen pixel by pixel through epd_buf_set_pixel().
 void epd_buf_fill_rect(uint8_t *buf, int x, int y, int w, int h, epd_color_t color)
 {
     for (int j = y; j < y + h; j++) {
