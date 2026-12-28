@@ -1,3 +1,7 @@
+// Power-off sequence and reset/wake reporting (steps in power.h). The sequence runs in its own
+// "power_off" task (internal stack: the shutdown hooks it runs may touch flash). s_mux guards
+// s_running so that only one power-off can start. Everything but the reason strings is compiled
+// only when BOARD_HAS_PWR_BUTTON (not on the ESP32-S3-GEEK).
 #include "power.h"
 
 #include <string.h>
@@ -72,6 +76,7 @@ bool power_off_in_progress(void)
 }
 
 #if BOARD_HAS_PWR_BUTTON
+// Deep sleep woken by PWR (ext0, level low) and optionally by the timer. Does not return.
 static void deep_sleep(uint32_t wake_after_s)
 {
     if (rtc_gpio_is_valid_gpio(BOARD_BTN_PWR)) {
@@ -93,6 +98,7 @@ static void deep_sleep(uint32_t wake_after_s)
     esp_deep_sleep_start();
 }
 
+// Steps 1-5 of power.h. Never returns: the board loses power or enters deep sleep.
 static void power_task(void *arg)
 {
     (void)arg;

@@ -14,6 +14,10 @@
 //
 // wake_after_s > 0 adds a timer wake-up to step 5. It exists for remote tests (nobody can
 // press PWR from the network); a normal power-off passes 0.
+//
+// Boards: the sequence needs the PWR button and battery latch (BOARD_HAS_PWR_BUTTON). On the
+// ESP32-S3-GEEK (USB powered, BOOT only) power_off_start() returns ESP_ERR_NOT_SUPPORTED and
+// the REST/MCP callers answer "not available on this board".
 #pragma once
 
 #include <stdbool.h>
@@ -30,7 +34,9 @@ extern "C" {
 // the RTC domain after a deep-sleep wake.
 void power_boot_init(void);
 
-// ESP_ERR_INVALID_STATE if a power-off is already running.
+// Starts the sequence in the "power_off" task and returns at once. ESP_ERR_INVALID_STATE if a
+// power-off is already running, ESP_ERR_INVALID_ARG if wake_after_s > POWER_WAKE_AFTER_MAX_S,
+// ESP_ERR_NOT_SUPPORTED on boards without PWR button. reason is copied (log only).
 esp_err_t power_off_start(const char *reason, uint32_t wake_after_s);
 bool power_off_in_progress(void);
 
