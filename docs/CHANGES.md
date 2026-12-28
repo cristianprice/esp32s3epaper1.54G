@@ -309,3 +309,14 @@ replaced the per-phase one (phase 13).
   the TF card passes (50 MB REST/FTP with sha256, MCP chunked, remount), images, HTTP(S) and a
   10-minute soak pass. The TIME_WAIT fix is verified on the GEEK (a reused port connects after
   4-6 s, 127 s before).
+- **Phase 14.3: GEEK shared PSRAM budget**: a combined case (a large SNMP dataset walked, the
+  largest JPEG and MCP writes at once) left 67 KB of PSRAM. Now:
+  - The board has a shared budget of 820 KB: an image job reserves 680 KB (and waits for it),
+    and an MCP request reserves 2 x its body (or gets 503).
+  - JPEG input 256 KB; box filter to at most the target size.
+  - MCP 192 KB per request; SNMP-sim index 192 KB.
+  - Interlaced PNG 0.1 MP.
+  - No RTC drift or RTC warning without an RTC; LCD wording in the web app.
+
+  Worst case 502 KB free (combined), at least 768 KB free for single operations. E-paper: no
+  budget (unlimited), 0 warnings.

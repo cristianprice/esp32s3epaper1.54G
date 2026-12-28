@@ -28,14 +28,18 @@ image area, the status screen). Images are shown in full RGB565 colour without d
 (the `dither` option is accepted and ignored). The LCD updates at once, so there is no boot
 settle time, no minimum interval and no network hold. Only the chosen screen is saved in NVS.
 
-Memory budgets (2 MB PSRAM; about 1.4 MB is free at idle, and the worst cases below were
-measured to keep at least 400 KB free):
-- MCP requests: 256 KB each (about 180 KB of base64 data), 384 KB in flight. `sd_read` returns
-  at most 64 KB per call; `sd_write` takes chunks of about 128 KB of base64.
-- JPEG input: 384 KB and 8 MP at most. The decoder scales down to the smallest size that still
-  covers the 240x119 area, and decodes to RGB565 (at most 256 KB after scaling). Interlaced PNG
-  (decoded whole): up to 0.1 MP; non-interlaced PNG and BMP are streamed row by row. The web app re-encodes uploads to at most 800 px, so photos fit.
-- SNMP simulation: index budget 384 KB (the index then switches to sparse mode), block cache
+Memory budgets (2 MB PSRAM; about 1.42 MB is free at idle):
+- Shared PSRAM budget of 820 KB for the big transient users. An image job reserves 680 KB, and
+  waits up to 15 s for it. An MCP request reserves 2 x its body and gets 503 "device memory
+  busy, retry" when that does not fit. So an image decode and a large MCP request never run at
+  the same time, and at least 400 KB stays free.
+- MCP requests: 192 KB each (about 140 KB of base64 data), 288 KB in flight. `sd_read` returns at
+  most 64 KB per call; `sd_write` takes chunks of about 128 KB of base64.
+- JPEG input: 256 KB and 8 MP at most. The decoder scales down to the smallest size that still
+  covers the 240x119 area, decodes to RGB565 (at most 256 KB after scaling), and box-filters to
+  at most the target size. Interlaced PNG (decoded whole): up to 0.1 MP. Non-interlaced PNG and
+  BMP are streamed row by row. The web app re-encodes uploads to at most 800 px, so photos fit.
+- SNMP simulation: index budget 192 KB (larger datasets are indexed sparsely), block cache
   64 KB, live-edit overlays 128 KB.
 - HTTPS simulator: 1 session.
 - Wi-Fi dynamic RX buffers: 64 (TX buffers are the static default).

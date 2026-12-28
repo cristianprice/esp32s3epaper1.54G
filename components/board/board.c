@@ -31,6 +31,39 @@ const board_caps_t *board_caps(void)
     return &caps;
 }
 
+// ---- shared PSRAM budget ----
+
+static portMUX_TYPE s_psram_mux = portMUX_INITIALIZER_UNLOCKED;
+static size_t s_psram_used;
+
+bool board_psram_take(size_t bytes)
+{
+    bool ok = true;
+    portENTER_CRITICAL(&s_psram_mux);
+    if (BOARD_PSRAM_SHARED_BUDGET > 0 && s_psram_used + bytes > (size_t)BOARD_PSRAM_SHARED_BUDGET) {
+        ok = false;
+    } else {
+        s_psram_used += bytes;
+    }
+    portEXIT_CRITICAL(&s_psram_mux);
+    return ok;
+}
+
+void board_psram_give(size_t bytes)
+{
+    portENTER_CRITICAL(&s_psram_mux);
+    s_psram_used = s_psram_used >= bytes ? s_psram_used - bytes : 0;
+    portEXIT_CRITICAL(&s_psram_mux);
+}
+
+size_t board_psram_in_use(void)
+{
+    portENTER_CRITICAL(&s_psram_mux);
+    const size_t n = s_psram_used;
+    portEXIT_CRITICAL(&s_psram_mux);
+    return n;
+}
+
 #if BOARD_HAS_PWR_BUTTON
 void board_power_init(void)
 {

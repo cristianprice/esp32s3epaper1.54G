@@ -32,7 +32,7 @@ static const char *TAG = "mcp_display";
 #define D_COLOURS      "named (black, white, yellow, red, green, blue, cyan, orange, grey) or #rrggbb"
 #define D_DITHERED     ""
 #define D_REFRESH      " (instant)"
-#define D_DATA_MAX     "up to about 180 KB"
+#define D_DATA_MAX     "up to about 140 KB"
 #define D_STATUS_NOTE  "The LCD updates at once."
 #define D_DITHER_DESC  "accepted for compatibility and ignored: this board shows images in full colour"
 #define D_COLOR_SCHEMA "{\"type\":\"string\",\"description\":\"black, white, yellow, red, green, blue, cyan, orange, grey or #rrggbb\"}"

@@ -13,9 +13,9 @@ CONFIG_SPIRAM_TYPE_AUTO=y
 CONFIG_WIFI_MGR_AP_SSID="SimStation-GEEK"
 
 # Memory budgets for 2 MB of PSRAM (the e-paper board has 8 MB):
-# MCP: 256 KB per request (about 180 KB of base64 data; the parsed JSON and the decoded data
-# also take PSRAM while the call runs), 384 KB for all bodies in flight
-CONFIG_MCP_MAX_BODY_KB=256
-CONFIG_MCP_MAX_INFLIGHT_KB=384
+# MCP: 192 KB per request (about 140 KB of base64 data; the parsed JSON and the decoded data
+# also take PSRAM while the call runs, see BOARD_PSRAM_SHARED_BUDGET), 288 KB in flight
+CONFIG_MCP_MAX_BODY_KB=192
+CONFIG_MCP_MAX_INFLIGHT_KB=288
 # Wi-Fi dynamic RX buffers come from PSRAM: half the e-paper board's count
 CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=64

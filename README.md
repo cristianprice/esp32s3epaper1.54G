@@ -67,14 +67,14 @@ not hidden:
 | Toolbar / status screen | Wi-Fi + IP, battery or USB; PWR toggles the status screen | Wi-Fi + IP, USB; BOOT (short press) toggles the status screen |
 | Image area | 200x190 | 240x119 |
 | TF card | SDMMC 1-bit (CLK 39, CMD 41, D0 40) | SDMMC 1-bit on the vendor's SPI lines (CLK 36, CMD 35, D0 37, D3 34 held high) |
-| FTP, HTTP(S) simulation, SNMP agent and simulation, web, REST, MCP | yes | yes (HTTPS: 1 session; MCP requests up to 256 KB) |
+| FTP, HTTP(S) simulation, SNMP agent and simulation, web, REST, MCP | yes | yes (HTTPS: 1 session; MCP requests up to 192 KB) |
 | Audio (record, play, live listen, beeps) | yes | not available |
 | Temperature / humidity (SHTC3) | yes | not available |
 | RTC (PCF85063) | yes | not available: time from NTP only |
 | Battery, power off | yes | not available (USB powered) |
 | ENTITY-MIB rows | 18 (chassis ... battery, sensors) | chassis, ESP32-S3R2, CPU, Wi-Fi radio, LCD, TF slot, SD card, Wi-Fi RSSI sensor, USB-A port |
 | ssAudioState | idle / recording / playing / paused | notAvailable(6) |
-| PSRAM budgets | JPEG 4 MB in, 50 MP, 2 MB decoded; MCP 2 MB per request; SNMP-sim index 3 MB | JPEG 384 KB in, 8 MP, 256 KB decoded (RGB565); MCP 256 KB per request, `sd_read` 64 KB per call; SNMP-sim index 384 KB, cache 64 KB, overlays 128 KB |
+| PSRAM budgets | JPEG 4 MB in, 50 MP, 2 MB decoded; MCP 2 MB per request; SNMP-sim index 3 MB | JPEG 256 KB in, 8 MP, 256 KB decoded (RGB565); MCP 192 KB per request, `sd_read` 64 KB per call; SNMP-sim index 192 KB, cache 64 KB, overlays 128 KB; an 820 KB shared budget keeps an image decode and a large MCP request from running at once |
 
 Build and flash one board: `pio run -e esp32s3geek -t upload` (or `-e esp32s3epaper154g`). Each
 env's upload port is that board's by-id USB serial path, so an env never flashes the other board.
@@ -103,14 +103,18 @@ env's upload port is that board's by-id USB serial path, so an env never flashes
   - MCP `sd_*`: chunked 1 MB `sd_write` and `sd_read`; unmount and remount over REST.
   - A physical pull and reinsert is a user check.
 - **Images** (`geek_img.py`):
-  - 1600x1200 JPEG 0.44 s; 8 MP JPEG 0.8 s (decoded at 1/8); PNG with alpha 0.53 s; BMP 0.22 s.
-  - 12 MP and over-384-KB JPEGs are refused (413); colour drawing works.
+  - 1600x1200 JPEG 0.44 s; 8 MP JPEG 0.8 s (decoded at 1/8); PNG with alpha 0.5 s; BMP 0.2 s.
+  - JPEGs over 256 KB or 8 MP are refused (413); colour drawing works.
   - Previews are 240x135 RGB PNGs.
 - **HTTP(S) simulation** (`geek_http.sh`): 8/8, including a 300 KB static file over HTTP and
   HTTPS (TLS handshake 0.38 s).
 - **PSRAM worst cases** (`geek_worst.py`):
-  - Covered: the largest JPEG, about 250 KB MCP requests, and parallel REST and FTP transfers.
-  - Minimum PSRAM free 584 KB (97 KB before the GEEK budgets); minimum internal free 131 KB.
+  - Single operations (the largest JPEG from the card or as a raw body, about 185 KB MCP
+    requests, parallel REST and FTP transfers) leave at least 768 KB free.
+  - The combined case (linux-full-walk indexed and walked, the largest JPEG and MCP `sd_write`
+    chunks at once) leaves 502 KB free. The shared budget refuses MCP requests that do not fit.
+  - Before: 97 KB at 150c053 with a 12 MP JPEG; 67 KB in the combined case before the shared
+    budget. Minimum internal free 131 KB.
 - **Soak:** 10-minute quick soak on e55d306: PASS, 677 operations (REST, MCP, SD, FTP, HTTP and HTTPS, SNMP incl. a dataset, images), 0 errors, no reboot; internal minimum 128 KB, PSRAM free 1.30-1.42 MB during the run (583 KB minimum since boot, from the image setup).
 
 ## Features and status
@@ -763,10 +767,11 @@ removed):
 - **Wi-Fi:** 2.4 GHz only; station or soft-AP, not both; on battery the station uses modem
   sleep, so round trips take up to about 200 ms more.
 - **ESP32-S3-GEEK (2 MB PSRAM):**
-  - MCP requests are capped at 256 KB (about 180 KB of base64 data) and `sd_read` at 64 KB per call.
-  - JPEG images: at most 384 KB and 8 MP; the web app re-encodes uploads, so this only limits
+  - MCP requests are capped at 192 KB (about 140 KB of base64 data) and `sd_read` at 64 KB per call.
+  - A large MCP request can get 503 "device memory busy, retry" while an image is decoded.
+  - JPEG images: at most 256 KB and 8 MP; the web app re-encodes uploads, so this only limits
     REST and MCP.
-  - SNMP simulation: 384 KB of index (larger datasets are indexed sparsely) and 128 KB of unsaved edits.
+  - SNMP simulation: 192 KB of index (larger datasets are indexed sparsely) and 128 KB of unsaved edits.
   - Audio, sensors, RTC, battery and power off are not available (no hardware).
 - **TIME_WAIT port reuse on 8080 (fix committed; verified on the GEEK, e-paper board pending):** the device
   closes first on `Connection: close`, so it keeps each connection in TIME_WAIT for 2 x
@@ -874,7 +879,7 @@ The full history, one entry per feature, is in [docs/CHANGES.md](docs/CHANGES.md
 - **14 (boards):** board profiles (`boards/epaper154g`, `boards/geek`) and a second board,
   the Waveshare ESP32-S3-GEEK: ST7789 colour LCD backend, RGB565 image pipeline, SDMMC 1-bit
   TF card on its SPI lines, "not available on this board" gating of audio, sensors and power off
-  in REST, MCP, web and SNMP, per-board PSRAM budgets (GEEK worst case 584 KB free); http_sim
+  in REST, MCP, web and SNMP, per-board PSRAM budgets and a shared PSRAM budget on the GEEK (worst case 502 KB free); http_sim
   PEM-pair leak on TLS identity errors fixed; board-aware device tests and `test/device/geek/`.
   Everything verified on the GEEK (see [Boards](#boards)); the e-paper env builds identically
   but still has to be reflashed and re-checked on its board.

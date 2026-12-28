@@ -4,6 +4,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stddef.h>
 #include "driver/gpio.h"
 #include "driver/i2c_master.h"
 #include "esp_err.h"
@@ -37,6 +38,12 @@ typedef struct {
 } board_caps_t;
 
 const board_caps_t *board_caps(void);
+
+// Shared PSRAM budget (BOARD_PSRAM_SHARED_BUDGET bytes; 0 = unlimited, every take succeeds) for
+// the big transient PSRAM users: image jobs and large MCP requests. take() never blocks.
+bool board_psram_take(size_t bytes);
+void board_psram_give(size_t bytes);
+size_t board_psram_in_use(void);
 
 // Configures the power-control pins (e-paper board: latches battery power on and leaves the
 // e-paper and audio rails off; boards without them: nothing). Releases any pad hold left by a

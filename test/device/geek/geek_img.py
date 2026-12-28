@@ -42,7 +42,7 @@ imgs = {
     "geek-photo.jpg": enc(photo(1600, 1200), "JPEG", quality=88),
     "geek-8mp.jpg": enc(photo(3264, 2448), "JPEG", quality=85),   # 8.0 MP, the largest allowed
     "geek-12mp.jpg": enc(photo(4000, 3000), "JPEG", quality=80),  # over the 8 MP cap: refused
-    "geek-big-q98.jpg": enc(photo(2400, 1800), "JPEG", quality=98),  # file over 384 KB: refused
+    "geek-big-q98.jpg": enc(photo(2400, 1800), "JPEG", quality=98),  # file over the 256 KB cap: refused
     "geek-alpha.png": enc(photo(640, 480).convert("RGBA"), "PNG"),
     "geek-small.bmp": enc(photo(320, 240), "BMP"),
 }

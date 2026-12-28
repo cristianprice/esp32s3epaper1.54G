@@ -248,8 +248,16 @@ static esp_err_t sink_init(sink_t *s, const img_opts_t *o, int W0, int H0, int d
     if (s->sy0 + s->sh > dh) s->sy0 = dh - s->sh;
     if (s->sx0 < 0) { s->sx0 = 0; s->sw = dw; }
     if (s->sy0 < 0) { s->sy0 = 0; s->sh = dh; }
+#if BOARD_PSRAM_SMALL
+    // 2 MB PSRAM: box-filter to at most the target size (bilinear then scales up by < 2x), so
+    // the intermediate RGB888 copy is at most the target area (240x119x3 = 86 KB), not 1..2x
+    // the target in each direction (up to 4x the area).
+    s->kx = (s->sw + s->g.tw - 1) / s->g.tw;
+    s->ky = (s->sh + s->g.th - 1) / s->g.th;
+#else
     s->kx = s->sw / s->g.tw;
     s->ky = s->sh / s->g.th;
+#endif
     if (s->kx < 1) s->kx = 1;
     if (s->ky < 1) s->ky = 1;
     s->iw = s->sw / s->kx;

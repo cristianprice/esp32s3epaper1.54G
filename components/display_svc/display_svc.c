@@ -100,6 +100,7 @@ static QueueHandle_t s_jobs;
 // queued, a job is always waited for to the end.
 static SemaphoreHandle_t s_job_gate;
 #define JOB_GATE_WAIT_MS 30000
+#define IMG_PSRAM_WAIT_MS 15000   // wait for the shared PSRAM budget (BOARD_IMG_JOB_PSRAM)
 static display_job_stats_t s_job_stats;   // guarded by s_img_mtx
 // Low-water marks while a job runs, sampled every 2 ms by an esp_timer (heap_caps' own local
 // minimum monitor would hide these lows from the global minimum afterwards).
@@ -1217,7 +1218,28 @@ static void serve_jobs(TickType_t wait)
         esp_timer_start_periodic(s_sampler, 2000);
     }
     const int64_t t0 = esp_timer_get_time();
-    j->err = run_job(j);
+    // 2 MB PSRAM boards: reserve the job's PSRAM in the board's shared budget first (an MCP
+    // request in flight may hold it; wait up to IMG_PSRAM_WAIT_MS).
+    // An image already in memory (REST raw body, MCP data) is decoded in place: no file copy.
+#if BOARD_IMG_JOB_PSRAM
+    const size_t need = j->type == JOB_CLEAR ? 0 : j->data ? BOARD_IMG_JOB_PSRAM - IMG_MAX_FILE_BYTES : BOARD_IMG_JOB_PSRAM;
+#else
+    const size_t need = 0;   // no shared PSRAM budget on this board
+#endif
+    bool reserved = need == 0;
+    for (int w = 0; !reserved && w < IMG_PSRAM_WAIT_MS; w += 50) {
+        reserved = board_psram_take(need);
+        if (!reserved) {
+            vTaskDelay(pdMS_TO_TICKS(50));
+        }
+    }
+    if (reserved) {
+        j->err = run_job(j);
+        board_psram_give(need);
+    } else {
+        snprintf(j->res->msg, sizeof j->res->msg, "display busy: device memory in use by other requests, retry");
+        j->err = ESP_ERR_TIMEOUT;
+    }
     const uint32_t ms = (uint32_t)((esp_timer_get_time() - t0) / 1000);
     if (s_sampler) {
         esp_timer_stop(s_sampler);
@@ -1284,11 +1306,16 @@ static void boot_load(void)
     }
     display_result_t *res = heap_caps_calloc(1, sizeof *res, MALLOC_CAP_SPIRAM);
     esp_err_t err = ESP_ERR_NO_MEM;
+    // Nothing else is running this early; take the shared PSRAM budget anyway (best effort).
+    const bool reserved = BOARD_IMG_JOB_PSRAM && board_psram_take(BOARD_IMG_JOB_PSRAM);
     if (res) {
         err = sd_is_mounted() ? decode_file(cur.path, &cur.opts, s_work, res) : ESP_ERR_INVALID_RESPONSE;
         if (err == ESP_ERR_INVALID_RESPONSE && res->msg[0] == '\0') {
             snprintf(res->msg, sizeof res->msg, "no SD card");
         }
+    }
+    if (reserved) {
+        board_psram_give(BOARD_IMG_JOB_PSRAM);
     }
     xSemaphoreGive(s_job_gate);
     img_lock();

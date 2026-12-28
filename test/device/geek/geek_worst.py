@@ -51,18 +51,20 @@ def noisy(w, h, q):
     return b.getvalue()
 
 mem("start")
-# 1. largest JPEG accepted: 8 MP, file just under 384 KB
+# 1. largest JPEG accepted: 8 MP, file just under 256 KB (GEEK)
 best = None
 for q in range(100, 10, -2):
     data = noisy(3264, 2448, q)
-    if len(data) <= 384 * 1024:
+    if len(data) <= 256 * 1024:
         best = data
         break
 print(f"8 MP JPEG at q{q}: {len(best)} B")
-req("PUT", "/api/sd/file?path=/images/worst-8mp.jpg", best, "application/octet-stream")
-st, b = req("POST", "/api/display/image", {"path": "/images/worst-8mp.jpg", "fit": "fit"})
+# a new name each run: the file on the screen is locked against overwriting
+JPG = f"/images/worst-8mp-{int(time.time())}.jpg"
+req("PUT", "/api/sd/file?path=" + JPG, best, "application/octet-stream")
+st, b = req("POST", "/api/display/image", {"path": JPG, "fit": "fit"})
 j = json.loads(b) if b[:1] == b"{" else {}
-print("set 8 MP / 384 KB JPEG:", st, j.get("last_job") or b[:150])
+print("set largest 8 MP JPEG:", st, j.get("last_job") or b[:150])
 mem("after largest JPEG (file on the card)")
 st, b = req("POST", "/api/display/image?dry_run=1&name=x.jpg", best, "image/jpeg")
 print("dry run of the same JPEG as a raw body:", st, len(b))
@@ -71,12 +73,12 @@ mem("after largest JPEG as a raw upload body (dry run)")
 small = None
 for q in range(90, 10, -5):
     d = noisy(1600, 1200, q)
-    if len(base64.b64encode(d)) <= 250 * 1024:
+    if len(base64.b64encode(d)) <= 185 * 1024:
         small = d
         break
 st, r = mcp("display_set_image", {"data": base64.b64encode(small).decode(), "name": "worst-mcp.jpg", "dry_run": True})
 print(f"MCP display_set_image dry run, {len(small)} B JPEG as base64:", st, r)
-mem("after MCP display_set_image (~250 KB request)")
+mem("after MCP display_set_image (~185 KB request)")
 # 3. MCP sd_write 128 KB chunks x4 and sd_read 64 KB
 blob = os.urandom(512 * 1024)
 for i in range(0, len(blob), 128 * 1024):
@@ -129,7 +131,7 @@ if os.path.exists(real):
     th = [threading.Thread(target=walk), threading.Thread(target=mcpw)]
     for t in th:
         t.start()
-    st, b = req("POST", "/api/display/image", {"path": "/images/worst-8mp.jpg", "fit": "fill"})
+    st, b = req("POST", "/api/display/image", {"path": JPG, "fit": "fill"})
     j = json.loads(b) if b[:1] == b"{" else {}
     print("combined: set 8 MP JPEG during the walk and the MCP writes:", st, (j.get("last_job") or {}).get("psram_min_free"))
     for t in th:

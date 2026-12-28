@@ -12,7 +12,7 @@
 // Chunk advice for sd_write, from the board's MCP request limit (CONFIG_MCP_MAX_BODY_KB).
 #if BOARD_PSRAM_SMALL
 #define SD_CHUNK_TEXT   "~128 KB"
-#define SD_REQ_CAP_TEXT "256 KB"
+#define SD_REQ_CAP_TEXT "192 KB"
 #else
 #define SD_CHUNK_TEXT   "~512 KB"
 #define SD_REQ_CAP_TEXT "2 MB"

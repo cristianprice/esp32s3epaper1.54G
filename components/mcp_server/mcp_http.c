@@ -18,6 +18,7 @@
  * so the web app keeps answering while a megabyte arrives. Execution is serialised by one
  * mutex: tool calls run strictly one at a time.
  */
+#include "board.h"
 #include "mcp_internal.h"
 
 #include <stdio.h>
@@ -77,6 +78,14 @@ static bool budget_take(size_t n, size_t *now)
     }
     *now = s_inflight;
     portEXIT_CRITICAL(&s_budget_mux);
+    // Also the board's shared PSRAM budget (2 MB boards; unlimited elsewhere): body, parsed
+    // JSON and decoded data, about 2 x the body (measured), while the request runs.
+    if (ok && !board_psram_take(2 * n)) {
+        portENTER_CRITICAL(&s_budget_mux);
+        s_inflight -= n;
+        portEXIT_CRITICAL(&s_budget_mux);
+        ok = false;
+    }
     return ok;
 }
 
@@ -85,6 +94,7 @@ static void budget_give(size_t n)
     portENTER_CRITICAL(&s_budget_mux);
     s_inflight = s_inflight >= n ? s_inflight - n : 0;
     portEXIT_CRITICAL(&s_budget_mux);
+    board_psram_give(2 * n);
 }
 
 static void set_common_headers(httpd_req_t *req)

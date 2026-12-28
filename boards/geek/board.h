@@ -59,12 +59,19 @@
 #define BOARD_PSRAM_SMALL          1
 // Worst cases measured on the device must leave >= 400 KB of PSRAM free (about 1.2 MB is free
 // at idle): a JPEG job holds the file, the decoded picture and the box-filtered copy at once.
-#define BOARD_IMG_MAX_FILE_BYTES   (384u * 1024)         // JPEG input, decoded from PSRAM whole
+#define BOARD_IMG_MAX_FILE_BYTES   (256u * 1024)         // JPEG input, decoded from PSRAM whole
 #define BOARD_IMG_MAX_DECODED      (256u * 1024)         // RGB565 bytes of a JPEG after its scaling
 #define BOARD_IMG_MAX_PIXELS       (8u * 1000 * 1000)    // JPEG width x height (8 MP at 1/8: 250 KB)
 #define BOARD_IMG_MAX_INTERLACED   (100u * 1000)         // pixels of an interlaced PNG (held whole: 400 KB RGBA)
+// Shared PSRAM budget for the big transient users, so that two of them at once cannot run the
+// PSRAM out: an image job reserves BOARD_IMG_JOB_PSRAM (waits for it; less the input file when
+// the image is already in memory), an MCP request reserves its body plus the parsed JSON and
+// decoded data: 2 x the body, measured; 503 "device memory busy" if it does not fit). Idle free
+// PSRAM is about 1.42 MB, so even with the SNMP-sim index at its budget >= 400 KB stay free.
+#define BOARD_PSRAM_SHARED_BUDGET  (820u * 1024)
+#define BOARD_IMG_JOB_PSRAM        (680u * 1024)   // measured peak of the largest JPEG: ~660 KB
 // SNMP simulation: index of all datasets, block cache, live-edit overlays
-#define BOARD_SNMP_SIM_INDEX_BUDGET   (384u * 1024)
+#define BOARD_SNMP_SIM_INDEX_BUDGET   (192u * 1024)
 #define BOARD_SNMP_SIM_CACHE_SIZE     (64u * 1024)
 #define BOARD_SNMP_SIM_OVERLAY_BUDGET (128u * 1024)
 #define BOARD_IMG_JPEG_MIN_RATIO   1                     // decoder scaling keeps >= this x the target

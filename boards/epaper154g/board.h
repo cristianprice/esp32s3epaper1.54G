@@ -74,6 +74,9 @@
                                                          // (decoded to RGB565 if BOARD_PSRAM_SMALL)
 #define BOARD_IMG_MAX_PIXELS       (50u * 1000 * 1000)   // JPEG width x height (decoded scaled down)
 #define BOARD_IMG_MAX_INTERLACED   (1000u * 1000)        // pixels of an interlaced PNG
+// Shared PSRAM budget for big transient users: 0 = no limit (8 MB PSRAM)
+#define BOARD_PSRAM_SHARED_BUDGET  0
+#define BOARD_IMG_JOB_PSRAM        0
 // SNMP simulation: index of all datasets, block cache, live-edit overlays
 #define BOARD_SNMP_SIM_INDEX_BUDGET   (3u * 1024 * 1024)
 #define BOARD_SNMP_SIM_CACHE_SIZE     (256u * 1024)

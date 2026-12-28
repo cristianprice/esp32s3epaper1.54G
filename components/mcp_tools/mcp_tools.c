@@ -300,7 +300,7 @@ esp_err_t mcp_tools_register_core(void)
         "first. The screen has a 16 px toolbar and a 240x119 image area: "
         "display_set_image (JPEG/PNG/BMP from the card or base64, shown in full colour; dry_run=true "
         "returns a PNG preview), display_draw (text and shapes, named colours or #rrggbb), "
-        "display_get_image (PNG of the screen). Requests are limited to 256 KB (2 MB of PSRAM). "
+        "display_get_image (PNG of the screen). Requests are limited to 192 KB (2 MB of PSRAM). "
         "The device also simulates"
 #endif
         " an HTTP(S) device on ports 80/443 from "
