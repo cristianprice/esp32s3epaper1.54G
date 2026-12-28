@@ -1,3 +1,6 @@
+// PCF85063 RTC driver (see rtc_pcf85063.h). No lock of its own: the ESP-IDF I2C master driver
+// serialises access to the shared bus. Callers are net_services_init() at boot and the
+// esp_timer RTC write after an SNTP sync. Every call blocks for at most I2C_TIMEOUT per transfer.
 #include "rtc_pcf85063.h"
 
 #include <string.h>
@@ -14,6 +17,7 @@ static const char *TAG = "rtc";
 
 static i2c_master_dev_handle_t s_dev;
 
+// The time registers are BCD.
 static uint8_t bcd2dec(uint8_t v) { return (uint8_t)((v >> 4) * 10 + (v & 0x0F)); }
 static uint8_t dec2bcd(int v) { return (uint8_t)(((v / 10) << 4) | (v % 10)); }
 
@@ -29,6 +33,8 @@ static int64_t days_from_civil(int y, int m, int d)
     return era * 146097 + doe - 719468;
 }
 
+// Adds the device to the board bus (100 kHz) and makes sure the clock runs in 24 h mode. Returns
+// the I2C error if the chip does not answer, so the caller can treat the RTC as absent.
 esp_err_t rtc_pcf85063_init(void)
 {
     if (s_dev != NULL) {
@@ -63,6 +69,8 @@ esp_err_t rtc_pcf85063_get(time_t *out)
     if (s_dev == NULL) {
         return ESP_ERR_INVALID_STATE;
     }
+    // One burst read of seconds, minutes, hours, days, weekdays, months, years (0x04..0x0A);
+    // the masks drop the bits that are not part of each value. The weekday is not needed.
     uint8_t b[7];
     const uint8_t reg = REG_SECONDS;
     esp_err_t err = i2c_master_transmit_receive(s_dev, &reg, 1, b, sizeof b, I2C_TIMEOUT);
@@ -89,6 +97,7 @@ esp_err_t rtc_pcf85063_get(time_t *out)
     return ESP_OK;
 }
 
+// Writes all seven time registers in one burst starting at REG_SECONDS.
 esp_err_t rtc_pcf85063_set(time_t t)
 {
     if (s_dev == NULL) {

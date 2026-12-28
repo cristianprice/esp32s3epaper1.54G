@@ -5,6 +5,10 @@
 // (default Europe/Bucharest, "EET-2EEST,M3.5.0/3,M10.5.0/4"). At boot the RTC is read (if its
 // oscillator ran the whole time). SNTP (pool.ntp.org) syncs on every station (re)connect and
 // then hourly; every sync is written back to the RTC and the RTC drift is logged.
+//
+// Threading: the getters and formatters are non-blocking and may be called from any task. The
+// setters write NVS (flash), so call them from a task whose stack is in internal RAM.
+// net_services_init() reads the RTC over I2C (blocks up to about 100 ms per transfer).
 #pragma once
 
 #include <stdbool.h>
@@ -31,8 +35,10 @@ typedef enum {
 
 // First thing after NVS init: applies the saved time zone (setenv TZ + tzset).
 void net_services_tz_init(void);
+// Current POSIX TZ string (static buffer).
 const char *net_services_tz(void);
 // Validates (1..63 printable chars, starts with a letter or '<'), applies and saves.
+// ESP_ERR_INVALID_ARG for a bad string, or the NVS error (then nothing changes).
 esp_err_t net_services_set_tz(const char *posix_tz);
 // Unix time of the last SNTP sync (0 = never) and the RTC-minus-NTP drift seen then (s).
 time_t net_services_last_sync_epoch(void);
@@ -52,14 +58,18 @@ esp_err_t net_services_start(void);
 // the display's network line.
 void net_services_on_wifi(const wifi_mgr_status_t *st, void *ctx);
 
+// Current hostname (static buffer).
 const char *net_services_hostname(void);
 // Validates (wifi_manager_hostname_valid), saves to NVS, applies to DHCP and mDNS.
+// ESP_ERR_INVALID_ARG for a bad name, or the NVS error (then nothing changes).
 esp_err_t net_services_set_hostname(const char *hostname);
 
 // Adds an mDNS service on this host (later phases: _ftp._tcp, _snmp._udp ...).
+// ESP_ERR_INVALID_STATE before net_services_start() or when mDNS failed to start.
 esp_err_t net_services_mdns_add(const char *type, const char *proto, uint16_t port,
                                 const char *txt_key, const char *txt_value);
 
+// Where the system clock came from, and its name ("none", "rtc", "sntp") for JSON.
 net_time_source_t net_services_time_source(void);
 const char *net_services_time_source_name(net_time_source_t src);
 // esp_timer time of the last SNTP sync, 0 = never.
