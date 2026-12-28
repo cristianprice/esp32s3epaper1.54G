@@ -1,6 +1,15 @@
 // SNMP agent: boot glue with the SNMP simulator, shared service functions and the /api/snmp
 // REST routes (see snmp_api.h). Every handler is a thin wrapper around snmp_agent_json.h, the
 // same functions the MCP tools call.
+//
+// Tasks: the dataset callbacks run in the agent's SNMP task (one packet at a time), the
+// application hooks in its poll (once from snmp_agent_start() in app_main, then in the SNMP
+// task), the trap-done hook in the agent's snmp_trap worker, the
+// REST handlers in the 8080 server task or an http_server async worker (POST /api/snmp/trap).
+// Large temporaries (config copy, audio state) are PSRAM allocations, not stack.
+// Per board: the simulator's memory budgets come from board.h (BOARD_SNMP_SIM_*; the GEEK's are
+// far smaller, see boards/geek/board.h), and on a board without audio ssAudioState reports
+// notAvailable and the trap_sent beep is a no-op of the audio stub.
 #include <stddef.h>
 #include <stdio.h>
 #include <string.h>
@@ -38,6 +47,7 @@ _Static_assert(sizeof(((snmp_sim_value_t *)0)->v) == sizeof(((snmp_agent_value_t
 #define SIM_VAL(p) ((snmp_sim_value_t *)(void *)(p))
 #define SIM_CVAL(p) ((const snmp_sim_value_t *)(const void *)(p))
 
+// snmp_sim error -> agent dataset result (snmp_agent INTEGRATION.md section 8).
 static snmp_agent_ds_result_t ds_map(snmp_sim_err_t e)
 {
     switch (e) {
@@ -141,11 +151,9 @@ static bool hook_image_path(char *out, size_t len, void *ctx)
     return true;
 }
 
-// No audio service in this firmware yet: 0 = unknown (ssAudioState unknown(1)). The audio
-// integration replaces this with the audio service state (1 idle, 2 recording, 3 playing,
-// 4 paused).
-// ssAudioState: 1 idle, 2 recording, 3 playing, 4 paused, 5 not available on this board (the
-// agent adds 1 for the MIB enum).
+// Returns 0 = unknown (no memory for the state copy), else for ssAudioState: 1 idle,
+// 2 recording, 3 playing, 4 paused, 5 not available on this board (the agent adds 1 for the
+// MIB enum).
 // Live listen without a recording (monitoring) writes no file, so it reports idle. Called by the
 // agent's poll: once from snmp_agent_start() (app_main, 4 KB stack), then only from the SNMP
 // task, so the calls never overlap. The 0.6 KB state copy lives in PSRAM, not on the stack.
@@ -197,6 +205,7 @@ static uint32_t uptime_cs(void)
     return (uint32_t)(esp_timer_get_time() / 10000);
 }
 
+// sd_service listener (one of its event slots): tells the simulator whether the card is there.
 static void on_sd_event(sd_event_t ev, void *arg)
 {
     (void)arg;
@@ -215,6 +224,8 @@ static void on_sd_write(const char *abs_path, bool begin, void *arg)
     }
 }
 
+// Tells the simulator the agent's read community, so a dataset of the same name is flagged
+// and never served (the real MIBs win). The config copy is in PSRAM, not on the stack.
 static void sync_community(void)
 {
     snmp_agent_config_t *cfg = heap_caps_malloc(sizeof *cfg, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -225,6 +236,8 @@ static void sync_community(void)
     }
 }
 
+// Starts snmp_sim, wires SD events and the /snmp write hook, and installs the dataset
+// resolver. Runs in sim_init_task below.
 static esp_err_t sim_start(void)
 {
     snmp_sim_config_t c;
@@ -290,6 +303,8 @@ esp_err_t api_snmp_start(void)
         ESP_LOGE(TAG, "SNMP simulator: init did not finish in 15 s");
         return ESP_ERR_TIMEOUT;   // the task is left alone; it gives the semaphore when done
     }
+    // The task gives the semaphore just before it suspends itself: wait (at most 100 ticks)
+    // until it really is suspended before deleting it.
     for (int i = 0; i < 100 && eTaskGetState(t) != eSuspended; i++) {
         vTaskDelay(1);
     }
@@ -332,6 +347,7 @@ esp_err_t api_snmp_set_config(const cJSON *in, char *msg, size_t msg_len)
 
 // ---- REST ----
 
+// HTTP status for an agent API error (config and user calls).
 static const char *status_for(esp_err_t err)
 {
     switch (err) {
@@ -377,6 +393,8 @@ static esp_err_t get_users(httpd_req_t *req)
     return send_or_500(req, snmp_agent_json_users());
 }
 
+// Zeroes a password string in the parsed request body before it is freed, so it does not
+// linger in the heap.
 static void wipe(cJSON *body, const char *key)
 {
     cJSON *p = cJSON_GetObjectItemCaseSensitive(body, key);

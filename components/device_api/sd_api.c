@@ -1,9 +1,21 @@
 // SD card: shared JSON builders (REST + MCP) and the /api/sd REST routes.
 //
 // File up- and downloads run in http_server's async workers (http_run_async), streamed in
-// chunks through an internal DMA-capable buffer, so they have no size limit and do not hold
-// the server task. Downloads send their own headers: Content-Length, Accept-Ranges and
-// single-range replies (206), so a browser <audio> element can seek in a recording.
+// chunks through a PSRAM transfer buffer from sd_buf_alloc() (the SDMMC driver bounces it
+// through a small internal DMA buffer), so they have no size limit and do not hold the server
+// task. Downloads send their own headers: Content-Length, Accept-Ranges and single-range
+// replies (206, RFC 7233), so a browser <audio> element can seek in a recording.
+//
+//   GET    /api/sd                       card info (api_sd_info_json())
+//   GET    /api/sd/list?path=&offset=&limit=   directory listing
+//   GET    /api/sd/file?path=&download=1 file contents (Range supported)
+//   PUT    /api/sd/file?path=&overwrite=0     upload the body (201 Created)
+//   DELETE /api/sd/file?path=            file or empty folder
+//   POST   /api/sd/mkdir {path, parents}, /api/sd/move {from, to}, /api/sd/mount {mount}
+//
+// Same routes on every board. The bus is reported as "sd_bus" in /api/status
+// (BOARD_SD_BUS_DESC); both boards use SDMMC 1-bit, on the GEEK over the TF slot's SPI wiring
+// with D3 held high.
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -21,6 +33,9 @@
 
 static const char *TAG = "sd_api";
 
+// QPATH_MAX: a query value may be URL-encoded (3 bytes per character). XFER_BUF is what
+// sd_buf_alloc() tries first; it falls back to smaller buffers. RECV_RETRIES lets a slow
+// client stall up to about a minute in total before an upload is dropped.
 #define QPATH_MAX       (SD_VPATH_MAX * 3 + 8)   // URL-encoded path
 #define XFER_BUF        (32 * 1024)   // PSRAM
 #define RECV_RETRIES    6                        // x recv_wait_timeout (10 s)
@@ -28,6 +43,7 @@ static const char *TAG = "sd_api";
 
 // ---- JSON ----
 
+// Local time string of a file time.
 static void iso_time(time_t t, char *buf, size_t len)
 {
     net_services_format_local(t, buf, len);
@@ -46,6 +62,7 @@ static cJSON *api_sd_entry_json(const sd_entry_t *e)
     return o;
 }
 
+// Card identity comes from the CID register (revision: major.minor nibbles).
 cJSON *api_sd_info_json(void)
 {
     sd_info_t in;
@@ -94,6 +111,7 @@ typedef struct {
     int skip, limit, total;
 } list_ctx_t;
 
+// sd_list() callback: counts every entry, keeps only the offset..offset+limit window.
 static bool list_cb(const sd_entry_t *e, void *arg)
 {
     list_ctx_t *c = arg;
@@ -141,6 +159,7 @@ const char *api_sd_http_status(esp_err_t err)
 
 // ---- REST helpers ----
 
+// Error reply for an sd_service code, prefixed with what failed (usually the path).
 static esp_err_t sd_error(httpd_req_t *req, esp_err_t err, const char *what)
 {
     return http_send_error(req, api_sd_http_status(err), "%s: %s", what, sd_err_str(err));
@@ -165,12 +184,14 @@ static bool query_path(httpd_req_t *req, const char *key, char *v)
     return true;
 }
 
+// ?key=0/1 as bool; def when absent.
 static bool query_flag(httpd_req_t *req, const char *key, bool def)
 {
     long v;
     return http_query_int(req, key, &v) ? v != 0 : def;
 }
 
+// Content-Type by extension; unknown = application/octet-stream.
 static const char *mime_for(const char *name)
 {
     static const struct { const char *ext, *mime; } M[] = {
@@ -234,6 +255,9 @@ static bool parse_range(httpd_req_t *req, uint64_t size, uint64_t *from, uint64_
 
 // ---- download ----
 
+// GET /api/sd/file (async worker). The status line and headers are written by hand
+// (http_send_raw) so the streamed body has an exact Content-Length (and Content-Range for a
+// 206). Once the headers are out, a read error can only be signalled by closing the connection.
 static esp_err_t get_file_async(httpd_req_t *req)
 {
     char v[SD_VPATH_MAX];
@@ -333,6 +357,8 @@ static esp_err_t get_file(httpd_req_t *req)
 
 // ---- upload ----
 
+// PUT /api/sd/file (async worker). Returning ESP_FAIL makes the worker close the connection;
+// it is used whenever the body was not fully read.
 static esp_err_t put_file_async(httpd_req_t *req)
 {
     char v[SD_VPATH_MAX];
@@ -483,11 +509,13 @@ static esp_err_t put_file(httpd_req_t *req)
 
 // ---- small operations ----
 
+// GET /api/sd
 static esp_err_t get_sd(httpd_req_t *req)
 {
     return http_send_json(req, NULL, api_sd_info_json());
 }
 
+// GET /api/sd/list: path defaults to "/", limit 0 = all.
 static esp_err_t get_list(httpd_req_t *req)
 {
     char *q = heap_caps_malloc(QPATH_MAX, MALLOC_CAP_SPIRAM);
@@ -511,6 +539,7 @@ static esp_err_t get_list(httpd_req_t *req)
     return http_send_json(req, NULL, out);
 }
 
+// DELETE /api/sd/file: 409 for a folder that is not empty.
 static esp_err_t delete_file(httpd_req_t *req)
 {
     char v[SD_VPATH_MAX];
@@ -543,6 +572,7 @@ static bool body_path(httpd_req_t *req, cJSON *body, const char *key, char *v)
     return true;
 }
 
+// POST /api/sd/mkdir {path, parents}: parents defaults to true; 409 if it exists.
 static esp_err_t post_mkdir(httpd_req_t *req)
 {
     cJSON *body = http_recv_json(req);
@@ -563,6 +593,7 @@ static esp_err_t post_mkdir(httpd_req_t *req)
     return err == ESP_OK ? http_send_ok(req, "created") : sd_error(req, err, v);
 }
 
+// POST /api/sd/move {from, to}: rename or move; 409 if the target exists.
 static esp_err_t post_move(httpd_req_t *req)
 {
     cJSON *body = http_recv_json(req);
@@ -582,6 +613,7 @@ static esp_err_t post_move(httpd_req_t *req)
     return err == ESP_OK ? http_send_ok(req, "moved") : sd_error(req, err, from);
 }
 
+// POST /api/sd/mount {mount}: true (default) mounts, false unmounts; 409 while files are open.
 static esp_err_t post_mount(httpd_req_t *req)
 {
     cJSON *body = http_recv_json(req);

@@ -14,6 +14,9 @@
 // write never returns as a success), and a send that fails drops the session without a close
 // frame. A blocking send with SO_SNDTIMEO was tried first: lwIP returns partial writes after
 // each timeout, so httpd kept going and held the server task for 4 s.
+//
+// Memory: the live task stack, its frame buffer and the per-socket contexts are PSRAM (sockets
+// only, no flash access). Per board: see device_api_register_audio_rest() at the bottom.
 #include <errno.h>
 #include <math.h>
 #include <stdio.h>
@@ -50,6 +53,7 @@ static const char *TAG = "audio_api";
 
 // ---- JSON ----
 
+// Rounds to one decimal so the JSON shows -18.4 rather than float noise.
 static double r1(float v)
 {
     return round((double)v * 10.0) / 10.0;
@@ -174,6 +178,8 @@ esp_err_t api_audio_set_alerts(const cJSON *in, char *msg, size_t len)
     return err;
 }
 
+// Optional integer member: absent leaves *out unchanged and passes; present must be a number in
+// min..max (msg gets the complaint otherwise). The fraction is truncated.
 static bool num_in(const cJSON *in, const char *key, int min, int max, int *out, char *msg, size_t len)
 {
     const cJSON *v = cJSON_GetObjectItem(in, key);
@@ -235,6 +241,7 @@ typedef struct {
     int total;
 } rec_list_t;
 
+// sd_list() callback: files only, at most LIST_MAX entries (total still counts them all).
 static bool rec_list_cb(const sd_entry_t *e, void *arg)
 {
     rec_list_t *c = arg;
@@ -299,6 +306,8 @@ static void wav_info(const char *vpath, uint64_t size, cJSON *o)
     cJSON_AddNumberToObject(o, "duration_ms", (double)((size - data_off) / frame * 1000 / rate));
 }
 
+// Two passes: sd_list() collects the entries first (the folder stays open only during the
+// listing), then the WAV headers of the first HDR_READ_MAX files are read for rate/duration.
 esp_err_t api_audio_list_recordings(cJSON **out)
 {
     cJSON *o = cJSON_CreateObject();
@@ -339,6 +348,8 @@ esp_err_t api_audio_list_recordings(cJSON **out)
 
 // ---- REST ----
 
+// REST error answer for an audio_svc error (status from api_audio_http_status()), with the
+// service's last_error as detail when useful.
 static esp_err_t fail(httpd_req_t *req, esp_err_t err, const char *what)
 {
     audio_state_t *s = heap_caps_malloc(sizeof(*s), MALLOC_CAP_SPIRAM);
@@ -602,6 +613,8 @@ typedef struct {
     uint32_t id;
 } live_job_t;
 
+// s_live_q hands new sessions to live_task (one session at a time). s_work is the single
+// request to the server task, owned by live_task until live_work gives s_live_done.
 static QueueHandle_t s_live_q;
 static SemaphoreHandle_t s_live_done;
 static struct {
@@ -615,6 +628,7 @@ static struct {
 } s_work;
 static int16_t *s_live_buf;    // PSRAM, LIVE_PER_MSG frames
 
+// Session-context free function: httpd calls it when the socket closes for any reason.
 static void live_free_ctx(void *ctx)
 {
     live_ctx_t *c = ctx;
@@ -649,6 +663,8 @@ static void live_work(void *arg)
     xSemaphoreGive(s_live_done);
 }
 
+// Runs op on the session's socket in the server task (httpd_queue_work) and waits for it.
+// Called only from live_task.
 static esp_err_t live_do(const live_job_t *j, live_op_t op, const void *data, size_t len)
 {
     s_work.hd = http_server_handle();
@@ -664,6 +680,8 @@ static esp_err_t live_do(const live_job_t *j, live_op_t op, const void *data, si
     return s_work.err;
 }
 
+// "audio_ws" sender: serves one session at a time. Reads frames until the session is closed
+// or replaced (-1), the client is gone, or a send fails, then closes or drops the socket.
 static void live_task(void *arg)
 {
     (void)arg;
@@ -709,6 +727,7 @@ static void live_task(void *arg)
     }
 }
 
+// Refusal right after the handshake: one text frame, a close frame, then close the socket.
 static esp_err_t ws_text_and_close(httpd_req_t *req, const char *text)
 {
     httpd_ws_frame_t f = { .final = true, .type = HTTPD_WS_TYPE_TEXT, .payload = (uint8_t *)text, .len = strlen(text) };
@@ -773,6 +792,8 @@ static esp_err_t ws_live_open(httpd_req_t *req)
     return ESP_OK;
 }
 
+// WebSocket handler: the handshake is a no-op here; frames from the client are read and
+// discarded (the stream is one-way).
 static esp_err_t ws_live(httpd_req_t *req)
 {
     if (req->method == HTTP_GET) {

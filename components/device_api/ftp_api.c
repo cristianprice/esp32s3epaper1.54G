@@ -8,6 +8,7 @@
 
 #define MSG_LEN 160
 
+// The URL uses the station address when connected, else the soft-AP address.
 cJSON *api_ftp_json(void)
 {
     ftp_status_t st;
@@ -55,6 +56,8 @@ cJSON *api_ftp_json(void)
     return o;
 }
 
+// Validates every field before anything changes, then hands the whole config to
+// ftp_server_configure() (which may still reject it; msg says why).
 esp_err_t api_ftp_configure(const cJSON *in, char *msg, size_t len)
 {
     ftp_config_t c;
@@ -97,11 +100,13 @@ esp_err_t api_ftp_configure(const cJSON *in, char *msg, size_t len)
     return ftp_server_configure(&c, msg, len);
 }
 
+// GET /api/ftp
 static esp_err_t get_ftp(httpd_req_t *req)
 {
     return http_send_json(req, NULL, api_ftp_json());
 }
 
+// POST /api/ftp: partial settings; 400 with the message if rejected, else the new state.
 static esp_err_t post_ftp(httpd_req_t *req)
 {
     cJSON *body = http_recv_json(req);

@@ -1,4 +1,9 @@
 // REST routes of the status, Wi-Fi, sensor, display and system services (see device_api.h).
+// Thin handlers: parse the request, call the api_* service function (shared with MCP), map
+// its esp_err_t to an HTTP status. They run in the 8080 httpd task.
+//
+// Per board: sensor routes are gated by board_caps()->sensors (SHTC3) and /api/power/off by
+// board_caps()->power_off; on the GEEK all four answer 501 "not available on this board".
 #include <stdio.h>
 #include <string.h>
 #include "board.h"
@@ -9,6 +14,7 @@
 
 #define MSG_LEN 192
 
+// Sends o as JSON; a NULL from a *_json() builder means out of memory.
 static esp_err_t send_or_500(httpd_req_t *req, cJSON *o)
 {
     if (o == NULL) {
@@ -17,6 +23,7 @@ static esp_err_t send_or_500(httpd_req_t *req, cJSON *o)
     return http_send_json(req, NULL, o);
 }
 
+// HTTP status line for the esp_err_t of a service function.
 static const char *status_for(esp_err_t err)
 {
     switch (err) {
@@ -27,16 +34,19 @@ static const char *status_for(esp_err_t err)
     }
 }
 
+// GET /api/status
 static esp_err_t get_status(httpd_req_t *req)
 {
     return send_or_500(req, api_status_json());
 }
 
+// GET /api/time
 static esp_err_t get_time(httpd_req_t *req)
 {
     return send_or_500(req, api_time_json());
 }
 
+// POST /api/time {"tz": "<POSIX TZ>"}: saves the zone, answers the new /api/time.
 static esp_err_t post_time(httpd_req_t *req)
 {
     cJSON *body = http_recv_json(req);
@@ -56,11 +66,14 @@ static esp_err_t post_time(httpd_req_t *req)
     return send_or_500(req, api_time_json());
 }
 
+// GET /api/wifi
 static esp_err_t get_wifi(httpd_req_t *req)
 {
     return send_or_500(req, api_wifi_json());
 }
 
+// GET /api/wifi/scan: blocks this httpd task for up to 15 s (504 on timeout, 409 if a scan
+// is already running).
 static esp_err_t get_wifi_scan(httpd_req_t *req)
 {
     char msg[MSG_LEN];
@@ -72,7 +85,8 @@ static esp_err_t get_wifi_scan(httpd_req_t *req)
     return http_send_json(req, NULL, out);
 }
 
-// {"ssid","password","persist"} joins a network; {"hostname"} renames; both may be combined.
+// POST /api/wifi: {"ssid","password","persist"} joins a network; {"hostname"} renames; both
+// may be combined. The change applies after API_APPLY_DELAY_MS so this reply still goes out.
 static esp_err_t post_wifi(httpd_req_t *req)
 {
     cJSON *body = http_recv_json(req);
@@ -97,6 +111,7 @@ static esp_err_t post_wifi(httpd_req_t *req)
         err = api_wifi_connect(ssid->valuestring, cJSON_IsString(pw) ? pw->valuestring : "",
                                !cJSON_IsFalse(persist), &out, msg, sizeof msg);
     }
+    // Wipe the password from the parsed body before it is freed.
     if (cJSON_IsString(cJSON_GetObjectItem(body, "password"))) {
         char *p = cJSON_GetObjectItem(body, "password")->valuestring;
         memset(p, 0, strlen(p));
@@ -111,6 +126,7 @@ static esp_err_t post_wifi(httpd_req_t *req)
     return send_or_500(req, out);
 }
 
+// DELETE /api/wifi: forget the network; the soft-AP starts after API_APPLY_DELAY_MS.
 static esp_err_t delete_wifi(httpd_req_t *req)
 {
     char msg[MSG_LEN];
@@ -122,11 +138,13 @@ static esp_err_t delete_wifi(httpd_req_t *req)
     return http_send_json(req, NULL, out);
 }
 
+// GET /api/sensors (SHTC3 boards only)
 static esp_err_t get_sensors(httpd_req_t *req)
 {
     return send_or_500(req, api_sensors_json());
 }
 
+// GET /api/sensors/history?minutes=&points= (defaults 60 and 240; SHTC3 boards only)
 static esp_err_t get_sensor_history(httpd_req_t *req)
 {
     long minutes = 60, points = 240;
@@ -139,6 +157,7 @@ static esp_err_t get_sensor_history(httpd_req_t *req)
     return send_or_500(req, api_sensor_history_json((uint32_t)minutes, (uint32_t)points));
 }
 
+// POST /api/sensors/calibration: an omitted offset keeps its current value (SHTC3 boards only).
 static esp_err_t post_calibration(httpd_req_t *req)
 {
     cJSON *body = http_recv_json(req);
@@ -164,11 +183,13 @@ static esp_err_t post_calibration(httpd_req_t *req)
     return send_or_500(req, api_sensors_json());
 }
 
+// GET /api/display
 static esp_err_t get_display(httpd_req_t *req)
 {
     return send_or_500(req, api_display_json());
 }
 
+// POST /api/display/status {"on": bool}: status screen or image screen; no "on" = toggle.
 static esp_err_t post_display_status(httpd_req_t *req)
 {
     cJSON *body = http_recv_json(req);
@@ -181,12 +202,15 @@ static esp_err_t post_display_status(httpd_req_t *req)
     return send_or_500(req, api_display_json());
 }
 
+// POST /api/reboot: answers first, restarts after API_APPLY_DELAY_MS.
 static esp_err_t post_reboot(httpd_req_t *req)
 {
     api_reboot(API_APPLY_DELAY_MS);
     return http_send_ok(req, "rebooting in 1 s");
 }
 
+// POST /api/power/off {"wake_after_s": n}: boards with a PWR button and battery latch only
+// (other boards: 501 via api_route()). 409 if a power-off is already running.
 static esp_err_t post_power_off(httpd_req_t *req)
 {
     cJSON *body = http_recv_json(req);
@@ -208,6 +232,7 @@ static esp_err_t post_power_off(httpd_req_t *req)
     return http_send_ok(req, msg);
 }
 
+// Registers the other files' routes first, then this table; returns the first error.
 esp_err_t device_api_register_rest(void)
 {
     // `available` false: the route answers 501 "not available on this board" (api_route()).

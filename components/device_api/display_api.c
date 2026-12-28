@@ -9,6 +9,16 @@
 //   POST /api/display/clear      {"color": "white"}
 //   POST /api/display/draw       {"ops": [...], "dry_run": false}
 //   POST /api/display/status     (rest.c) status screen on/off
+//
+// All routes exist on every board; the board decides what they draw. E-paper (epaper154g):
+// 200x190 image area, 4 colours, dithered, a refresh takes about 20 s. LCD (GEEK): 240x119
+// image area below a 16 px toolbar, RGB565 full colour, dither is accepted and ignored,
+// colours also take #rrggbb (gfx_parse_color()), and the screen updates at once. The largest
+// upload is IMG_MAX_FILE_BYTES (BOARD_IMG_MAX_FILE_BYTES: 4 MB e-paper, 256 KB on the GEEK).
+//
+// Image jobs run in display_svc's "disp_img" task (PSRAM stack) one at a time; a caller
+// waits at most about 30 s for its turn, then gets 503 with Retry-After (hardening M5).
+// Result structs and draw-op arrays are allocated in PSRAM.
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -24,6 +34,7 @@
 
 static const char *TAG = "display_api";
 
+// Most draw operations accepted in one request.
 #define MAX_OPS 64
 
 bool api_display_parse_color(const char *s, gfx_color_t *out)
@@ -36,6 +47,8 @@ const char *api_display_color_name(gfx_color_t c, char *buf, size_t len)
     return gfx_color_name(c, buf, len);
 }
 
+// ESP_ERR_TIMEOUT (image task busy), NO_MEM and INVALID_RESPONSE (card gone) are 503, so
+// clients retry; INVALID_SIZE (file too big) is 413, NOT_SUPPORTED (not JPEG/PNG/BMP) 415.
 const char *api_display_http_status(esp_err_t err)
 {
     switch (err) {
@@ -54,6 +67,7 @@ const char *api_display_http_status(esp_err_t err)
 
 // ---- JSON ----
 
+// Local time string, or null when t is 0 (unknown or clock not set).
 static void add_time(cJSON *o, const char *key, time_t t)
 {
     if (t == 0) {
@@ -65,6 +79,7 @@ static void add_time(cJSON *o, const char *key, time_t t)
     cJSON_AddStringToObject(o, key, buf);
 }
 
+// Source image facts and timings; the decoded size only when the JPEG decoder scaled down.
 static cJSON *info_json(const img_info_t *in)
 {
     cJSON *o = cJSON_CreateObject();
@@ -88,6 +103,7 @@ static void add_opts(cJSON *o, const img_opts_t *op)
     cJSON_AddStringToObject(o, "dither", image_codec_dither_name(op->dither));
 }
 
+// display_image_t holds a path and an error text, so it goes to PSRAM, not the caller's stack.
 cJSON *api_display_json(void)
 {
     display_state_t s;
@@ -160,6 +176,7 @@ cJSON *api_display_json(void)
     return o;
 }
 
+// Result of an image/clear/draw job: the state plus the file now shown.
 cJSON *api_display_result_json(const display_result_t *res)
 {
     cJSON *o = api_display_json();
@@ -185,6 +202,7 @@ void api_display_status(int on)
 
 // ---- options, names, operations ----
 
+// Reads rotate/fit/dither from one object; absent keys keep the value in *out.
 static esp_err_t opts_from(const cJSON *in, img_opts_t *out, char *msg, size_t len)
 {
     const cJSON *r = cJSON_GetObjectItem(in, "rotate");
@@ -208,6 +226,7 @@ static esp_err_t opts_from(const cJSON *in, img_opts_t *out, char *msg, size_t l
     return ESP_OK;
 }
 
+// Defaults, then top-level keys, then a nested "options" object (which wins).
 esp_err_t api_display_opts(const cJSON *in, img_opts_t *out, char *msg, size_t len)
 {
     *out = (img_opts_t)IMG_OPTS_DEFAULT;
@@ -224,6 +243,9 @@ static const char *ext_for(img_format_t f)
     return f == IMG_FMT_JPEG ? "jpg" : f == IMG_FMT_PNG ? "png" : "bmp";
 }
 
+// The name is reduced to its last path component and to [A-Za-z0-9._-] (at most 48 chars),
+// so an upload cannot escape /images. Without a usable name: a timestamp when the clock is
+// set (after 2023), else seconds since boot. Gives up after 1000 taken names.
 esp_err_t api_display_upload_path(const char *name, img_format_t fmt, char *out, size_t len)
 {
     char base[64] = "";
@@ -276,6 +298,7 @@ esp_err_t api_display_upload_path(const char *name, img_format_t fmt, char *out,
     return ESP_ERR_NOT_ALLOWED;
 }
 
+// The format is sniffed from the bytes, not taken from the name or Content-Type.
 esp_err_t api_display_set_data(const uint8_t *data, size_t len, const char *name, const img_opts_t *o,
                                bool dry_run, display_result_t *res)
 {
@@ -297,6 +320,7 @@ esp_err_t api_display_set_data(const uint8_t *data, size_t len, const char *name
     return display_svc_set_image(dry_run ? NULL : path, data, len, o, dry_run, res);
 }
 
+// The path is normalised (no '..'); the card root is not a file.
 esp_err_t api_display_set_path(const char *path, const img_opts_t *o, bool dry_run, display_result_t *res)
 {
     char v[SD_VPATH_MAX];
@@ -308,6 +332,7 @@ esp_err_t api_display_set_path(const char *path, const img_opts_t *o, bool dry_r
     return display_svc_set_image(v, NULL, 0, o, dry_run, res);
 }
 
+// Integer field or def, clamped to -1000..1000 so drawing code never sees huge values.
 static int num(const cJSON *o, const char *k, int def)
 {
     const cJSON *v = cJSON_GetObjectItem(o, k);
@@ -397,6 +422,7 @@ bad:
 
 // ---- REST ----
 
+// Zeroed result in PSRAM; on failure a 503 has already been sent.
 static display_result_t *new_result(httpd_req_t *req)
 {
     display_result_t *res = heap_caps_calloc(1, sizeof *res, MALLOC_CAP_SPIRAM);
@@ -406,6 +432,7 @@ static display_result_t *new_result(httpd_req_t *req)
     return res;
 }
 
+// Sends res->png (a preview) and frees it; X-Image-Info describes the source image.
 static esp_err_t send_png(httpd_req_t *req, display_result_t *res)
 {
     httpd_resp_set_type(req, "image/png");
@@ -424,6 +451,8 @@ static esp_err_t send_png(httpd_req_t *req, display_result_t *res)
     return err;
 }
 
+// Error -> status line from api_display_http_status(); success -> PNG (dry runs, preview) or
+// the result JSON. Frees res in every case.
 static esp_err_t send_result(httpd_req_t *req, esp_err_t err, display_result_t *res, bool png)
 {
     esp_err_t r;
@@ -443,6 +472,7 @@ static esp_err_t send_result(httpd_req_t *req, esp_err_t err, display_result_t *
     return r;
 }
 
+// ?key=1 or ?key=true.
 static bool query_bool(httpd_req_t *req, const char *key)
 {
     char v[8];
@@ -516,11 +546,13 @@ static esp_err_t post_image_async(httpd_req_t *req)
     return send_result(req, err, res, dry && err == ESP_OK);
 }
 
+// POST /api/display/image: handed to an async worker so a large body does not hold httpd.
 static esp_err_t post_image(httpd_req_t *req)
 {
     return http_run_async(req, post_image_async);
 }
 
+// GET /api/display/preview: image/png of the whole screen, toolbar included.
 static esp_err_t get_preview(httpd_req_t *req)
 {
     display_result_t *res = new_result(req);
@@ -531,6 +563,7 @@ static esp_err_t get_preview(httpd_req_t *req)
     return send_result(req, err, res, err == ESP_OK);
 }
 
+// POST /api/display/clear {"color"}: fills the image area (default white); saved in NVS, no file.
 static esp_err_t post_clear(httpd_req_t *req)
 {
     cJSON *in = http_recv_json(req);
@@ -551,6 +584,8 @@ static esp_err_t post_clear(httpd_req_t *req)
     return send_result(req, display_svc_clear(c, res), res, false);
 }
 
+// POST /api/display/draw {"ops": [...], "dry_run"}: draws on a copy of the image area and
+// shows it as /images/draw-*.png; dry_run answers a PNG preview and leaves the screen alone.
 static esp_err_t post_draw(httpd_req_t *req)
 {
     cJSON *in = http_recv_json(req);

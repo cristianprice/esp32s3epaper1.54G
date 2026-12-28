@@ -12,6 +12,7 @@
 #include "http_server.h"
 #include "lwip/sockets.h"
 
+// heap_caps_get_info() of one capability set as JSON.
 static cJSON *caps_json(uint32_t caps)
 {
     multi_heap_info_t in;
@@ -25,11 +26,14 @@ static cJSON *caps_json(uint32_t caps)
     return o;
 }
 
+// qsort() comparator: tasks by name, for a stable listing.
 static int by_name(const void *a, const void *b)
 {
     return strcmp(((const TaskStatus_t *)a)->pcTaskName, ((const TaskStatus_t *)b)->pcTaskName);
 }
 
+// Counts open lwIP sockets by probing every descriptor with SO_TYPE; getsockopt() fails on a
+// free slot. lwIP numbers its sockets from LWIP_SOCKET_OFFSET.
 static cJSON *sockets_json(void)
 {
     int tcp = 0, udp = 0, other = 0;
@@ -62,6 +66,8 @@ cJSON *api_memory_json(void)
     cJSON_AddItemToObject(o, "dma", caps_json(MALLOC_CAP_DMA));
     cJSON_AddItemToObject(o, "psram", caps_json(MALLOC_CAP_SPIRAM));
     cJSON_AddItemToObject(o, "sockets", sockets_json());
+    // Task list (needs the trace facility). A few spare slots in case tasks start meanwhile;
+    // the array goes to PSRAM to spare internal RAM.
 #if CONFIG_FREERTOS_USE_TRACE_FACILITY
     const UBaseType_t n = uxTaskGetNumberOfTasks() + 4;
     TaskStatus_t *ts = heap_caps_malloc(n * sizeof *ts, MALLOC_CAP_SPIRAM);

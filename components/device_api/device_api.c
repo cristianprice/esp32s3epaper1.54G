@@ -1,4 +1,12 @@
-// Shared service functions for REST and MCP (see device_api.h).
+// Shared service functions for REST and MCP (see device_api.h): status, time, Wi-Fi,
+// sensors, power and reboot. Called from the 8080 httpd task (REST) and the MCP task, both
+// with internal stacks, so the NVS writes behind api_set_tz(), api_set_hostname(),
+// api_wifi_connect() and api_sensor_calibrate() are safe here.
+//
+// Per board (board_caps()): without the SHTC3 api_sensors_json() reports "not available";
+// rtc_drift_s is only reported with an RTC; api_power_off() answers "not available on this
+// board" without the PWR button / battery latch (power_off_start() returns
+// ESP_ERR_NOT_SUPPORTED). On the GEEK all three apply.
 #include "device_api.h"
 
 #include <math.h>
@@ -30,6 +38,7 @@
 
 static const char *TAG = "api";
 
+// Upper bound for one Wi-Fi scan; at most SCAN_MAX_APS networks are reported.
 #define SCAN_TIMEOUT_MS 15000
 #define SCAN_MAX_APS    32
 
@@ -47,6 +56,7 @@ static const char *chip_model(esp_chip_model_t m)
 
 // ---- status ----
 
+// Short heap summary for /api/status (the full view is GET /api/sys/memory).
 static cJSON *memory_json(void)
 {
     cJSON *o = cJSON_CreateObject();
@@ -113,6 +123,7 @@ esp_err_t api_set_tz(const char *posix_tz, char *msg, size_t len)
     return err;
 }
 
+// Battery as sys_info reports it ("present": false on USB-only boards such as the GEEK).
 static cJSON *battery_json(void)
 {
     sys_battery_t b;
@@ -236,6 +247,7 @@ static struct {
     esp_err_t err;
 } s_scan = { .lock = portMUX_INITIALIZER_UNLOCKED };
 
+// Scan callback (wifi task): copies the results only if gen is still the current scan.
 static void on_scan_done(const wifi_mgr_ap_info_t *aps, size_t count, esp_err_t err, void *ctx)
 {
     const uint32_t gen = (uint32_t)(uintptr_t)ctx;
@@ -255,6 +267,8 @@ static void on_scan_done(const wifi_mgr_ap_info_t *aps, size_t count, esp_err_t 
     }
 }
 
+// Blocks the caller until the scan callback gives s_scan.done or SCAN_TIMEOUT_MS passes.
+// Concurrent callers are refused by wifi_manager_scan() (ESP_ERR_INVALID_STATE).
 esp_err_t api_wifi_scan(cJSON **out, char *msg, size_t len)
 {
     *out = NULL;
@@ -313,6 +327,8 @@ esp_err_t api_wifi_connect(const char *ssid, const char *password, bool persist,
                  WIFI_MGR_PASS_MIN, WIFI_MGR_PASS_MAX);
         return ESP_ERR_INVALID_ARG;
     }
+    // wifi_manager applies the change after API_APPLY_DELAY_MS; the copy holding the password
+    // is wiped right after.
     wifi_mgr_config_t cfg;
     wifi_manager_get_config(&cfg);
     cfg.mode = WIFI_MGR_MODE_STA;
@@ -390,6 +406,7 @@ static const char *sensor_status_name(sensors_status_t s)
     }
 }
 
+// Board without the SHTC3: a fixed "not available" object, so /api/status keeps its shape.
 cJSON *api_sensors_json(void)
 {
     if (!board_caps()->sensors) {
@@ -424,6 +441,7 @@ cJSON *api_sensors_json(void)
     return o;
 }
 
+// The history copy (SENSORS_HISTORY_LEN points) goes to PSRAM; the arguments are clamped.
 cJSON *api_sensor_history_json(uint32_t minutes, uint32_t max_points)
 {
     if (minutes < 1) {
@@ -454,6 +472,7 @@ cJSON *api_sensor_history_json(uint32_t minutes, uint32_t max_points)
     cJSON_AddStringToObject(o, "format", "[age_min, temperature_c, humidity_pct], oldest first");
     cJSON *arr = cJSON_AddArrayToObject(o, "points");
     // Average consecutive samples into at most max_points buckets.
+    // per = ceil(n / max_points), at least 1 (n may be 0).
     const size_t per = (n + max_points - 1) / max_points ? (n + max_points - 1) / max_points : 1;
     for (size_t i = 0; i < n; i += per) {
         const size_t end = i + per < n ? i + per : n;
@@ -490,6 +509,7 @@ esp_err_t api_sensor_calibrate(double temp_offset_c, double rh_offset_pct, char 
 
 // ---- system ----
 
+// esp_timer callback of api_reboot().
 static void reboot_cb(void *arg)
 {
     (void)arg;
@@ -512,6 +532,7 @@ esp_err_t api_power_off(const char *reason, uint32_t wake_after_s, char *msg, si
     case ESP_ERR_NOT_SUPPORTED:
         snprintf(msg, len, "%s", BOARD_NOT_AVAILABLE);
         break;
+    // ESP_OK is only reached on boards with power-off, which is the e-paper board so far.
     case ESP_OK:
         snprintf(msg, len, "Powering off: the e-paper shows the power-off page (about 21 s), then the "
                  "battery latch is released. On USB power the device deep-sleeps instead%s.",
@@ -532,6 +553,7 @@ esp_err_t api_power_off(const char *reason, uint32_t wake_after_s, char *msg, si
 
 void api_reboot(uint32_t delay_ms)
 {
+    // One timer, created on first use; if it cannot be created, restart at once.
     static esp_timer_handle_t t;
     if (t == NULL) {
         const esp_timer_create_args_t args = { .callback = reboot_cb, .name = "reboot" };

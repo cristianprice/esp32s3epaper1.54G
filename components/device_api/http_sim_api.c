@@ -5,6 +5,18 @@
 // by components/http_sim (thread safe). Operations that write NVS (profile, config) and the
 // ones that parse routes.json run in the caller's task: the 8080 httpd task or the MCP task,
 // both with internal stacks.
+//
+// REST routes (same on every board; 503 if the simulator did not start):
+//   GET    /api/sim/http                   status and the profile list
+//   POST   /api/sim/http/profile           {name, force} select a profile
+//   GET    /api/sim/http/routes            the routes of the active profile
+//   POST   /api/sim/http/routes            {route, index, insert} add or replace a route
+//   DELETE /api/sim/http/routes?index=N or ?method=&path=   remove a route
+//   POST   /api/sim/http/save {force}, /api/sim/http/discard   write or drop the edits
+//   POST   /api/sim/http/config            {http_enabled, https_enabled, http_port, https_port}
+//   GET    /api/sim/http/tls, POST /api/sim/http/tls/regenerate   HTTPS identity / new device cert
+//   POST   /api/sim/http/test              {method, uri, accept_encoding, max_body} runs a
+//                                          request through the simulator without the network
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,10 +24,12 @@
 #include "http_server.h"
 #include "http_sim.h"
 
+// TEST_BODY_*: how much of the simulated response body op_test returns (default, maximum).
 #define ERR_LEN        200
 #define TEST_BODY_DEF  1024
 #define TEST_BODY_MAX  (16 * 1024)
 
+// Boolean argument; absent or null = def. False (with err) if it is not a bool.
 static bool arg_bool(const cJSON *in, const char *key, bool def, bool *out, char *err, size_t n)
 {
     const cJSON *v = cJSON_GetObjectItem(in, key);
@@ -61,12 +75,14 @@ static bool arg_int(const cJSON *in, const char *key, long def, long min, long m
     return true;
 }
 
+// String argument or NULL.
 static const char *arg_str(const cJSON *in, const char *key)
 {
     const cJSON *v = cJSON_GetObjectItem(in, key);
     return cJSON_IsString(v) ? v->valuestring : NULL;
 }
 
+// http_sim_status() with a "profiles" array added.
 static cJSON *status_with_profiles(void)
 {
     cJSON *o = http_sim_status();
@@ -89,6 +105,7 @@ static int done(int e, cJSON **out, cJSON *(*result)(void))
     return 200;
 }
 
+// Partial update: absent fields keep the current config; applied at once and saved (NVS).
 static int op_config(const cJSON *in, cJSON **out, char *err, size_t n)
 {
     http_sim_config_t c;
@@ -109,6 +126,8 @@ static int op_config(const cJSON *in, cJSON **out, char *err, size_t n)
     return done(http_sim_configure(&c, err, n), out, status_with_profiles);
 }
 
+// No index (-1): replace the route with the same method and path, else append. With index:
+// replace routes[index], or insert before it when insert is true. The answer adds "index".
 static int op_set_route(const cJSON *in, cJSON **out, char *err, size_t n)
 {
     const cJSON *route = cJSON_GetObjectItem(in, "route");
@@ -164,6 +183,7 @@ static int op_test(const cJSON *in, cJSON **out, char *err, size_t n)
     return 200;
 }
 
+// Dispatches op (see device_api.h). Every non-200 answer carries a message in err.
 int api_http_sim(const char *op, const cJSON *in, cJSON **out, char *err, size_t n)
 {
     *out = NULL;
@@ -226,6 +246,7 @@ int api_http_sim(const char *op, const cJSON *in, cJSON **out, char *err, size_t
 
 // ---- REST ----
 
+// Maps api_http_sim()'s numeric status to an HTTP status line.
 static const char *status_line(int status)
 {
     switch (status) {
@@ -238,6 +259,7 @@ static const char *status_line(int status)
     }
 }
 
+// Runs op and sends its JSON result or the error.
 static esp_err_t reply(httpd_req_t *req, const char *op, const cJSON *in)
 {
     char err[ERR_LEN];

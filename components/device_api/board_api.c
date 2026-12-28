@@ -4,16 +4,22 @@
 #include "device_api.h"
 #include "http_server.h"
 
+// Handler installed in place of the real one on boards without the hardware. Same text as the
+// MCP tool error, so the web app and clients can match it.
 esp_err_t api_not_available(httpd_req_t *req)
 {
     return http_send_error(req, "501 Not Implemented", "%s", BOARD_NOT_AVAILABLE);
 }
 
+// The route is always registered, so a missing feature answers 501 instead of 404.
 esp_err_t api_route(const char *uri, httpd_method_t method, esp_err_t (*fn)(httpd_req_t *), bool available)
 {
     return http_server_route(uri, method, available ? fn : api_not_available);
 }
 
+// The web app builds its UI from this: image_width/height is the area below the toolbar that
+// images are fitted to, and "instant" is true for the LCD (no slow e-paper refresh).
+// "display" and "sd" are true on every board so far.
 cJSON *api_board_json(void)
 {
     const board_caps_t *b = board_caps();

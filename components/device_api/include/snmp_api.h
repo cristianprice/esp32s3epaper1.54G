@@ -10,6 +10,7 @@
 //   DELETE /api/snmp/users?name=
 //   GET    /api/snmp/engine             engine ID, boots, time
 //   POST   /api/snmp/trap               send a trap or inform (runs in an async worker)
+//   GET    /api/snmp/trap?job=          poll a trap job (state in the body; 404 unknown job)
 //   GET    /api/sim/snmp                datasets
 //   GET    /api/sim/snmp/{name}         info and parse messages
 //   GET    /api/sim/snmp/{name}/walk?oid=&max=&prefix=&raw=
@@ -32,6 +33,8 @@ extern "C" {
 // FTP, REST and MCP) and the agent's application hooks (screen image path, audio state).
 esp_err_t api_snmp_start(void);
 
+// Registers the /api/snmp and /api/sim/snmp routes. Call before http_server_start();
+// returns the first registration error.
 esp_err_t device_api_register_snmp_rest(void);
 
 // ---- agent (snmp_api.c) ----

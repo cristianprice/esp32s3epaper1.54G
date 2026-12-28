@@ -16,6 +16,11 @@
 //   GET  /api/audio/live             WebSocket: binary 40 ms messages (2 x 20 ms frames) of
 //                                    16 kHz mono s16le; {"error":"busy"} text + close if busy.
 //                                    ?force=1 takes over from a playback or another listener.
+//
+// Per board: without audio hardware (board_caps()->audio false, the GEEK) the REST routes stay
+// registered but answer 501 {"error": "not available on this board"}; the WebSocket answers
+// {"error":"not available on this board"} and closes. The JSON helpers below still work there
+// (they report the stub's idle state).
 #pragma once
 
 #include <stddef.h>
@@ -27,6 +32,9 @@
 extern "C" {
 #endif
 
+// Registers the routes above on the HTTP server (once, at start) and, on audio boards, creates
+// the live-listen sender task. ESP_ERR_NO_MEM if that task or its buffers cannot be created,
+// else the first route registration error.
 esp_err_t device_api_register_audio_rest(void);
 
 // audio_svc_get_state() + alerts as JSON.
@@ -44,7 +52,7 @@ cJSON *api_audio_rec_json(const audio_rec_result_t *r);
 esp_err_t api_audio_list_recordings(cJSON **out);
 // Stops whatever runs; while recording also fills *rec (and sets *was_recording).
 esp_err_t api_audio_stop(audio_rec_result_t *rec, bool *was_recording);
-// HTTP status line for an audio_svc error.
+// HTTP status line for an audio_svc error (409 busy, 415 unsupported, 503 no card, ...).
 const char *api_audio_http_status(esp_err_t err);
 
 #ifdef __cplusplus

@@ -1,6 +1,11 @@
 // SNMP simulation management (PLAN 13.3): JSON builders shared by REST and MCP, and the
 // /api/sim/snmp REST routes (see snmp_api.h). Walks run in the calling task and take the
 // simulator's lookup lock per OID only, so the SNMP agent keeps answering meanwhile.
+//
+// Callers: REST handlers (8080 server task, or an http_server async worker for saves) and the
+// MCP tools. The large buffers (info structs, message lists, OID and value text, walk state)
+// are PSRAM allocations freed before return, not stack. Nothing here is
+// board-specific; the simulator's memory budgets are set per board in snmp_api.c.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,11 +22,13 @@
 #define TEXT_MAX     (SNMP_SIM_VALUE_MAX * 3 + 16)   // octets as "0A 1B ..."
 #define OID_TEXT_MAX (SNMP_SIM_OID_MAX * 11 + 2)
 
+// Zeroed PSRAM buffer (heap_caps_free to release).
 static void *ps_alloc(size_t n)
 {
     return heap_caps_calloc(1, n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
 }
 
+// Fills msg with "<what>: <error text>" and returns e as int (the API's error convention).
 static int fail(snmp_sim_err_t e, char *msg, size_t n, const char *what)
 {
     snprintf(msg, n, "%s: %s", what, snmp_sim_err_str(e));
@@ -56,6 +63,7 @@ static const char *mode_name(snmp_sim_index_mode_t m)
     return m == SNMP_SIM_IDX_FULL ? "full" : m == SNMP_SIM_IDX_SPARSE ? "sparse" : "none";
 }
 
+// The dataset fields shared by the list and info answers (see the MCP tool descriptions).
 static void add_info(cJSON *o, const snmp_sim_info_t *in)
 {
     cJSON_AddStringToObject(o, "name", in->name);
@@ -159,6 +167,8 @@ int api_sim_snmp_info_json(const char *name, cJSON **out, char *msg, size_t msg_
 }
 
 // ---- walk ----
+// snmp_sim_walk calls walk_cb per record in OID order; a page ends at max rows, at the end of
+// the prefix subtree, or once about WALK_BYTES of JSON were produced.
 
 typedef struct {
     cJSON *arr;
@@ -222,11 +232,13 @@ static void add_row(walk_ctx_t *c, const uint32_t *oid, size_t oid_len, const sn
     c->bytes += strlen(c->oid_text) + strlen(c->text) + (c->raw && raw ? raw_len : 0) + 96;
 }
 
+// oid is in the subtree of prefix (or equal to it).
 static bool under(const uint32_t *oid, size_t len, const uint32_t *prefix, size_t plen)
 {
     return len >= plen && memcmp(oid, prefix, plen * sizeof(uint32_t)) == 0;
 }
 
+// Returns false to stop the walk (left the subtree or the page is full).
 static bool walk_cb(void *ctx, const uint32_t *oid, size_t oid_len, const snmp_sim_value_t *val, const char *raw,
                     size_t raw_len)
 {
@@ -418,6 +430,7 @@ int api_sim_snmp_reindex(const char *name, char *msg, size_t msg_len)
     return e == SNMP_SIM_OK ? SNMP_SIM_OK : fail(e, msg, msg_len, name);
 }
 
+// Boolean argument as 1 / 0, or -1 when absent (snmp_sim_configure keeps the value).
 static int tri(const cJSON *args, const char *key)
 {
     const cJSON *b = cJSON_GetObjectItemCaseSensitive(args, key);
@@ -438,6 +451,7 @@ int api_sim_snmp_configure(const char *name, const cJSON *args, char *msg, size_
 
 // ---- REST ----
 
+// REST answer: the error with its HTTP status, or the JSON (taken over).
 static esp_err_t send_sim(httpd_req_t *req, int err, cJSON *o, const char *msg)
 {
     if (err != SNMP_SIM_OK) {
@@ -520,6 +534,7 @@ static const char *jstr(const cJSON *o, const char *key)
     return cJSON_IsString(s) ? s->valuestring : NULL;
 }
 
+// POST actions; on success the answer is the dataset info after the change.
 static esp_err_t post_dataset_run(httpd_req_t *req)
 {
     char name[SNMP_SIM_NAME_MAX + 1], action[16], msg[MSG_LEN] = "";
