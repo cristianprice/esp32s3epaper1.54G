@@ -1,3 +1,21 @@
+// SD card service (API and rules in sd_service.h): mount/unmount, path normalisation, busy
+// locks, metadata operations and FATFS file I/O for every user of the card.
+//
+// Tasks and locking:
+// - s_mtx (recursive) guards the mount state (s_card, s_info, s_open) and is taken per
+//   metadata call and per open/close; reads and writes of an open file do not take it (FATFS
+//   locks the volume itself, FF_FS_REENTRANT).
+// - s_lock_mux (spinlock) guards the busy-lock table; short_path() runs before it is taken.
+// - s_bounce_mtx guards the shared internal DMA bounce buffer.
+// - The "sd_probe" task (PSRAM stack) checks the card every 2 s, auto-mounts every 3 s and
+//   computes the free space after a mount. Event listeners run outside s_mtx.
+//
+// Memory: FIL objects and transfer buffers are in PSRAM (XFER_CAPS) by default; only the 16 KB
+// bounce buffer is internal DMA RAM, and only while files are open.
+//
+// Boards: the bus is the SDMMC host in 1-bit mode on both boards, pins from board.h
+// (BOARD_SD_CLK/CMD/D0). On the GEEK the TF slot is wired for SPI, so BOARD_SD_HOLD_D3 drives
+// D3 (the SPI chip select line) high and enables the internal pull-ups; see bus_config().
 #include "sd_service.h"
 
 #include <stdio.h>
@@ -69,6 +87,7 @@ static const char *STD_DIRS[] = { "/images", "/recordings", "/snmp", "/http" };
 
 // ---- errors ----
 
+// Fixed English text for the esp_err_t codes this service returns (REST/MCP/FTP messages).
 const char *sd_err_str(esp_err_t err)
 {
     switch (err) {
@@ -84,6 +103,7 @@ const char *sd_err_str(esp_err_t err)
     }
 }
 
+// FATFS result -> the esp_err_t codes documented in sd_service.h.
 static esp_err_t fr_err(FRESULT fr)
 {
     switch (fr) {
@@ -105,6 +125,7 @@ static esp_err_t fr_err(FRESULT fr)
 
 // ---- paths ----
 
+// Control characters, backslash, ':' (drive prefix) and the FAT-invalid characters.
 static bool bad_char(char c)
 {
     return (unsigned char)c < 0x20 || c == 0x7f || strchr("\\:*?\"<>|", c) != NULL;
@@ -293,6 +314,7 @@ static bool short_path(const char *v, char *out)
     return ok;
 }
 
+// true if the locked path is v or lies under folder v ("/" matches every lock).
 static bool lock_matches(const char *locked, const char *v)
 {
     if (strcmp(v, "/") == 0) {
@@ -333,6 +355,8 @@ bool sd_file_busy(const char *vpath, const char **owner)
     return busy;
 }
 
+// Takes a free slot of s_locks; a path already locked under its long or 8.3 name fails with
+// ESP_ERR_INVALID_STATE. owner must be a static string (it is kept by pointer).
 esp_err_t sd_file_lock(const char *vpath, const char *owner)
 {
     char v[SD_VPATH_MAX], sv[SD_VPATH_MAX];
@@ -402,6 +426,7 @@ esp_err_t sd_service_on_event(sd_event_cb_t cb, void *arg)
     return ESP_ERR_NO_MEM;
 }
 
+// Calls every listener in the caller's task; callers never hold s_mtx here.
 static void notify(sd_event_t ev)
 {
     for (int i = 0; i < LISTENERS_MAX; i++) {
@@ -413,6 +438,8 @@ static void notify(sd_event_t ev)
 
 // ---- mount ----
 
+// Silences the SDMMC driver tags while probing, so an empty slot does not log an error every
+// few seconds; restores them to WARN afterwards.
 static void quiet_logs(bool quiet)
 {
     static const char *tags[] = { "sdmmc_common", "sdmmc_init", "sdmmc_cmd", "sdmmc_req", "sdmmc_sd",
@@ -422,6 +449,7 @@ static void quiet_logs(bool quiet)
     }
 }
 
+// Card identity and bus details for sd_get_info(), from the CID/CSD read at mount. LOCK held.
 static void fill_card_info(void)
 {
     sd_info_t *in = &s_info;
@@ -447,6 +475,7 @@ static void fill_card_info(void)
     in->bus_width = c->log_bus_width == 0 ? 1 : (1 << c->log_bus_width);
 }
 
+// Creates the folders the services expect (images, recordings, SNMP and HTTP simulator data).
 static void make_std_dirs(void)
 {
     for (size_t i = 0; i < sizeof STD_DIRS / sizeof STD_DIRS[0]; i++) {
@@ -461,6 +490,8 @@ static void make_std_dirs(void)
     }
 }
 
+// SDMMC host and slot settings for this board (pins from board.h). Called before each mount or
+// presence check, so the GEEK's D3 line is driven high again every time.
 static void bus_config(sdmmc_host_t *host_out, sdmmc_slot_config_t *slot_out)
 {
     sdmmc_host_t host = SDMMC_HOST_DEFAULT();
@@ -470,7 +501,9 @@ static void bus_config(sdmmc_host_t *host_out, sdmmc_slot_config_t *slot_out)
     slot.clk = BOARD_SD_CLK;
     slot.cmd = BOARD_SD_CMD;
     slot.d0 = BOARD_SD_D0;
-    slot.d1 = GPIO_NUM_NC;  // the defaults name GPIO4/12/13, which are VBAT ADC and e-paper SPI
+    // 1-bit bus: D1..D3 unused. The defaults name GPIO4/12/13, which are the VBAT ADC and the
+    // e-paper SPI on the e-paper board (GPIO12 is the LCD clock on the GEEK).
+    slot.d1 = GPIO_NUM_NC;
     slot.d2 = GPIO_NUM_NC;
     slot.d3 = GPIO_NUM_NC;
     slot.cd = SDMMC_SLOT_NO_CD;
@@ -611,6 +644,8 @@ bool sd_is_mounted(void)
     return s_card != NULL && !s_gone;
 }
 
+// Refreshes total/free bytes and the FAT type with f_getfree(). The first call after a mount
+// may scan the whole FAT (slow on big cards), hence the probe task does it.
 static void update_free(void)
 {
     LOCK();
@@ -650,6 +685,10 @@ void sd_get_info(sd_info_t *out)
 
 // ---- probe task ----
 
+// Background card watcher ("sd_probe" task). Mounted: CMD13 (sdmmc_get_status) every 2 s; two
+// failures in a row mark the card gone and unmount it once no file is open. Unmounted: tries a
+// quiet mount every 3 s, or while held unmounted only checks whether the card was taken out.
+// A task notification (sent after a mount) makes it count the free space instead.
 static void probe_task(void *arg)
 {
     (void)arg;
@@ -761,6 +800,7 @@ esp_err_t sd_service_start(void)
 
 // ---- metadata ----
 
+// FAT date/time fields (local time, 2 s resolution, years from 1980) -> epoch seconds.
 static time_t fat_time(WORD fdate, WORD ftime)
 {
     struct tm tm = {
@@ -947,6 +987,8 @@ esp_err_t sd_rename(const char *from, const char *to)
 
 // ---- file I/O ----
 
+// Write modes run the write hook's begin before the card mutex is taken; the matching end runs
+// at sd_close() (hook_path), or here at once if the open fails.
 esp_err_t sd_open(const char *vpath, sd_open_mode_t mode, sd_file_t **out)
 {
     *out = NULL;
@@ -1116,6 +1158,8 @@ esp_err_t sd_sync(sd_file_t *f)
     return fr_err(f_sync(&f->fil));
 }
 
+// A gone card is not touched (f_close would fail on the bus); the last close frees the bounce
+// buffer, and the write hook's end runs after the file is closed.
 esp_err_t sd_close(sd_file_t *f)
 {
     if (f == NULL) {

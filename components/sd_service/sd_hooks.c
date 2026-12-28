@@ -38,6 +38,8 @@ static int s_hook_count;
 static nest_t *s_nest;            // PSRAM, NEST_MAX entries
 static SemaphoreHandle_t s_nest_mtx;
 
+// Registration is meant for start-up (no lock on s_hooks): the entry is filled first and the
+// count published last, so a concurrent reader never sees a half-written hook.
 esp_err_t sd_service_set_write_hook(const char *prefix, sd_write_hook_t fn, void *arg)
 {
     char v[SD_VPATH_MAX];
@@ -145,6 +147,7 @@ void sd_write_end(const char *vpath)
     }
 }
 
+// PSRAM copy of a path for sd_file_t.hook_path (declared in sd_service.c, not public).
 char *sd_hook_path_dup(const char *vpath)
 {
     const size_t n = strlen(vpath) + 1;

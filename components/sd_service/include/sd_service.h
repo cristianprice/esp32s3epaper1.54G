@@ -1,5 +1,7 @@
-// SD card service: SDMMC 1-bit (CLK 39, CMD 41, D0 40), FATFS with long names, mounted at
-// /sdcard. Every user of the card (REST, MCP, FTP, display, audio, simulators) goes through
+// SD card service: SDMMC host, 1-bit bus, FATFS with long names, mounted at /sdcard. The pins
+// come from board.h (BOARD_SD_*): e-paper board CLK 39, CMD 41, D0 40; ESP32-S3-GEEK CLK 36,
+// CMD 35, D0 37 on a slot wired for SPI, with D3 (GPIO34) held high (BOARD_SD_HOLD_D3).
+// Every user of the card (REST, MCP, FTP, display, audio, simulators) goes through
 // these functions, so all of them see the same files and the same path rules.
 //
 // Paths: callers pass "virtual" paths relative to the card root, such as "/images/a.png",
@@ -8,9 +10,9 @@
 // control characters and the FAT-invalid characters *?"<>| are rejected
 // (ESP_ERR_INVALID_ARG). Nothing can reach outside /sdcard.
 //
-// Locking: one mutex serialises mount state changes with every operation. File I/O takes it
-// per call (per chunk), never for a whole transfer, so a 100 MB upload does not stall a
-// listing. FATFS also locks the volume itself (FF_FS_REENTRANT).
+// Locking: one mutex serialises mount state changes with metadata operations, opens and closes.
+// sd_read()/sd_write() do not take it; FATFS locks the volume per call (FF_FS_REENTRANT), never
+// for a whole transfer, so a 100 MB upload does not stall a listing.
 //
 // Busy files: sd_file_lock() marks a file in use (a recording in progress, the image on the
 // screen). Deleting, renaming or overwriting it, or deleting/renaming a folder that contains
@@ -82,14 +84,20 @@ typedef enum {
 } sd_event_t;
 typedef void (*sd_event_cb_t)(sd_event_t event, void *arg);
 
+// Creates the mutexes, tries a first mount (no card is not an error) and starts the probe task.
+// Call once from app_main before any other sd_* function; later calls return ESP_OK.
 esp_err_t sd_service_start(void);
+// Registers an insert/remove listener. Callbacks run in the probe task or in the task that called
+// sd_mount()/sd_unmount(), outside the card mutex, so they may call sd_* functions; keep them short.
 esp_err_t sd_service_on_event(sd_event_cb_t cb, void *arg);   // up to 8 listeners
 
+// Mounts now (blocking: initialises the card under the card mutex) and ends a held unmount.
 esp_err_t sd_mount(void);     // ESP_OK if mounted (already or now)
 // ESP_ERR_INVALID_STATE while files are open. After an unmount on request the card stays
 // unmounted until sd_mount() or until it is taken out (the next card inserted is mounted).
 esp_err_t sd_unmount(void);
-bool sd_is_mounted(void);
+bool sd_is_mounted(void);     // lock-free snapshot: mounted and still answering
+// Copies the card state; refreshes the free space first once it has been counted (cheap then).
 void sd_get_info(sd_info_t *out);
 const char *sd_err_str(esp_err_t err);
 
