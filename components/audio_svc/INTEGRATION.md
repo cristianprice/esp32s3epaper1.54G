@@ -274,7 +274,7 @@ decoded. The decoded buffer is freed when playback ends.
 | Queues/semaphores/TCBs | internal (queue storage in PSRAM) | ~1 KB |
 | I2S DMA (TX + RX, 4 × 256 frames × 4 B each), only while the codec is powered | internal (DMA) | ~8 KB |
 | esp_codec_dev objects + I2C device, only while powered | internal | < 1 KB |
-| Rings: play 64 KB, recording 256 KB, live 8 KB | PSRAM | 328 KB |
+| Rings: play 64 KB, recording 256 KB, live 32 KB (51 frames of 20 ms, about 1 s) | PSRAM | 352 KB |
 | Work buffers (blocks, 16 KB I/O chunk) + 5 KB context | PSRAM | ~26 KB |
 | libhelix decoder (malloc routed to PSRAM by compile definitions in our CMakeLists), only while an MP3 plays | PSRAM | ~28 KB |
 | au_src buffers (8 KB MP3 input, PCM, resample) while playing | PSRAM | ~32 KB |

@@ -367,3 +367,7 @@ replaced the per-phase one (phase 13).
     `audio_svc.c`. Pending: build + test.
   - `mcp_sd.c` includes `board.h` directly for `BOARD_PSRAM_SMALL` (it relied on indirect
     headers) and stops the build if the profile does not define it. Pending: build + test.
+  - Docs: the audio live ring is 32 KB (about 1 s), not 8 KB (`components/audio_svc/INTEGRATION.md`,
+    `docs/integration/int-audio.md`).
+  - **Pending: build + test** for all of 14.4 after the resampler fix: build both envs
+    (0 warnings), host tests, flash the GEEK, device checks and a 10-minute soak.

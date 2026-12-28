@@ -113,7 +113,7 @@ Run-time memory (estimates; the core's INTEGRATION.md has the full table):
     `calloc` per live session inside `httpd`.
   - Watch the minimum free internal heap during a live listen combined with an MP3 playback.
 - **PSRAM:**
-  - Rings: 328 KB.
+  - Rings: 352 KB (the live ring is now 32 KB; it was 8 KB when this was written).
   - Work buffers: about 26 KB.
   - `audio_io` stack: 6 KB.
   - `audio_ws` stack: 3 KB, plus a 1.3 KB frame buffer.
@@ -218,7 +218,7 @@ repo.
     closes the socket. Meanwhile the web app and MCP on 8080 are stalled.
 - **The reverse: slow handlers cause live gaps.**
   - The sends queue behind whatever inline handler the server task is running, and the
-    device's live ring holds only 240 ms. Any slow handler therefore gives dropped frames
+    device's live ring holds about 1 s (32 KB; 240 ms with the original 8 KB). A handler slower than that gives dropped frames
     (`live_dropped`).
   - Examples: a Wi-Fi scan, an MCP call of the inline kind, a recording stop, and
     `GET /api/audio/recordings`, which reads up to 200 WAV headers.
