@@ -25,6 +25,7 @@
 #include <string.h>
 #include <strings.h>
 #include <time.h>
+#include "board.h"
 #include "device_api.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -186,8 +187,15 @@ cJSON *api_display_result_json(const display_result_t *res)
     if (res->path[0]) {
         cJSON_AddStringToObject(o, "shown", res->path);
     }
-    cJSON_AddStringToObject(o, "note", "The panel refresh takes about 20 s; GET /api/display/preview "
-                                       "(MCP display_get_image) shows the result now.");
+    if (BOARD_REFRESH_S > 0) {
+        char note[128];
+        snprintf(note, sizeof note, "The panel refresh takes about %d s; GET /api/display/preview "
+                 "(MCP display_get_image) shows the result now.", BOARD_REFRESH_S);
+        cJSON_AddStringToObject(o, "note", note);
+    } else {
+        cJSON_AddStringToObject(o, "note", "The display shows the result at once; GET /api/display/preview "
+                                           "(MCP display_get_image) returns it as PNG.");
+    }
     return o;
 }
 

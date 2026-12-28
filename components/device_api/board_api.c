@@ -37,6 +37,7 @@ cJSON *api_board_json(void)
     cJSON_AddStringToObject(d, "colors", b->display_colors);
     cJSON_AddStringToObject(d, "description", b->display_desc);
     cJSON_AddBoolToObject(d, "instant", BOARD_DISPLAY_LCD);
+    cJSON_AddNumberToObject(d, "refresh_s", BOARD_REFRESH_S);   // typical full refresh, 0 = at once
     cJSON_AddStringToObject(o, "sd_bus", b->sd_bus);
     cJSON *f = cJSON_AddObjectToObject(o, "features");
     cJSON_AddBoolToObject(f, "display", true);

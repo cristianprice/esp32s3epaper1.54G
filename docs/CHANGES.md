@@ -349,3 +349,11 @@ replaced the per-phase one (phase 13).
     tests: engine time past the 497-day wrap and at the RFC maximum, snmpOutTraps for a v2c
     inform with retries (1) and a v3 inform whose discovery fails (0), RSSI type other(1).
     Pending: build + test on the device.
+  - Display wording on the GEEK: the MCP image results said "200x200 PNG ... 4 colours", the
+    `display_set_image` error and description "up to about 1.5 MB", and the REST/MCP job note
+    "refresh takes about 20 s". Sizes now come from board.h (`BOARD_DISP_W/H`,
+    `BOARD_TOOLBAR_H`, new `BOARD_IMG_AREA_H` and `BOARD_REFRESH_S`) and `board_caps()`; the
+    base64 limit is computed (`CONFIG_MCP_MAX_BODY_KB` x 3/4, capped by
+    `BOARD_IMG_MAX_FILE_BYTES`: 144 KB on the GEEK, 1536 KB on the e-paper board). The board
+    JSON has `display.refresh_s`; the web app's SD and Screen toasts use it instead of "~20 s".
+    Pending: build + test on the device.

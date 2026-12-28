@@ -21,6 +21,8 @@
 #define BOARD_DISP_W         200
 #define BOARD_DISP_H         200
 #define BOARD_TOOLBAR_H      10      // image area: rows 10..199
+#define BOARD_IMG_AREA_H     190     // BOARD_DISP_H - BOARD_TOOLBAR_H, as a literal for text
+#define BOARD_REFRESH_S      20      // a full colour refresh takes about 20 s
 #define BOARD_DISPLAY_DESC   "1.54 inch e-paper, 200x200, 4 colours (black, white, yellow, red)"
 
 // E-paper (SPI, write-only)

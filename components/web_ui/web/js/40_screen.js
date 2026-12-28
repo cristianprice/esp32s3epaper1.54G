@@ -183,7 +183,7 @@ App.tab({
       applyBtn.disabled = true;
       try {
         const d = await screenPost(src, opts(), false);
-        App.toast(`Showing ${d.shown}` + (lcd ? "" : "; the panel refresh takes ~20 s"), 6000);
+        App.toast(`Showing ${d.shown}` + App.refreshNote(), 6000);
         if (src.blob) src = { path: d.shown };   // saved on the card now: no second upload
         srcInfo.textContent = `${d.shown} (on the card)`;
         refresh();

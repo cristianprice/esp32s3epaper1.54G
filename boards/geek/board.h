@@ -21,6 +21,8 @@
 #define BOARD_DISP_W         240
 #define BOARD_DISP_H         135
 #define BOARD_TOOLBAR_H      16      // image area: rows 16..134 (240x119)
+#define BOARD_IMG_AREA_H     119     // BOARD_DISP_H - BOARD_TOOLBAR_H, as a literal for text
+#define BOARD_REFRESH_S      0       // a full redraw is shown at once
 #define BOARD_DISPLAY_DESC   "1.14 inch IPS LCD (ST7789), 240x135, RGB565 colour"
 
 // LCD (SPI2, from Waveshare's GEEK examples and the esp32SnmpEmulator port)

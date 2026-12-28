@@ -14,7 +14,7 @@ const App = {
   // A feature missing from board.features counts as present.
   has(feature) { return this.board.features[feature] !== false; },
   // Display wording: the e-paper refresh takes ~20 s, the LCD updates at once.
-  refreshNote() { return this.board.display.instant ? "" : " (~20 s)"; },
+  refreshNote() { return this.board.display.instant ? "" : ` (~${this.board.display.refresh_s || 20} s)`; },
   screenClass(big) { return "epd" + (this.board.display.type === "lcd" ? " lcd" : "") + (big ? " big" : ""); },
 
   tab(def) {

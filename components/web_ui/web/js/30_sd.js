@@ -122,7 +122,7 @@ App.tab({
     async function showOnScreen(full) {
       try {
         await App.api("/api/display/image", { method: "POST", body: { path: full } });
-        App.toast(`Showing ${full}; the panel refresh takes ~20 s (options: Screen tab)`, 5000);
+        App.toast(`Showing ${full}${App.refreshNote()} (options: Screen tab)`, 5000);
       } catch (e) { App.toast(e.message, 6000); }
     }
 
