@@ -15,6 +15,7 @@ import os
 
 
 def build(project_dir):
+    """Inline the CSS and JS into index.html, gzip it and write web_assets.c if it changed."""
     web = os.path.join(project_dir, "components", "web_ui", "web")
     out = os.path.join(project_dir, "components", "web_ui", "web_assets.c")
     with open(os.path.join(web, "index.html"), encoding="utf-8") as f:
@@ -57,6 +58,8 @@ def build(project_dir):
         print("web app: %d B -> %d B gzip, %s written" % (len(raw), len(gz), os.path.relpath(out, project_dir)))
 
 
+# Under PlatformIO, Import and env exist (SCons globals); run as a plain script they do not and
+# the project root is taken from this file's location.
 try:
     Import("env")  # noqa: F821  (PlatformIO pre-script)
     build(env.subst("$PROJECT_DIR"))  # noqa: F821

@@ -43,6 +43,7 @@ if [ -z "${SSH_AUTH_SOCK:-}" ] && [ -S "/run/user/$(id -u)/gcr/ssh" ]; then
     export SSH_AUTH_SOCK=/run/user/$(id -u)/gcr/ssh
 fi
 
+# Run a command with --run (counting failures in FAILED), else only print it (dry run).
 do_cmd() {
     if [ "$RUN" -eq 1 ]; then
         echo "+ $*"
@@ -53,6 +54,7 @@ do_cmd() {
 }
 FAILED=0
 SKIPPED=0
+# Report something left alone, with the reason.
 skip() { echo "# skip $1: $2"; SKIPPED=$((SKIPPED + 1)); }
 
 if [ "$FETCH" -eq 1 ]; then
@@ -72,6 +74,7 @@ DONE_BRANCHES=" "
 main_wt=""
 wt=""
 branch=""
+# Handle the worktree entry collected so far ($wt, $branch): remove it if it is safe.
 flush_wt() {
     [ -n "$wt" ] || return 0
     if [ -z "$main_wt" ]; then
