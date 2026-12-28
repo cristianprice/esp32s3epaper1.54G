@@ -5,11 +5,11 @@
 // interval, no network hold, and only the chosen screen (not a frame hash) is kept in NVS.
 // The e-paper policy below applies to the e-paper board only.
 //
-// One task renders the desired screen (toolbar + 200x190 image area, or the full-screen
-// status page) into a PSRAM frame and refreshes the panel only when the rendered frame differs
-// from what the panel shows (a hash of the last shown frame is kept in NVS, so a reboot does
-// not redraw an unchanged screen). Requests never block: they update the desired state and
-// wake the task through a depth-1, latest-wins queue.
+// One task renders the desired screen (toolbar + image area: e-paper 200x190, GEEK 240x119;
+// or the full-screen status page) into a PSRAM frame and refreshes the panel only when the
+// rendered frame differs from what the panel shows (a hash of the last shown frame is kept in
+// NVS, so a reboot does not redraw an unchanged screen). Requests never block: they update the
+// desired state and wake the task through a depth-1, latest-wins queue.
 //
 // Redraw policy for automatic changes (toolbar content): not before 15 s after boot, and at
 // least 60 s after the previous refresh. At boot, display_svc_hold_for_network() also holds
@@ -27,7 +27,7 @@
 // Image work (decode, dither, draw, PNG encode, SD writes) runs in the "disp_img" task, whose
 // stack is in PSRAM (it never writes flash or NVS; the display task saves the settings). The
 // display_svc_set_image/preview/draw/clear calls queue a job there and block until it is done
-// (up to about 2 s for a 12 MP JPEG); jobs run one at a time.
+// (up to about 2 s for a 12 MP JPEG on the e-paper board); jobs run one at a time.
 #pragma once
 
 #include <stdbool.h>
@@ -122,16 +122,23 @@ typedef struct {
     const char *text;
 } display_op_t;
 
+// Allocates the PSRAM frames, initialises the panel (e-paper SPI bus, or the ST7789 LCD on the
+// GEEK), restores the saved image choice and screen from NVS and starts the "display" and
+// "disp_img" tasks. Call once at start-up; ESP_ERR_NO_MEM or the panel's init error on failure.
 esp_err_t display_svc_start(void);
 
+// Network state for the toolbar and the status screen (copied). Entering soft-AP mode switches
+// to the status screen. Non-blocking; any task.
 void display_svc_set_network(const display_net_t *net);
 // Hold automatic redraws until set_network() reports STA or AP, or max_ms passes (called at
 // boot and when a station starts connecting, before DISPLAY_NET_NONE is reported).
 void display_svc_hold_for_network(uint32_t max_ms);
+// Status screen on/off (a user action: drawn at once). Non-blocking; any task.
 void display_svc_toggle_status(void);
 void display_svc_show_status(bool on);
 // Refresh now even if nothing changed.
 void display_svc_refresh(void);
+// Snapshots (copies) of the display state and of the current image choice; any task.
 void display_svc_get_state(display_state_t *out);
 void display_svc_get_image(display_image_t *out);
 // Power-off page: waits for a refresh in progress, draws a full-screen "Powered off" page

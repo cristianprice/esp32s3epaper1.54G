@@ -1,3 +1,22 @@
+// Display service (see display_svc.h for the behaviour and the redraw policy).
+//
+// Tasks:
+//   "display"  (internal stack, priority 3): composes the screen into s_frame, decides whether
+//              to refresh, drives the panel and does every NVS write of this module.
+//   "disp_img" (PSRAM stack, priority 2): image jobs (decode, draw, PNG encode, SD writes) and
+//              the boot decode of the saved image; never touches NVS or flash.
+//   Callers (HTTP, MCP, buttons) only change state under s_mux or queue a job and wait.
+// Locking: s_mux (spinlock) guards s_state, the pending flags, the network hold and the
+// power-off flag; s_img_mtx guards s_img, the image layer s_image, s_cfg_dirty and the job
+// statistics; s_job_gate admits one image job at a time.
+// Memory: the frame buffers (s_frame, s_image, s_work, s_pframe) are PSRAM (lcd_st7789 copies
+// the frame strip by strip into its own internal DMA buffer).
+// Per board: panel_init/panel_show map to epd_1in54g or lcd_st7789; the e-paper board uses
+// the redraw policy (settle time, minimum interval, network hold) and keeps the shown frame's
+// hash in NVS, the GEEK LCD pushes every change at once and keeps only the screen choice; the
+// screen layouts are separate (fixed 200x200 positions vs a 240x135 colour layout). On 2 MB
+// PSRAM boards image jobs reserve BOARD_IMG_JOB_PSRAM of the shared budget first and the
+// preview frame is allocated per preview.
 #include "display_svc.h"
 
 #include <stdio.h>
@@ -30,11 +49,14 @@ static const char *TAG = "display";
 
 #define TOOLBAR_H        DISPLAY_TOOLBAR_H
 #define AREA_BYTES       ((GFX_H - TOOLBAR_H) * GFX_ROW_BYTES)
+// Redraw policy for automatic changes (e-paper only): BOOT_SETTLE_US after boot and
+// MIN_INTERVAL_US after the previous refresh. The shown battery step is re-evaluated at most
+// every BATT_CHECK_US (the battery is sampled on every loop).
 #define BOOT_SETTLE_US   (15LL * 1000 * 1000)
 #define MIN_INTERVAL_US  (60LL * 1000 * 1000)
 #define BATT_CHECK_US    (5LL * 60 * 1000 * 1000)
 #define BATT_HYST        2      // percent
-#define IDLE_WAIT_MS     10000
+#define IDLE_WAIT_MS     10000  // display task wakes at least this often to re-check the state
 #if BOARD_DISPLAY_EPD
 #define COALESCE_MS      400
 #else
@@ -47,7 +69,7 @@ static const char *TAG = "display";
 // redraws wait 15 s after boot anyway.
 #define BOOT_DECODE_AFTER_US (8LL * 1000 * 1000)
 #define IMG_TASK_STACK   16384  // PSRAM
-#define READ_BUF         (32 * 1024)
+#define READ_BUF         (32 * 1024)  // SD read buffer of the image reader (sd_buf_alloc)
 #define NVS_NS           "display"
 #define EPD_COLOR_WHITE_IDX 1   // e-paper colour index of white (NVS default)
 
@@ -61,16 +83,16 @@ typedef struct {
 static QueueHandle_t s_wake;              // depth 1, latest wins
 static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
 static display_state_t s_state;           // guarded by s_mux
-static bool s_user_pending, s_force_pending;
+static bool s_user_pending, s_force_pending;  // guarded by s_mux
 static int64_t s_hold_until_us;           // guarded by s_mux; 0 = no network hold
 
 static bool s_power_off;                  // guarded by s_mux
 static SemaphoreHandle_t s_power_off_done;
 static uint8_t *s_frame;                  // composed screen, PSRAM (display task)
-static uint32_t s_shown_hash;
+static uint32_t s_shown_hash;  // display task only: hash of the frame the panel shows
 static bool s_shown_known;
 
-// Current image: s_img and the layer s_image (rows TOOLBAR_H..199 used), guarded by s_img_mtx.
+// Current image: s_img and the layer s_image (rows TOOLBAR_H..GFX_H-1 used), guarded by s_img_mtx.
 static SemaphoreHandle_t s_img_mtx;
 static display_image_t s_img;
 static uint8_t *s_image;
@@ -107,6 +129,7 @@ static display_job_stats_t s_job_stats;   // guarded by s_img_mtx
 static esp_timer_handle_t s_sampler;
 static volatile size_t s_ps_low, s_in_low;
 
+// esp_timer callback (s_sampler): records the lowest free PSRAM and internal heap.
 static void sample_heaps(void *arg)
 {
     (void)arg;
@@ -134,6 +157,8 @@ static void img_unlock(void)
 
 // ---- requests ----
 
+// Records what kind of request this is (user: skip the e-paper redraw policy; force: refresh
+// even if the frame is unchanged) and wakes the display task (latest wins, never blocks).
 static void wake(bool user, bool force)
 {
     portENTER_CRITICAL(&s_mux);
@@ -158,7 +183,7 @@ void display_svc_set_network(const display_net_t *net)
         s_hold_until_us = 0;
     }
     if (enter_ap) {
-        // PLAN 5: the status screen (SSID, URLs) is shown while in soft-AP mode. This is an
+        // The status screen (SSID, URLs) is shown while in soft-AP mode. This is an
         // automatic change, so it still follows the redraw policy.
         s_state.screen = DISPLAY_SCREEN_STATUS;
     }
@@ -222,6 +247,7 @@ esp_err_t display_svc_power_off_page(uint32_t timeout_ms)
 
 // ---- rendering ----
 
+// Draws s horizontally centred on the whole screen width.
 static void text_centered(uint8_t *fb, int y, const char *s, const sFONT *f, gfx_color_t fg)
 {
     gfx_text(fb, (GFX_W - gfx_text_width(s, f)) / 2, y, s, f, fg, GFX_TRANSPARENT);
@@ -233,6 +259,7 @@ static const char *fw_version(void)
 }
 
 #if BOARD_DISPLAY_EPD
+// ---- e-paper layouts: 200x200, four colours, toolbar rows 0..9 (fixed pixel positions) ----
 // Placeholder image area; with `missing` set, a note names the file that could not be shown.
 static void render_placeholder(uint8_t *fb, const char *missing)
 {
@@ -395,7 +422,8 @@ static void render_power_off(uint8_t *fb)
 #define LCD_BG      GFX_BLACK
 #define LCD_LABEL   GFX_CYAN
 
-// Placeholder image area; with `missing` set, a note names the file that could not be shown.
+// Placeholder image area (device, model, firmware) with a coloured note bar and an optional
+// detail line (a path: only its base name is shown).
 static void render_placeholder_note(uint8_t *fb, const char *note, gfx_color_t note_bg, const char *detail)
 {
     gfx_fill(fb, GFX_DARK);
@@ -561,6 +589,7 @@ static void compose(uint8_t *fb, const model_t *m, const uint8_t *layer)
     render_toolbar(fb, m);
 }
 
+// Snapshot of what the screen shows (taken under s_mux).
 static model_t current_model(void)
 {
     model_t m;
@@ -570,6 +599,8 @@ static model_t current_model(void)
     return m;
 }
 
+// 32-bit FNV-1a hash of the composed frame: equal hashes mean an unchanged screen, so no
+// refresh is needed.
 static uint32_t fnv1a(const uint8_t *p, size_t n)
 {
     uint32_t h = 2166136261u;
@@ -581,6 +612,7 @@ static uint32_t fnv1a(const uint8_t *p, size_t n)
 
 // ---- persistence (display task only: NVS needs an internal stack) ----
 
+// Restores the screen choice (and, on e-paper, the hash of the frame the panel still shows).
 static void load_shown(display_screen_t *screen)
 {
     nvs_handle_t h;
@@ -620,6 +652,8 @@ static void save_screen(display_screen_t screen)
 #endif
 
 #if BOARD_DISPLAY_EPD
+// E-paper: the panel keeps its picture without power, so the hash of the shown frame and the
+// screen are saved after each successful refresh.
 static void save_shown(display_screen_t screen)
 {
     nvs_handle_t h;
@@ -632,6 +666,7 @@ static void save_shown(display_screen_t screen)
     nvs_close(h);
 }
 
+// Erases the saved hash before a refresh starts (the panel content is unknown until it ends).
 static void forget_shown(void)
 {
     nvs_handle_t h;
@@ -644,6 +679,9 @@ static void forget_shown(void)
 }
 #endif
 
+// NVS keys (namespace "display"): img_kind, img_path, img_rot, img_fit, img_dith, and the
+// colour as img_color (e-paper colour index) or img_col16 (RGB565, LCD). Missing or
+// out-of-range values fall back to the defaults (no image, white, default options).
 static void load_image_cfg(display_image_t *img)
 {
     memset(img, 0, sizeof *img);
@@ -681,6 +719,7 @@ static void load_image_cfg(display_image_t *img)
 #endif
 }
 
+// Display task only (NVS writes need an internal stack).
 static void save_image_cfg(const display_image_t *img)
 {
     nvs_handle_t h;
@@ -705,6 +744,8 @@ static void save_image_cfg(const display_image_t *img)
 
 // ---- display task ----
 
+// Battery percentage shown in 10 % steps, with BATT_HYST percent of hysteresis so a reading
+// near a step boundary does not make the shown value flip back and forth.
 static int batt_step(int shown, int pct)
 {
     if (shown < 0) {
@@ -719,6 +760,10 @@ static int batt_step(int shown, int pct)
     return shown;
 }
 
+// Main loop: wait for a wake-up (or the computed timeout), merge a burst of requests
+// (COALESCE_MS), save a changed image choice, sample the battery, compose the frame, and
+// refresh the panel when its hash differs (or forced), subject to the e-paper redraw policy
+// for automatic changes. After the power-off page it draws nothing more.
 static void display_task(void *arg)
 {
     (void)arg;
@@ -879,6 +924,8 @@ typedef struct {
     size_t cap, len, pos;
 } file_rd_t;
 
+// img_reader_t.read over an SD file through the sd_service buffer; a request at least as big
+// as the buffer bypasses it. Returns bytes read, 0 at the end, < 0 on an error before any data.
 static int file_read(void *ctx, uint8_t *dst, size_t n)
 {
     file_rd_t *r = ctx;
@@ -915,6 +962,7 @@ static int file_read(void *ctx, uint8_t *dst, size_t n)
     return (int)done;
 }
 
+// Puts "<path>: <sd error>" into res->msg and returns err.
 static esp_err_t sd_failure(esp_err_t err, const char *path, display_result_t *res)
 {
     snprintf(res->msg, sizeof res->msg, "%s: %s", path, sd_err_str(err));
@@ -953,6 +1001,8 @@ static esp_err_t decode_file(const char *path, const img_opts_t *opts, uint8_t *
     return err;
 }
 
+// Writes a new file (an existing one is refused): preallocates, writes in 64 KB chunks and
+// removes the partial file on any error.
 static esp_err_t write_file(const char *path, const uint8_t *data, size_t len, display_result_t *res)
 {
     sd_entry_t st;
@@ -989,6 +1039,9 @@ static esp_err_t write_file(const char *path, const uint8_t *data, size_t len, d
 }
 
 // Makes `layer` (rows TOOLBAR_H..) the shown image and switches to the image screen.
+// The new file is busy-locked in sd_service before it is shown (fails if another user holds
+// it) and the previous file is unlocked afterwards; s_cfg_dirty makes the display task save
+// the choice to NVS.
 static esp_err_t commit(display_img_kind_t kind, const char *path, const img_opts_t *opts, gfx_color_t color,
                         const uint8_t *layer, const img_info_t *info, display_result_t *res)
 {
@@ -1063,6 +1116,7 @@ static esp_err_t preview_png(const model_t *m, const uint8_t *layer, display_res
     return err;
 }
 
+// Font for a DISPLAY_OP_TEXT size; unknown sizes get Font12.
 static const sFONT *font_for(int size)
 {
     switch (size) {
@@ -1128,6 +1182,8 @@ static void draw_path(char *out, size_t len)
     }
 }
 
+// Runs one job in the disp_img task. s_work is the candidate layer: it becomes the shown
+// image only through commit(), so a failed job leaves the screen unchanged.
 static esp_err_t run_job(img_job_t *j)
 {
     display_result_t *res = j->res;
@@ -1347,6 +1403,7 @@ static void boot_load(void)
     wake(false, false);
 }
 
+// disp_img task: the boot decode first, then image jobs forever.
 static void img_task(void *arg)
 {
     (void)arg;
@@ -1356,6 +1413,9 @@ static void img_task(void *arg)
     }
 }
 
+// Caller side of a job: take the gate (up to JOB_GATE_WAIT_MS), queue the job and block until
+// disp_img has run it. The job and res live on the caller's stack. Must not be called from
+// disp_img itself (it would wait for itself).
 static esp_err_t submit(img_job_t *j)
 {
     memset(j->res, 0, sizeof *j->res);
@@ -1418,6 +1478,7 @@ esp_err_t display_svc_clear(gfx_color_t color, display_result_t *res)
     return submit(&j);
 }
 
+// The display task stack is internal RAM (it writes NVS); the disp_img stack is PSRAM.
 esp_err_t display_svc_start(void)
 {
     s_frame = heap_caps_malloc(GFX_FB_BYTES, MALLOC_CAP_SPIRAM);
