@@ -42,6 +42,7 @@ async function screenPost(src, opts, dry) {
   return dry ? { png: await r.blob(), info: r.headers.get("X-Image-Info") } : r.json();
 }
 
+// One line for the image object of GET /api/display (file, solid colour or placeholder).
 function screenImageText(im) {
   if (!im) return null;
   if (im.kind === "file") {

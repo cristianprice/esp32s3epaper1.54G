@@ -1,6 +1,9 @@
 // Status tab: device, memory, power, sensors with 24 h chart and calibration, display, reboot.
+// On boards without the sensor or power off (board.features) those cards show naCard().
 "use strict";
 
+// SVG chart from /api/sensors/history: points are [age_min, temp_c, rh_pct]; temperature on
+// the left axis, humidity on the right, ages from -span to now.
 function sensorChart(hist) {
   const W = 640, H = 220, L = 40, R = 40, T = 12, B = 26;
   const pts = hist.points || [];

@@ -3,6 +3,7 @@
 // through WebAudio with ~200 ms of jitter buffer), recordings in /recordings (play on the
 // device or in the browser, download, rename, delete) and the alert beep settings.
 // State comes from GET /api/audio every 200 ms while the tab is open.
+// Boards without audio (App.has("audio") false, e.g. the GEEK) get a naCard() instead.
 "use strict";
 
 const AU_LIVE_RATE = 16000;
@@ -146,6 +147,7 @@ class AuPlayer {
     if (this.n > this.max) { const k = this.n - this.target; this.r = (this.r + k) % size; this.n -= k; }
     this.buffered = this.n;
   }
+  // ScriptProcessor callback: same buffer logic as AuSink.process (prime to target, count underruns).
   pull(out) {
     if (!this.primed && this.n >= this.target) this.primed = true;
     for (let i = 0; i < out.length; i++) {

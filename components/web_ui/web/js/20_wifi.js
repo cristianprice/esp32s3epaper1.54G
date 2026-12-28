@@ -1,6 +1,7 @@
 // Wi-Fi tab: current connection, scan, connect, forget, hostname.
 "use strict";
 
+// Signal-strength bars for an RSSI in dBm.
 function bars(rssi) {
   return rssi >= -55 ? "▂▄▆█" : rssi >= -67 ? "▂▄▆" : rssi >= -78 ? "▂▄" : "▂";
 }

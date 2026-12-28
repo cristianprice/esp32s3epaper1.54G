@@ -29,6 +29,7 @@ if (!App.tabs.some(t => t.id === "sim" && !t.later)) {
 const SIM_SNMP_TYPES = [["s", "string"], ["x", "hex"], ["i", "integer"], ["u", "gauge32"], ["c", "counter32"],
   ["C", "counter64"], ["t", "timeticks"], ["o", "oid"], ["a", "ipaddress"], ["n", "null"], ["opaque", "opaque (hex)"]];
 
+// State badge of a dataset; "flagged" (named like the read community) and "disabled" win.
 function simSnmpState(d) {
   const cls = { ready: "badge ok", indexing: "badge", idle: "badge", error: "badge err", conflict: "badge warn" }[d.state] || "badge";
   const t = d.flagged ? "flagged" : !d.enabled ? "disabled" : d.state;

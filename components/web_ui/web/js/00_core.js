@@ -11,6 +11,7 @@ const App = {
   board: { name: "SimStation", features: {}, display: { type: "epaper", width: 200, height: 200,
            image_width: 200, image_height: 190, instant: false } },
 
+  // A feature missing from board.features counts as present.
   has(feature) { return this.board.features[feature] !== false; },
   // Display wording: the e-paper refresh takes ~20 s, the LCD updates at once.
   refreshNote() { return this.board.display.instant ? "" : " (~20 s)"; },
@@ -22,6 +23,7 @@ const App = {
     this.tabs.sort((a, b) => (a.order || 0) - (b.order || 0));
   },
 
+  // fetch + JSON; opts.body is sent as JSON. Throws Error(server "error" field or HTTP status).
   async api(path, opts = {}) {
     const init = { method: opts.method || "GET", headers: {} };
     if (opts.body !== undefined) {
@@ -49,6 +51,8 @@ const App = {
     this._toast = setTimeout(() => { t.hidden = true; }, ms);
   },
 
+  // Renders the tab named by location.hash (default status): stops the old tab's timers and
+  // calls its leave(), then render(view) on an emptied view.
   show() {
     const id = (location.hash || "#status").slice(1);
     const tab = this.tabs.find(t => t.id === id) || this.tabs[0];
@@ -89,6 +93,7 @@ const App = {
     setInterval(() => this.heartbeat(), 15000);
   },
 
+  // Every 15 s: connection dot and the header host (mDNS name and IP) from /api/wifi.
   async heartbeat() {
     const dot = document.getElementById("conn-dot");
     try {

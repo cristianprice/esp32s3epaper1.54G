@@ -1,3 +1,6 @@
+/* Shared styles of the web app: theme colours, layout tokens, cards in CSS columns per tab
+   (main[data-tab=...]), form primitives (.row, .stack, .actions), tabs, toast. Per-tab extras
+   are in css/NN_name.css. */
 :root {
   --bg: #f4f5f7; --card: #fff; --fg: #1d2330; --muted: #677085; --line: #e2e5ea;
   --accent: #c0262d; --accent2: #1f6feb; --ok: #1a7f37; --warn: #b26a00; --err: #c0262d;

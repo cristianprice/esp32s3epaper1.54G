@@ -2,6 +2,7 @@
 // Simulation tab (65_sim_snmp.js). Layout classes are in web/css/70_snmp.css.
 "use strict";
 
+// <option>s from values or [value, text] pairs; cur is selected.
 function snmpOpts(list, cur) {
   return list.map(o => {
     const [v, t] = Array.isArray(o) ? o : [o, o];
@@ -26,6 +27,7 @@ function snmpActions(...buttons) {
 function snmpBtn(text, onclick, cls) {
   return el("button", { type: "button", class: cls, onclick }, text);
 }
+// Runs fn with btn disabled; errors become a toast and return null.
 async function snmpDo(btn, fn) {
   if (btn) btn.disabled = true;
   try { return await fn(); }

@@ -1,6 +1,6 @@
 // Simulation tab: a frame for the simulator sections. Each simulator adds its own section
 // with App.simSection({id, order, title, render(container)}): HTTP(S) in 61_sim_http.js,
-// SNMP datasets later (a placeholder is registered in 90_later.js until Phase 11).
+// SNMP datasets in 65_sim_snmp.js.
 "use strict";
 App.simSections = App.simSections || [];
 App.simSection = function (def) {
