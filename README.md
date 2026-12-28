@@ -888,7 +888,7 @@ The full history, one entry per feature, is in [docs/CHANGES.md](docs/CHANGES.md
   Everything verified on the GEEK (see [Boards](#boards)); the e-paper env builds identically
   but still has to be reflashed and re-checked on its board.
 - **14.4 (review fixes):** audio resampler bounded (low-rate WAVs overflowed the resample
-  buffer); MCP `sensor_set_calibration` NULL dereference fixed; concurrent Wi-Fi scans share the running scan; wifi_manager_rssi safe before start; SNMP fixes (MCP password wipe, snmpOutTraps, 64-bit engine time, RSSI sensor type); display texts from the board profile (GEEK no longer shows e-paper wording); LCD init retry-safe; image y0 error message.
+  buffer); MCP `sensor_set_calibration` NULL dereference fixed; concurrent Wi-Fi scans share the running scan; wifi_manager_rssi safe before start; SNMP fixes (MCP password wipe, snmpOutTraps, 64-bit engine time, RSSI sensor type); display texts from the board profile (GEEK no longer shows e-paper wording); LCD init retry-safe; image y0 error message; audio stub frees the buffer it owns.
 
 ## License
 

@@ -9,6 +9,7 @@
 #include <string.h>
 #include <strings.h>
 #include "audio_svc.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 
 static const char *TAG = "audio";
@@ -70,7 +71,8 @@ esp_err_t audio_svc_play_file(const char *path, bool force)
     return ESP_ERR_NOT_SUPPORTED;
 }
 
-// No buffer is ever handed out, so audio_svc_buffer_free() has nothing to free.
+// No buffer is ever handed out; audio_svc_buffer_free() still frees a heap pointer it is given
+// (heap_caps_free, like au_free() in audio_svc.c), so callers can use one code path.
 uint8_t *audio_svc_buffer_alloc(size_t len)
 {
     (void)len;
@@ -79,14 +81,13 @@ uint8_t *audio_svc_buffer_alloc(size_t len)
 
 void audio_svc_buffer_free(uint8_t *data)
 {
-    (void)data;
+    heap_caps_free(data);
 }
 
-// NOTE: unlike audio_svc.c this does not take ownership of data (nothing is freed here). No
-// caller passes a buffer today (MCP uses audio_svc_play_base64(), which allocates nothing here).
+// Same contract as audio_svc.c: always takes ownership of data, so it is freed here.
 esp_err_t audio_svc_play_buffer(uint8_t *data, size_t len, const char *save_as, bool force)
 {
-    (void)data;
+    heap_caps_free(data);
     (void)len;
     (void)save_as;
     (void)force;

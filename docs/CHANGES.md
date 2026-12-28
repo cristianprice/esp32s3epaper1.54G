@@ -362,3 +362,6 @@ replaced the per-phase one (phase 13).
     call starts clean. Pending: build + test on the device.
   - `image_codec_render()` reported an out-of-range image area row as "rotate must be ...";
     it now says "image area row N out of range (0..M)". Pending: build + test.
+  - `audio_stub.c` (boards without audio): `audio_svc_play_buffer()` now frees the buffer it
+    takes ownership of, and `audio_svc_buffer_free()` frees what it is given, as in
+    `audio_svc.c`. Pending: build + test.
