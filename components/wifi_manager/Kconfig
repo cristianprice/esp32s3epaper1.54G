@@ -1,5 +1,7 @@
 menu "Wi-Fi manager"
 
+    # Each board profile sets its own prefix in boards/<id>/sdkconfig.defaults
+    # ("SimStation-154G", "SimStation-GEEK"); this default is the e-paper board's.
     config WIFI_MGR_AP_SSID
         string "Soft-AP SSID prefix"
         default "SimStation-154G"

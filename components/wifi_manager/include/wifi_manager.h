@@ -102,6 +102,7 @@ esp_err_t wifi_manager_set_hostname(const char *hostname);
  */
 esp_err_t wifi_manager_start(bool force_ap, wifi_mgr_status_cb_t cb, void *user_ctx);
 
+/** @brief Copies the live status (all zero before wifi_manager_start()). Non-blocking. */
 void wifi_manager_get_status(wifi_mgr_status_t *out);
 
 /** @brief Current configuration (includes the station password: never report it). */
@@ -155,7 +156,9 @@ typedef struct {
 } wifi_mgr_ps_info_t;
 void wifi_manager_ps_info(wifi_mgr_ps_info_t *out);
 
+/** @brief "sta" / "ap" ("?" if invalid). */
 const char *wifi_manager_mode_name(wifi_mgr_mode_t mode);
+/** @brief Short auth-mode name for UIs: "open", "wpa2", "wpa2/wpa3", ... ("other"). */
 const char *wifi_manager_auth_name(wifi_auth_mode_t auth);
 
 #ifdef __cplusplus

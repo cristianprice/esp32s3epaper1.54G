@@ -23,6 +23,13 @@
  * summaries at INFO; every failed driver call (WIFI_CALL) at WARN with the
  * expression and line; requests and raw driver events at DEBUG. Passwords are
  * never logged.
+ *
+ * Memory: the manager task is created with xTaskCreate (internal-RAM stack) on purpose: it
+ * writes the configuration to NVS (wifi_store_save), and flash writes need an internal stack.
+ * Scan records are taken from PSRAM first so that the Wi-Fi driver keeps its internal RAM.
+ *
+ * Boards: the code is the same on every board; the soft-AP name prefix comes from each
+ * board's sdkconfig.defaults (CONFIG_WIFI_MGR_AP_SSID: "SimStation-154G" / "SimStation-GEEK").
  */
 #include "wifi_manager.h"
 
@@ -57,6 +64,7 @@ static int s_perf_holds;
 static bool s_ps_usb;
 static int s_ps_applied = -1;
 
+/** Takes the power-save mutex, creating it on first use (callers may run before start). */
 static void ps_lock(void)
 {
     portENTER_CRITICAL(&s_ps_init_mux);
@@ -492,6 +500,7 @@ static void finish_scan(const wifi_mgr_ap_info_t *aps, size_t n, esp_err_t err)
     }
 }
 
+/** Starts a non-blocking scan; WIFI_EVENT_SCAN_DONE (or the scan timer) finishes it. */
 static void start_scan(void)
 {
     xSemaphoreTake(s_mtx, portMAX_DELAY);
@@ -579,6 +588,7 @@ static void collect_scan(void)
 
 /* ---- Manager task ------------------------------------------------------ */
 
+/** Manager task: runs the queued requests one at a time, in order (see req_type_t). */
 static void wifi_task(void *arg)
 {
     req_t req;
@@ -649,6 +659,7 @@ static void wifi_task(void *arg)
 
 /* ---- Event handler (default event loop task) --------------------------- */
 
+/** WIFI_EVENT handler: updates s_st, starts connects and retries, notifies on changes. */
 static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
     bool changed = false;
@@ -747,6 +758,7 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
     }
 }
 
+/** IP_EVENT handler: an IP ends the fallback and probe timers and resets the retry count. */
 static void on_ip_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
     if (id == IP_EVENT_STA_GOT_IP) {
