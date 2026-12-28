@@ -1,9 +1,13 @@
 /* snmp_sim benchmark (-O2, no sanitizers): index build time, bytes per OID, GET/GETNEXT latency
  * for full and sparse indexes on a generated 100k-OID dataset. Host numbers, not ESP32 numbers. */
 #include "test_common.h"
+/* Built and run by `make test` in this directory (bench_snmp_sim, after test_snmp_sim). Prints one
+ * line per format (snmprec, walk) and index mode (full, sparse); it fails only if a lookup fails. */
 
-#define DIR "/tmp/snmp_sim_bench"
+#define DIR "/tmp/snmp_sim_bench" /* scratch dataset dir, recreated per format */
 
+/* Indexes DIR/b.* (synchronously, no background task or file watch), then times 100k random GETs,
+ * 100k random GETNEXTs and one full GETNEXT walk, and prints the stats from snmp_sim_info(). */
 static void run(snmp_sim_format_t fmt, bool sparse)
 {
     snmp_sim_config_t c;
@@ -11,7 +15,7 @@ static void run(snmp_sim_format_t fmt, bool sparse)
     c.dir = DIR;
     c.background = false;
     c.watch_interval_ms = 0;
-    if (sparse) c.index_budget = 256 * 1024;
+    if (sparse) c.index_budget = 256 * 1024; /* budget below the full index size forces a sparse index */
     snmp_sim_init(&c);
     snmp_sim_reindex("b", true);
     snmp_sim_info_t in;
@@ -30,6 +34,7 @@ static void run(snmp_sim_format_t fmt, bool sparse)
     t0 = now_us();
     for (uint32_t i = 0; i < N; i++) {
         gen_oid(1 + (uint32_t)rand() % cols, 1 + (uint32_t)rand() % rows, o, &n);
+        /* GETNEXT past the last generated row/column may legitimately hit end of view */
         if (snmp_sim_getnext("b", o, n, nx, &nl, &v) != SNMP_SIM_OK && !(o[9] == cols && o[10] == rows)) {
             printf("getnext failed\n");
             exit(1);
@@ -37,6 +42,7 @@ static void run(snmp_sim_format_t fmt, bool sparse)
     }
     double gn_us = (now_us() - t0) / N;
     t0 = now_us();
+    /* full walk: start from the empty OID and follow GETNEXT to the end */
     size_t cl = 0;
     uint32_t cnt = 0;
     while (snmp_sim_getnext("b", o, cl, nx, &nl, &v) == SNMP_SIM_OK) {
@@ -53,6 +59,7 @@ static void run(snmp_sim_format_t fmt, bool sparse)
     snmp_sim_deinit();
 }
 
+/* Generates the 20 x 5000 dataset in each format and benchmarks it with a full and a sparse index. */
 int main(void)
 {
     for (int f = 0; f < 2; f++) {

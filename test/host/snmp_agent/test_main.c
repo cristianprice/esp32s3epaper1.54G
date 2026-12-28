@@ -1,4 +1,11 @@
-/* Host unit tests for components/snmp_agent (portable core). Run: make test */
+/* Host unit tests for components/snmp_agent (portable core). Run: make test
+ *
+ * Built with ASan/UBSan against the agent core and its POSIX port (port_posix.c), which replaces
+ * the board with sa_fake: Wi-Fi, SD card, sensors, battery, memory, key/value store and an optional
+ * fake clock (sa_fake_advance_ms); crypto comes from OpenSSL (-lcrypto). Groups: request
+ * pre-parse and limits, USM keys and engine ID, configuration and users, interface counters and
+ * IF-MIB, ENTITY-MIB and sensors, walk order, JSON front end, and traps/informs sent to a loopback
+ * UDP listener (trap jobs need the real clock). Checks are non-fatal; exit code 1 if any failed. */
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <pthread.h>
@@ -15,6 +22,7 @@
 
 static int s_fail, s_checks;
 
+/* Non-fatal checks: count, print the failing expression, carry on. */
 #define CHECK(c)                                                              \
     do {                                                                      \
         s_checks++;                                                           \
@@ -34,8 +42,10 @@ static int s_fail, s_checks;
         }                                                                                           \
     } while (0)
 
+/* Lower-case hex of n bytes into out (2n + 1 chars). */
 static void hex(const uint8_t *p, size_t n, char *out) { sa_hex(p, n, out); }
 
+/* Fresh fake board (empty store) and a fresh agent. */
 static void boot(void)
 {
     sa_fake_reset();
@@ -49,6 +59,8 @@ static void reboot(void)
     CHECK_EQ(snmp_agent_init(), ESP_OK);
 }
 
+/* MIB read helpers by dotted OID. On a missing OID get_int returns -999999, get_u 0xDEADBEEF and
+ * get_str "<none>" (get_str uses a static buffer). */
 static bool get_oid(const char *oid, sa_val_t *v)
 {
     sa_oid_t o;
@@ -90,6 +102,7 @@ static const char *get_str(const char *oid)
 
 /* ------------------------------------------------------------------ USM */
 
+/* USM primitives against published vectors: key localization (RFC 3414 A.3) and HMAC-96. */
 static void test_key_localization(void)
 {
     /* RFC 3414 A.3.1 / A.3.2: password "maplesyrup", engine ID 00..02 */
@@ -117,6 +130,7 @@ static void test_key_localization(void)
     CHECK(!strcmp(h, "effcdf6ae5eb2fa2d27416d5"));
 }
 
+/* Default engine ID, engine ID hex validation and a configured engine ID. */
 static void test_engine_id(void)
 {
     boot();
@@ -158,6 +172,7 @@ static void test_engine_id(void)
 
 /* ------------------------------------------------------------------ configuration */
 
+/* Defaults, rejection of invalid settings, ifAlias / entity aliases, and persistence across a reboot. */
 static void test_config(void)
 {
     boot();
@@ -213,6 +228,7 @@ static void test_config(void)
     CHECK(!strcmp(oid, "1.3.6.1.4.1.99999.1.1"));
 }
 
+/* v3 users: password rules, localized key storage, updates, engine ID change. */
 static void test_users(void)
 {
     boot();
@@ -362,6 +378,8 @@ static void test_key_oom(void)
 
 /* ------------------------------------------------------------------ interfaces */
 
+/* 64-bit interface counter accumulation from lwIP's 32-bit counters: wraps, netif removal and
+ * re-creation (detected by absence or by a new generation number). */
 static void test_counters(void)
 {
     sa_ifctr_t c = { 0 };
@@ -391,6 +409,7 @@ static void test_counters(void)
     CHECK_EQ(c.acc[SA_C_INOCT], 0x100000100ull + 59);
 }
 
+/* IF-MIB rows across Wi-Fi station / soft-AP switches and HC counters past a 32-bit wrap. */
 static void test_interfaces(void)
 {
     boot();
@@ -476,6 +495,7 @@ static void test_interfaces(void)
 
 /* ------------------------------------------------------------------ entity */
 
+/* Number of instances under a column OID, counted with GETNEXT. */
 static int count_rows(const char *column_prefix)
 {
     sa_oid_t start, next;
@@ -490,6 +510,7 @@ static int count_rows(const char *column_prefix)
     return n;
 }
 
+/* ENTITY-MIB physical table: row count, and the SD card rows that come and go with the card. */
 static void test_entity(void)
 {
     boot();
@@ -559,6 +580,8 @@ static void test_entity(void)
     CHECK_EQ(get_u("1.3.6.1.2.1.47.1.4.1.0"), 1050);
 }
 
+/* ENTITY-SENSOR-MIB (1.3.6.1.2.1.99) values from the fake sensors, battery and Wi-Fi, including
+ * hundredths-to-tenths rounding and sensors that stop answering. */
 static void test_sensors(void)
 {
     CHECK_EQ(sa_c100_to_c10(2347), 235);
@@ -616,6 +639,7 @@ static void test_sensors(void)
 
 /* ------------------------------------------------------------------ walk order and private MIB */
 
+/* A full GETNEXT walk: row counts per table, strict OID order, private branch placement. */
 static void test_walk(void)
 {
     boot();
@@ -670,6 +694,8 @@ static void test_walk(void)
 
 /* ------------------------------------------------------------------ traps (local listener) */
 
+/* UDP receiver on 127.0.0.1 (ephemeral port) with its own thread; keeps the last datagram and,
+ * if ack is set, answers v2c informs. */
 typedef struct {
     int sock;
     int port;
@@ -731,6 +757,8 @@ static void listener_stop(listener_t *l)
     free(l);
 }
 
+/* Direct trap/inform sends: v2c trap encoding, request validation, v3 user rules, inform ack,
+ * retries and timeout to a closed port, rate pacing. Uses the real clock. */
 static void test_traps_local(void)
 {
     boot();
@@ -862,6 +890,7 @@ static void test_traps_local(void)
 
 static int s_hook_calls, s_hook_sent;
 
+/* Trap-done hook: counts finished jobs and sent receivers (called from the trap worker thread). */
 static void done_hook(uint32_t job, int sent, int acked, int failed, void *ctx)
 {
     (void)job;
@@ -872,6 +901,7 @@ static void done_hook(uint32_t job, int sent, int acked, int failed, void *ctx)
     __atomic_add_fetch(&s_hook_sent, sent, __ATOMIC_SEQ_CST);
 }
 
+/* Accessors for a job result: "state", a numeric field, and field k of results[i] ("" if absent). */
 static const char *jstate(const cJSON *o)
 {
     const char *s = cJSON_GetStringValue(cJSON_GetObjectItem(o, "state"));
@@ -889,6 +919,7 @@ static const char *jres(const cJSON *o, int i, const char *k)
     return s ? s : "";
 }
 
+/* Parses json and submits it as a trap job, waiting up to wait_ms for the result. */
 static esp_err_t submit(const char *json, int wait_ms, cJSON **out, char *err, size_t n)
 {
     cJSON *in = cJSON_Parse(json);
@@ -915,6 +946,8 @@ static cJSON *wait_job(uint32_t id, int max_ms)
     return o;
 }
 
+/* Asynchronous trap jobs (submit/status): results within the wait, request errors, pending
+ * informs, no lock held across waits, queue limit, wall-clock cap, done hook. */
 static void test_trap_jobs(void)
 {
     boot();
@@ -1031,6 +1064,7 @@ static void test_trap_jobs(void)
  * in turn, from the first one on, while jobs finish within and after the wait. */
 static int s_cj_left = -1;   /* allocations left before cJSON fails; -1 = never */
 
+/* cJSON malloc hook that fails once s_cj_left reaches 0. */
 static void *cj_fail_malloc(size_t n)
 {
     if (s_cj_left == 0) {
@@ -1095,6 +1129,8 @@ static void test_trap_answer_contract(void)
 
 /* ------------------------------------------------------------------ JSON front end */
 
+/* JSON front end used by REST/MCP: config patches (all-or-nothing), capped arrays and minimal NVS
+ * writes, users (passwords never returned), trap request validation. */
 static void test_json(void)
 {
     boot();
@@ -1210,8 +1246,11 @@ static void test_json(void)
 
 /* ------------------------------------------------------------------ security: pre-parse, user limits */
 
+/* sa_peek() on a built frame. */
 static bool peek_frame(const fr_buf_t *f, sa_peek_t *pk) { return sa_peek(f->b, f->n, pk); }
 
+/* v3 frame with the given user, auth/priv parameter lengths and engine ID length (prefix of eid);
+ * msgFlags 0x07 (auth, priv, reportable). */
 static void v3_frame(fr_buf_t *f, const char *user, size_t ulen, size_t auth, size_t priv, size_t eid_len, int gd_extra)
 {
     static const char eid[40] = "\x80\x00\x01\x86\x9f\x03\x11\x22\x33\x44\x55" "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
@@ -1385,7 +1424,7 @@ int main(int argc, char **argv)
 {
     (void)argc;
     (void)argv;
-    srandom(1);
+    srandom(1);   /* reproducible random input */
     test_peek();
     test_user_limits();
     test_oid_limits();

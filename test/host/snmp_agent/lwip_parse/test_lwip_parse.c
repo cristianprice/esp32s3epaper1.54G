@@ -49,6 +49,8 @@ static char s_hook_name[64];
 static const char *s_expect_name;   /* NULL: accept everything */
 static int s_expect_ver = -1;        /* -1: any */
 
+/* The hook (-DSNMP_MSG_REQUEST_CHECK=test_request_check in the Makefile): records what lwIP
+ * decoded and vetoes (returns 0) when it differs from the expected version/name. */
 u8_t test_request_check(u8_t version, const char *name)
 {
     s_hook_calls++;
@@ -81,6 +83,7 @@ static int feed(const fr_buf_t *f) { return feed_raw(f->b, f->n); }
 
 static const char EID[] = "\x80\x00\x01\x86\x9f\x03\x11\x22\x33\x44\x55";   /* 11 bytes */
 
+/* v3 frame with msgFlags 0x04 (reportable only, noAuthNoPriv). */
 static void v3(fr_buf_t *f, const char *eid, size_t eid_len, const char *user, size_t user_len, size_t auth_len,
                size_t priv_len, size_t ctx_name_len)
 {
@@ -88,6 +91,7 @@ static void v3(fr_buf_t *f, const char *eid, size_t eid_len, const char *user, s
     fr_v3(f, &a);
 }
 
+/* Field-size limits of the v2c/v3 parser (incl. the oversize-field cases) and the request hook. */
 static void test_fields(void)
 {
     fr_buf_t f;
@@ -251,6 +255,7 @@ int main(int argc, char **argv)
 {
     (void)argc;
     (void)argv;
+    /* agent setup: v2c and v3 on, v1 off, empty write community */
     snmp_set_community("public");
     snmp_set_community_write("");
     snmp_v1_enable(0);

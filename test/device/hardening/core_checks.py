@@ -23,6 +23,7 @@ results = []
 
 
 def req(method, path, body=None, headers=None, timeout=60):
+    """One request to the device's web server on a new connection; returns (status, body, headers)."""
     c = http.client.HTTPConnection(HOST, PORT, timeout=timeout)
     h = {"Content-Type": "application/json"}
     h.update(headers or {})
@@ -34,6 +35,7 @@ def req(method, path, body=None, headers=None, timeout=60):
 
 
 def uptime():
+    """Device uptime in seconds from /api/status (None if it does not answer 200)."""
     st, data, _ = req("GET", "/api/status", timeout=10)
     if st != 200:
         return None
@@ -45,11 +47,13 @@ def uptime():
 
 
 def check(name, ok, detail=""):
+    """Record and print one PASS/FAIL result."""
     results.append(ok)
     print(f"{'PASS' if ok else 'FAIL'} {name} {detail}")
 
 
 def alive(before):
+    """(True, detail) when the device answers and has not rebooted since uptime `before`."""
     try:
         now = uptime()
     except OSError as e:
@@ -60,6 +64,9 @@ def alive(before):
 
 
 def h1():
+    """H1: deeply nested JSON on REST and MCP is rejected with 400 / -32600 instead of crashing;
+    16 levels is still parsed.
+    """
     u0 = uptime()
     for n in (17, 400, 5000):
         body = ("[" * n + "]" * n).encode()

@@ -1,5 +1,7 @@
-/* Stubs for the host build of lwIP's SNMP message parser: an empty MIB, an empty USM user
- * list and a transport that only counts replies. */
+/* Stubs for the host build of lwIP's SNMP message parser: an empty MIB, a USM with one
+ * noAuthNoPriv user and a transport that only counts replies. Linked into test_lwip_parse and
+ * test_lwip_unpatched by the Makefile (make lwip / make lwip-unpatched). The g_stub_* variables
+ * are read and set by test_lwip_parse.c. */
 #include <stdlib.h>
 #include <string.h>
 #include "lwip/apps/snmp.h"
@@ -10,14 +12,15 @@
 #include "snmp_msg.h"
 
 struct snmp_statistics snmp_stats;   /* defined in snmp_core.c on the device */
-int g_stub_get_user_calls, g_stub_sends;
-const char *g_stub_engine_id = "";
+int g_stub_get_user_calls, g_stub_sends;   /* snmpv3_get_user() calls, replies "sent" */
+const char *g_stub_engine_id = "";         /* set by the test before feeding frames */
 u8_t g_stub_engine_id_len;
 const char *g_stub_user = "user";   /* the one noAuthNoPriv user */
 
+/* LWIP_RAND() for the host build */
 unsigned int lwip_port_rand(void) { return (unsigned int)random(); }
 
-/* transport */
+/* transport: replies are counted, not sent */
 err_t snmp_sendto(void *handle, struct pbuf *p, const ip_addr_t *dst, u16_t port)
 {
     (void)handle;
@@ -28,6 +31,7 @@ err_t snmp_sendto(void *handle, struct pbuf *p, const ip_addr_t *dst, u16_t port
     return ERR_OK;
 }
 
+/* Always succeeds with the zero address. */
 u8_t snmp_get_local_ip_for_dst(void *handle, const ip_addr_t *dst, ip_addr_t *result)
 {
     (void)handle;
@@ -38,7 +42,7 @@ u8_t snmp_get_local_ip_for_dst(void *handle, const ip_addr_t *dst, ip_addr_t *re
 
 void snmp_authfail_trap(void) {}
 
-/* USM: one engine ID, no users */
+/* USM: one engine ID (g_stub_engine_id), fixed boots/time, one user without auth or privacy */
 void snmpv3_get_engine_id(const char **id, u8_t *len)
 {
     *id = g_stub_engine_id;
@@ -49,6 +53,8 @@ u32_t snmpv3_get_engine_time(void) { return 1; }
 s32_t snmpv3_get_engine_boots_internal(void) { return 1; }
 s32_t snmpv3_get_engine_time_internal(void) { return 1; }
 
+/* Counts lookups (the test checks the request hook vetoes frames before this is reached);
+ * only g_stub_user exists, with no auth and no privacy algorithm. */
 err_t snmpv3_get_user(const char *username, snmpv3_auth_algo_t *auth_algo, u8_t *auth_key,
                       snmpv3_priv_algo_t *priv_algo, u8_t *priv_key)
 {
@@ -88,6 +94,7 @@ u8_t snmp_get_next_node_instance_from_oid(const u32_t *oid, u8_t oid_len, snmp_v
     return SNMP_ERR_ENDOFMIBVIEW;
 }
 
+/* Same as lwIP's snmp_core.c version, but aborts on an oversize OID instead of asserting. */
 void snmp_oid_assign(struct snmp_obj_id *target, const u32_t *oid, u8_t oid_len)
 {
     if (oid_len > SNMP_MAX_OBJ_ID_LEN) {

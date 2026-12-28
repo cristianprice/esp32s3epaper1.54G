@@ -1,5 +1,13 @@
 /* Record reader: splits a file into records (snmprec lines, or walk records with continuation
- * lines), through a window buffer filled by a callback. */
+ * lines), through a window buffer filled by a callback.
+ *
+ * The reader owns no memory: the caller passes the window buffer (PSRAM on the device) and a
+ * fill callback (a streaming file read for the index builder, sim_cache_read() for lookups and
+ * save). A sim_rd_t is not shared between tasks; locking, if any, is the caller's business.
+ *
+ * Window invariants: buf[0..len) holds the file bytes [base, base + len); bytes from `mark` on
+ * must stay in the buffer (the start of the record being assembled), so the window only slides
+ * forward to `mark`. A record longer than the buffer is reported as SIM_RK_TOO_LONG and skipped. */
 #include <string.h>
 #include "sim_internal.h"
 
@@ -10,6 +18,8 @@ static bool is_hex(char c)
     return is_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
 }
 
+/* Starts reading at file offset `start` (line number `start_line`, 1-based; 0 = unknown) and
+ * stops at `limit`. */
 void sim_rd_init(sim_rd_t *r, snmp_sim_format_t fmt, sim_fill_fn fill, void *ctx, uint8_t *buf,
                  size_t cap, uint32_t start, uint32_t limit, uint32_t start_line)
 {
@@ -92,8 +102,10 @@ static int rd_getline(sim_rd_t *r, uint32_t *loff, uint32_t *llen)
     }
 }
 
+/* Pointer into the window for file offset `off` (must be inside [base, base + len)). */
 static const char *ptr(const sim_rd_t *r, uint32_t off) { return (const char *)r->buf + (off - r->base); }
 
+/* true for an empty line or one with only spaces, tabs and CR (CRLF files). */
 static bool blank(const char *p, size_t n)
 {
     for (size_t i = 0; i < n; i++)
@@ -116,6 +128,8 @@ static size_t record_start(const char *p, size_t n)
     return i;
 }
 
+/* A walk line like "IF-MIB::ifDescr.1 = STRING: ...": made without -On, so the OID is a name
+ * name, not numeric (reported as SIM_RK_SYMBOLIC). */
 static bool looks_symbolic(const char *p, size_t n)
 {
     if (!n || !is_alpha(p[0])) return false;
@@ -124,6 +138,8 @@ static bool looks_symbolic(const char *p, size_t n)
     return false;
 }
 
+/* true for a continuation row of a Hex-STRING value: only space-separated two-digit hex pairs
+ * (net-snmp wraps long hex values onto several lines). */
 static bool hex_line(const char *p, size_t n)
 {
     size_t pairs = 0;
@@ -143,6 +159,10 @@ static bool starts(const char *p, size_t n, const char *s)
     return n >= l && memcmp(p, s, l) == 0;
 }
 
+/* How the lines after a walk record line continue its value:
+ *   CONT_QUOTED   STRING: "... with an unclosed quote: every line up to the closing quote
+ *   CONT_UNQUOTED STRING: without quotes: following non-blank lines that are not records
+ *   CONT_HEX      Hex-STRING / BITS / Opaque: following hex-pair rows */
 typedef enum { CONT_NONE, CONT_QUOTED, CONT_UNQUOTED, CONT_HEX } cont_t;
 
 /* Scans a quoted string body; returns true when the closing quote was seen. */
@@ -156,6 +176,8 @@ static bool scan_quoted(const char *p, size_t n, bool *esc)
     return false;
 }
 
+/* Continuation mode of a walk value `v` (the text after "= "). Looks through a net-snmp
+ * "Wrong Type (should be X): " prefix to the real value. Opaque Float/Double are single-line. */
 static cont_t cont_mode(const char *v, size_t n, bool *esc)
 {
     if (starts(v, n, "Wrong Type (should be ")) {
@@ -174,10 +196,14 @@ static cont_t cont_mode(const char *v, size_t n, bool *esc)
     return CONT_NONE;
 }
 
+/* Returns the next record (blank lines and snmprec '#' comments skipped). For walks a record
+ * is the "OID = TYPE: value" line plus its continuation lines; a line that does not end the
+ * value is pushed back (pos/line restored) to start the next record. rec->p is valid only
+ * until the next call, since the window may slide. */
 bool sim_rd_next(sim_rd_t *r, sim_rec_t *rec)
 {
     for (;;) {
-        r->mark = r->pos;
+        r->mark = r->pos;   /* keep the whole record in the window while it is assembled */
         uint32_t lo, ll;
         int g = rd_getline(r, &lo, &ll);
         if (g == 0) return false;

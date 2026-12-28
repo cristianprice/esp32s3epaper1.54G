@@ -1,4 +1,26 @@
-/* snmp_sim: dataset registry, lookups with overlay, save/discard, change detection, worker. */
+/* snmp_sim: dataset registry, lookups with overlay, save/discard, change detection, worker.
+ *
+ * State: one global sim_g_t (G, PSRAM) with a fixed table of SNMP_SIM_MAX_DATASETS slots. A slot
+ * is never freed once used (its lock lives until deinit), so ds_t pointers stay valid; `present`
+ * says whether the dataset file currently exists.
+ *
+ * Locks (taken in this order; the block cache lock is innermost):
+ *   G->scan   one directory scan at a time
+ *   G->op     the shared lookup scratch (G->io, G->hit, G->cur, G->qkey); held with d->lock for
+ *             the whole of one lookup
+ *   G->g      registry (slot table) and the index budget (used_bytes); evict_one takes a
+ *             dataset lock under it, but only with a timeout
+ *   d->lock   everything else in a ds_t: index pointer, state, overlay, messages, flags
+ * Long work (index builds, writing the save file) runs with no lock held: the dataset is marked
+ * `busy`, and the index in use is pinned with a reference (refs, under d->lock) so a concurrent
+ * re-index cannot free it.
+ *
+ * Tasks: lookups from the SNMP receive task wait at most cfg.lock_timeout_ms and never build an
+ * index themselves (with the background worker); the worker task ("snmp_sim") does directory
+ * scans, builds and queued saves; management calls (REST/MCP/web tasks) use longer waits.
+ *
+ * Upload protocol: begin_write sets `hold` (requests get no response) and, if a build or save is
+ * running, `stale` so its result is dropped; end_write clears `hold` and queues a re-index. */
 #include <dirent.h>
 #include <errno.h>
 #include <inttypes.h>
@@ -8,6 +30,8 @@
 #include <unistd.h>
 #include "sim_internal.h"
 
+/* PATH_LEN: full path of a dataset file or sidecar. RD_CAP: lookup window (see sim_index.c).
+ * LONG_WAIT: lock wait of management calls. */
 #define PATH_LEN   192
 #define RD_CAP     (SNMP_SIM_RECORD_MAX + 4096)
 #define LONG_WAIT  5000u
@@ -27,12 +51,12 @@ typedef struct {
     ssp_mutex_t *lock;
     sim_index_t *idx;
     snmp_sim_state_t state;
-    bool     conflict, req, busy;
+    bool     conflict, req, busy;   /* req: (re)index queued; busy: build or save running */
     bool     hold;      /* file being written by an uploader */
     bool     stale;     /* written while a build/save ran: its result is dropped (audit M7) */
     sim_msgs_t msgs;
     uint32_t last_check, last_use, build_ms;
-    bool     known;
+    bool     known;     /* known_size/known_mtime valid: the file as last indexed */
     int64_t  known_mtime, known_size;
     sim_overlay_t ov;
     /* save in the worker (snmp_sim_save_async), lock */
@@ -52,7 +76,7 @@ typedef struct {
     sim_cache_t *cache;
     sim_io_t io;
     sim_hit_t hit;      /* result scratch */
-    uint8_t  cur[SIM_KEY_MAX];
+    uint8_t  cur[SIM_KEY_MAX];  /* GETNEXT cursor in core() (op lock) */
     uint8_t  qkey[SIM_KEY_MAX]; /* query key (op lock) */
     ds_t     ds[SNMP_SIM_MAX_DATASETS];
     size_t   used_bytes;
@@ -62,8 +86,10 @@ typedef struct {
     volatile bool rescan_req; /* poll()/storage back with the worker running: rescan there */
 } sim_g_t;
 
+/* NULL until snmp_sim_init(); every public call checks it. */
 static sim_g_t *G;
 
+/* sysUpTime.0 (RFC 3418), served live when the dataset has live_uptime. */
 static const uint32_t SYSUPTIME[] = {1, 3, 6, 1, 2, 1, 1, 3, 0};
 
 /* ---------------- helpers ---------------- */
@@ -83,6 +109,8 @@ static bool path_join(char *buf, size_t n, const char *dir, const char *name, co
     return w > 0 && (size_t)w < n;
 }
 
+/* Length consistent with the type (lwIP raw layout, see snmp_sim.h); OIDs need at least two
+ * sub-identifiers. */
 static bool valid_value(const snmp_sim_value_t *v)
 {
     switch (v->type) {
@@ -107,6 +135,7 @@ static bool is_sysuptime(const uint32_t *oid, size_t len)
     return len == 9 && memcmp(oid, SYSUPTIME, sizeof SYSUPTIME) == 0;
 }
 
+/* Present dataset by name, or NULL. The slot stays valid after G->g is released. */
 static ds_t *find_ds(const char *name)
 {
     if (!G || !name) return NULL;
@@ -120,9 +149,11 @@ static ds_t *find_ds(const char *name)
     return r;
 }
 
-/* Drops one reference; frees the index when it was the last. Call with d->lock held, free after. */
+/* Drops one reference; true when it was the last. Call with d->lock held, then idx_destroy()
+ * after unlocking. */
 static bool idx_unref(sim_index_t *ix) { return ix && --ix->refs == 0; }
 
+/* Forgets the index in the block cache (blocks, open file), then frees it. No lock held. */
 static void idx_destroy(sim_index_t *ix)
 {
     if (!ix) return;
@@ -132,6 +163,8 @@ static void idx_destroy(sim_index_t *ix)
 
 /* ---------------- sidecar ---------------- */
 
+/* Minimal reader for the sidecar <name>.json, which snmp_sim_configure() writes itself: finds
+ * "key": and returns the value text after the colon (no nesting, first match wins). */
 static const char *json_key(const char *s, const char *key)
 {
     char pat[40];
@@ -154,6 +187,8 @@ static void json_bool(const char *s, const char *key, bool *out)
     else if (strncmp(p, "false", 5) == 0) *out = false;
 }
 
+/* Copies a JSON string value; unicode escapes (backslash-u) become '?'. Leaves out untouched if
+ * missing. */
 static void json_str(const char *s, const char *key, char *out, size_t n)
 {
     const char *p = json_key(s, key);
@@ -217,6 +252,8 @@ static void sidecar_load(ds_t *d)
     json_str(buf, "description", d->desc, sizeof d->desc);
 }
 
+/* Writes path through path.tmp + fsync + ssp_replace(), so a crash leaves the old or the new
+ * file. 0 = ok. */
 static int write_file_atomic(const char *path, const char *data, size_t n)
 {
     char tmp[PATH_LEN + 8];
@@ -264,6 +301,7 @@ static bool evict_one(ds_t *self)
     return freed != NULL;
 }
 
+/* Index budget left for d: the global budget minus the other datasets' indexes. */
 static size_t budget_for(ds_t *d)
 {
     ssp_mutex_lock(G->g, UINT32_MAX);
@@ -273,6 +311,7 @@ static size_t budget_for(ds_t *d)
     return avail;
 }
 
+/* sim_build_opts_t.reclaim: evicts idle datasets until `need` fits or none is left. */
 static size_t reclaim_cb(void *ctx, size_t need)
 {
     ds_t *d = ctx;
@@ -281,7 +320,8 @@ static size_t reclaim_cb(void *ctx, size_t need)
     return avail;
 }
 
-/* Installs a new index (or a failure). clear_seq > 0 also clears saved overlay entries. */
+/* Installs a new index (or a failure). clear_seq > 0 also clears saved overlay entries.
+ * Takes over *msgs, clears busy and charges the budget; the old index is released. */
 static void install(ds_t *d, sim_index_t *ix, sim_msgs_t *msgs, uint32_t clear_seq, bool clear_conflict)
 {
     ssp_mutex_lock(d->lock, UINT32_MAX);
@@ -367,6 +407,7 @@ static void drop_build(ds_t *d)
     if (G->cfg.background) ssp_event_signal(G->ev);
 }
 
+/* Runs a queued (re)index of d in the calling task (the worker, or the caller without one). */
 static void run_pending(ds_t *d)
 {
     ssp_mutex_lock(d->lock, UINT32_MAX);
@@ -390,19 +431,22 @@ static void run_pending(ds_t *d)
     sim_msgs_free(&msgs);
 }
 
+/* Worker: every queued build, one after the other. */
 static void run_all_pending(void)
 {
     for (int i = 0; i < SNMP_SIM_MAX_DATASETS && !G->stop; i++)
         if (G->ds[i].used) run_pending(&G->ds[i]);
 }
 
+/* Queues a (re)index and wakes the worker. */
 static void request_reindex(ds_t *d) /* d->lock held */
 {
     d->req = true;
     if (G->cfg.background) ssp_event_signal(G->ev);
 }
 
-/* File changed on disk? d->lock held. */
+/* File changed on disk? d->lock held. stat() at most every check_interval_ms unless forced; a
+ * change queues a re-index (and marks a conflict when unsaved edits exist). */
 static void check_change(ds_t *d, bool force)
 {
     uint32_t now = ssp_now_ms();
@@ -418,6 +462,7 @@ static void check_change(ds_t *d, bool force)
 
 /* ---------------- directory scan ---------------- */
 
+/* Case-insensitive suffix test (suf in lower case); *base = length of the part before it. */
 static bool ends_with_ci(const char *s, const char *suf, size_t *base)
 {
     size_t n = strlen(s), m = strlen(suf);
@@ -431,6 +476,7 @@ static bool ends_with_ci(const char *s, const char *suf, size_t *base)
     return true;
 }
 
+/* Slot of `name`, or a newly taken free slot with defaults. G->g held. NULL when full. */
 static ds_t *slot_for(const char *name)
 {
     ds_t *free_slot = NULL;
@@ -469,6 +515,7 @@ static sim_index_t *drop_dataset(ds_t *d, size_t *freed_bytes)
     return idx_unref(old) ? old : NULL;
 }
 
+/* Returns bytes of dropped indexes to the budget. */
 static void uncharge(size_t bytes)
 {
     if (!bytes) return;
@@ -479,6 +526,8 @@ static void uncharge(size_t bytes)
 
 static void rescan_locked(void);
 
+/* Directory scan: discovers <name>.snmprec / <name>.walk files, recovers interrupted saves,
+ * loads sidecars, checks known files for changes and drops datasets whose file is gone. */
 static void rescan(void)
 {
     ssp_mutex_lock(G->scan, UINT32_MAX);
@@ -518,6 +567,7 @@ static void rescan_locked(void)
             memcpy(dst, tmp, sizeof dst);
             dst[strlen(dst) - 4] = 0;
             int64_t s1, m1;
+            /* only when the dataset file itself is missing; skipped while any build/save runs */
             if (stat_file(dst, &s1, &m1) || rename(tmp, dst) != 0) continue;
             fname[fl - 4] = 0; /* recovered: treat it as the dataset file */
         }
@@ -544,6 +594,7 @@ static void rescan_locked(void)
     }
     closedir(dir);
 
+    /* second pass: register or update each dataset found */
     for (int k = 0; k < nf; k++) {
         ssp_mutex_lock(G->g, UINT32_MAX);
         ds_t *d = slot_for(found[k].name);
@@ -570,6 +621,7 @@ static void rescan_locked(void)
         if (dead) idx_destroy(dead);
     }
     ssp_free(found);
+    /* third pass: datasets whose file is no longer in the directory */
     for (int i = 0; i < SNMP_SIM_MAX_DATASETS; i++) {
         ds_t *d = &G->ds[i];
         if (!d->used || d->seen || !d->present) continue;
@@ -613,6 +665,8 @@ static void run_saves(void)
     }
 }
 
+/* Background task: wakes on G->ev or every 500 ms; rescans when asked or every
+ * watch_interval_ms, then runs queued builds and saves. Exits when G->stop is set. */
 static void worker(void *arg)
 {
     (void)arg;
@@ -635,6 +689,7 @@ static void worker(void *arg)
 
 /* ---------------- lifecycle ---------------- */
 
+/* Defaults documented in snmp_sim_config_t (snmp_sim.h). */
 void snmp_sim_default_config(snmp_sim_config_t *c)
 {
     memset(c, 0, sizeof(*c));
@@ -657,6 +712,8 @@ void snmp_sim_default_config(snmp_sim_config_t *c)
     c->worker_prio = 3;
 }
 
+/* Copies the config (strings into G), allocates locks, cache and lookup buffers, scans the
+ * directory once in the caller, then starts the worker if configured. */
 snmp_sim_err_t snmp_sim_init(const snmp_sim_config_t *cfg)
 {
     if (G) return SNMP_SIM_ERR_INVALID;
@@ -699,6 +756,8 @@ snmp_sim_err_t snmp_sim_init(const snmp_sim_config_t *cfg)
     return SNMP_SIM_OK;
 }
 
+/* Stops the worker (waits up to 10 s for it) and frees everything. Callers must have stopped
+ * using the API. */
 void snmp_sim_deinit(void)
 {
     if (!G) return;
@@ -723,6 +782,7 @@ void snmp_sim_deinit(void)
     G = NULL;
 }
 
+/* A dataset named like the board's own community is flagged and never served. */
 void snmp_sim_set_real_community(const char *community)
 {
     if (!G || !community) return;
@@ -733,6 +793,7 @@ void snmp_sim_set_real_community(const char *community)
     ssp_mutex_unlock(G->g);
 }
 
+/* Card removed: every dataset not busy is dropped (index, overlay, messages). Card back: rescan. */
 void snmp_sim_set_storage_available(bool available)
 {
     if (!G) return;
@@ -764,6 +825,7 @@ void snmp_sim_set_storage_available(bool available)
     }
 }
 
+/* See snmp_sim.h (upload protocol). */
 void snmp_sim_file_begin_write(const char *path)
 {
     if (!G || !path) return;
@@ -785,6 +847,8 @@ void snmp_sim_file_begin_write(const char *path)
     sim_cache_close_path(G->cache, path);
 }
 
+/* Releases the hold and queues a re-index of a dataset that was indexed or in error; an
+ * unsaved overlay becomes a conflict. Then a directory poll (new or renamed files). */
 void snmp_sim_file_end_write(const char *path)
 {
     if (!G || !path) return;
@@ -804,6 +868,7 @@ void snmp_sim_file_end_write(const char *path)
     snmp_sim_poll();
 }
 
+/* Synchronous without the worker; otherwise only a request to the worker. */
 void snmp_sim_poll(void)
 {
     if (!G || !G->storage) return;
@@ -825,13 +890,17 @@ static bool ov_budget_ok(size_t klen, const snmp_sim_value_t *val)
 
 /* ---------------- lookups ---------------- */
 
+/* Reads the flags without d->lock: a hint for dispatch; prepare() and the lookups check again. */
 bool snmp_sim_exists(const char *name)
 {
     ds_t *d = find_ds(name);
     return d && G->storage && !d->flagged && d->enabled;
 }
 
-/* On SNMP_SIM_OK returns with G->op and d->lock held and *ix = the current index. */
+/* On SNMP_SIM_OK returns with G->op and d->lock held and *ix = the current index.
+ * Without an index it queues a build and polls (10 ms steps) for up to first_index_wait_ms
+ * (30 s for management calls); without the worker it builds in the caller. A dataset in error
+ * with nothing queued answers NOT_READY at once. Lock timeouts give SNMP_SIM_ERR_BUSY. */
 static snmp_sim_err_t lookup_begin(const char *name, bool management, ds_t **pd, sim_index_t **pix,
                                    uint32_t lock_ms)
 {
@@ -881,6 +950,7 @@ static snmp_sim_err_t lookup_begin(const char *name, bool management, ds_t **pd,
     }
 }
 
+/* Releases the locks taken by a successful lookup_begin(). */
 static void lookup_end(ds_t *d)
 {
     ssp_mutex_unlock(d->lock);
@@ -896,6 +966,7 @@ snmp_sim_err_t snmp_sim_prepare(const char *name)
     return err;
 }
 
+/* Replaces a recorded sysUpTime.0 by the board's live uptime (cfg.uptime_cs). */
 static void apply_live(const ds_t *d, sim_hit_t *h)
 {
     if (d->live_uptime && G->cfg.uptime_cs && is_sysuptime(h->oid, h->oid_len)) {
@@ -905,12 +976,15 @@ static void apply_live(const ds_t *d, sim_hit_t *h)
     }
 }
 
+/* The file no longer matches the index: queue a re-index and answer NOT_READY (no response,
+ * the manager retries). d->lock held. */
 static snmp_sim_err_t stale(ds_t *d)
 {
     if (!d->busy && !d->req) request_reindex(d);
     return SNMP_SIM_ERR_NOT_READY;
 }
 
+/* Fills a hit from an overlay entry (no raw record: rec_len 0). */
 static void hit_from_overlay(sim_hit_t *h, const sim_ov_ent_t *e)
 {
     memcpy(h->key, e->key, e->klen);
@@ -939,6 +1013,9 @@ static snmp_sim_err_t core(ds_t *d, sim_index_t *ix, const uint8_t *key, size_t 
         *raw = true;
         return SNMP_SIM_OK;
     }
+    /* GETNEXT: merge the next index record and the next overlay entry; the overlay wins ties,
+     * deleted entries (tombstones) are stepped over. Each step passes at least one overlay
+     * entry, so ov.n + 2 iterations are enough. */
     memcpy(G->cur, key, klen);
     size_t cl = klen;
     for (uint32_t guard = 0; guard <= d->ov.n + 1; guard++) {
@@ -961,6 +1038,7 @@ static snmp_sim_err_t core(ds_t *d, sim_index_t *ix, const uint8_t *key, size_t 
     return SNMP_SIM_ERR_END_OF_MIB;
 }
 
+/* Agent GET: lock wait limited to lock_timeout_ms (BUSY = drop the packet). */
 snmp_sim_err_t snmp_sim_get(const char *name, const uint32_t *oid, size_t oid_len, snmp_sim_value_t *val)
 {
     if (!valid_oid(oid, oid_len) || !val) return SNMP_SIM_ERR_INVALID;
@@ -980,6 +1058,7 @@ snmp_sim_err_t snmp_sim_get(const char *name, const uint32_t *oid, size_t oid_le
     return err;
 }
 
+/* Agent GETNEXT; oid_len 0 = from the start. */
 snmp_sim_err_t snmp_sim_getnext(const char *name, const uint32_t *oid, size_t oid_len,
                                 uint32_t *next, size_t *next_len, snmp_sim_value_t *val)
 {
@@ -1002,7 +1081,10 @@ snmp_sim_err_t snmp_sim_getnext(const char *name, const uint32_t *oid, size_t oi
     return err;
 }
 
-/* Shared walk loop: pins the index so a replaced file does not disturb it. */
+/* Shared walk loop: pins the index so a replaced file does not disturb it. Locks are taken per
+ * step and released before cb runs, so cb may be slow (it may send data); the raw record is
+ * copied out of the shared lookup buffer first. Used by GETBULK (agent timeouts) and by the
+ * management walk (LONG_WAIT). */
 static snmp_sim_err_t walk_impl(const char *name, bool management, const uint32_t *start,
                                 size_t start_len, uint32_t max, snmp_sim_walk_cb cb, void *ctx,
                                 uint32_t *count)
@@ -1072,6 +1154,9 @@ snmp_sim_err_t snmp_sim_walk(const char *name, const uint32_t *start, size_t sta
 
 /* ---------------- SET and edits ---------------- */
 
+/* SNMP SET (RFC 3416 4.2.5): the dataset must be writable, the OID must exist (else
+ * noCreation) and keep its type (else wrongType). apply = false is the test phase only. The
+ * value goes to the overlay, within overlay_max and the global overlay budget. */
 static snmp_sim_err_t set_check(const char *name, const uint32_t *oid, size_t oid_len,
                                 const snmp_sim_value_t *val, bool apply)
 {
@@ -1112,6 +1197,7 @@ snmp_sim_err_t snmp_sim_set(const char *name, const uint32_t *oid, size_t oid_le
     return set_check(name, oid, oid_len, val, true);
 }
 
+/* Management edit: may create OIDs and change types, and does not need an index. */
 snmp_sim_err_t snmp_sim_edit_set(const char *name, const uint32_t *oid, size_t oid_len,
                                  const snmp_sim_value_t *val)
 {
@@ -1135,6 +1221,7 @@ snmp_sim_err_t snmp_sim_edit_set(const char *name, const uint32_t *oid, size_t o
     return err;
 }
 
+/* Management delete: a tombstone in the overlay; the OID must currently exist. */
 snmp_sim_err_t snmp_sim_edit_delete(const char *name, const uint32_t *oid, size_t oid_len)
 {
     if (!valid_oid(oid, oid_len)) return SNMP_SIM_ERR_INVALID;
@@ -1156,6 +1243,7 @@ snmp_sim_err_t snmp_sim_edit_delete(const char *name, const uint32_t *oid, size_
     return err;
 }
 
+/* Drops all unsaved edits (BUSY while a build or save runs). */
 snmp_sim_err_t snmp_sim_discard(const char *name)
 {
     ds_t *d = find_ds(name);
@@ -1173,6 +1261,9 @@ snmp_sim_err_t snmp_sim_discard(const char *name)
 
 /* ---------------- save ---------------- */
 
+/* Save: the index is iterated in OID order and merged with a snapshot of the overlay into
+ * <file>.tmp, which then replaces the file; the file is re-indexed and the saved entries leave
+ * the overlay (edits made meanwhile stay). */
 #define SAVE_FBUF 4096
 
 typedef struct {
@@ -1185,6 +1276,7 @@ typedef struct {
     bool err;
 } save_ctx_t;
 
+/* Writes an overlay entry as a record in the file's format (deletes write nothing). */
 static void save_ov(save_ctx_t *s, const sim_ov_ent_t *e)
 {
     if (e->del || s->err) return;
@@ -1195,6 +1287,8 @@ static void save_ov(save_ctx_t *s, const sim_ov_ent_t *e)
     if (!n || fwrite(s->line, 1, n, s->f) != n || fputc('\n', s->f) == EOF) s->err = true;
 }
 
+/* Per file record: first the overlay entries sorting before it, then either the overlay's
+ * replacement or the original record bytes unchanged. false stops on a write error. */
 static bool save_cb(void *ctx, const sim_hit_t *hit, const char *raw)
 {
     save_ctx_t *s = ctx;
@@ -1216,6 +1310,7 @@ snmp_sim_err_t snmp_sim_save(const char *name)
     return save_impl(d, name, false);
 }
 
+/* Queues the save for the worker and polls (10 ms) for its result up to wait_ms. */
 snmp_sim_err_t snmp_sim_save_async(const char *name, uint32_t wait_ms, bool *pending)
 {
     *pending = false;
@@ -1246,6 +1341,8 @@ snmp_sim_err_t snmp_sim_save_async(const char *name, uint32_t wait_ms, bool *pen
     }
 }
 
+/* The save itself (caller's task, or the worker for save_async). The overlay is snapshotted
+ * under the locks; the file is written with no lock held (d->busy set, index pinned). */
 static snmp_sim_err_t save_impl(ds_t *d, const char *name, bool in_worker)
 {
     sim_index_t *ix;
@@ -1358,6 +1455,7 @@ static snmp_sim_err_t save_impl(ds_t *d, const char *name, bool in_worker)
 
 /* ---------------- management ---------------- */
 
+/* Queues a re-index; wait = poll until it finished (at most 120 s, then BUSY). */
 snmp_sim_err_t snmp_sim_reindex(const char *name, bool wait)
 {
     ds_t *d = find_ds(name);
@@ -1386,6 +1484,7 @@ snmp_sim_err_t snmp_sim_reindex(const char *name, bool wait)
     }
 }
 
+/* Snapshot of a dataset for list/info. d->lock held. */
 static void fill_info(ds_t *d, snmp_sim_info_t *in)
 {
     memset(in, 0, sizeof(*in));
@@ -1460,6 +1559,7 @@ size_t snmp_sim_messages(const char *name, snmp_sim_msg_t *out, size_t max)
     return n;
 }
 
+/* JSON string escape for the sidecar description (control chars as unicode escapes); truncates to fit. */
 static void json_escape(char *dst, size_t n, const char *s)
 {
     size_t k = 0;
@@ -1472,6 +1572,8 @@ static void json_escape(char *dst, size_t n, const char *s)
     dst[k] = 0;
 }
 
+/* Updates the flags in memory and rewrites <name>.json atomically; the new sidecar's size/mtime
+ * are recorded so the next scan does not reload it. */
 snmp_sim_err_t snmp_sim_configure(const char *name, int enabled, int writable, int live_uptime,
                                   const char *description)
 {

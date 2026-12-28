@@ -1,3 +1,13 @@
+// Hostname, time zone, SNTP, RTC and mDNS around wifi_manager; see net_services.h.
+//
+// Tasks: the setters and init/start run on their callers' tasks (boot code, HTTP and MCP
+// handlers). The SNTP sync callback runs in the lwIP tcpip thread; the RTC write it triggers
+// runs on the esp_timer task, because the tcpip thread must not wait on I2C.
+// net_services_on_wifi() runs on whatever task wifi_manager calls its listener from.
+//
+// State: plain statics, no mutex. The time-source and sync values shown in the status are
+// volatile scalars written by the SNTP callback / RTC timer; the hostname and time-zone
+// buffers are replaced in place by their setters after the NVS write succeeded.
 #include "net_services.h"
 
 #include <stdio.h>
@@ -25,13 +35,13 @@ static const char *TAG = "net";
 static char s_host[WIFI_MGR_HOST_MAX + 1] = NET_DEFAULT_HOSTNAME;
 static volatile net_time_source_t s_time_src = NET_TIME_NONE;
 static volatile int64_t s_last_sync_us;
-static bool s_rtc_ok;
-static bool s_mdns_up;
-static esp_timer_handle_t s_rtc_write_timer;
+static bool s_rtc_ok;                   // RTC answered at init
+static bool s_mdns_up;                  // mdns_init() succeeded
+static esp_timer_handle_t s_rtc_write_timer;  // one-shot: writes the RTC after an SNTP sync
 static char s_tz[NET_TZ_MAX + 1] = NET_DEFAULT_TZ;
 static volatile time_t s_last_sync_epoch;
-static volatile int s_last_drift_s;
-static bool s_sntp_up;
+static volatile int s_last_drift_s;     // RTC minus system clock at the last sync
+static bool s_sntp_up;                  // esp_netif_sntp_init() succeeded
 
 // ---- time ----
 
@@ -42,6 +52,7 @@ void net_services_format_utc(time_t t, char *buf, size_t len)
     strftime(buf, len, "%Y-%m-%dT%H:%M:%SZ", &tm);
 }
 
+// RFC 3339 local time: strftime's %z gives "+0200", which is split into "+02:00".
 void net_services_format_local(time_t t, char *buf, size_t len)
 {
     struct tm tm;
@@ -53,6 +64,7 @@ void net_services_format_local(time_t t, char *buf, size_t len)
     snprintf(buf, len, "%s%.3s:%.2s", base, off, off + 3);
 }
 
+// Logs the current time in UTC and local time.
 static void log_time(const char *what)
 {
     char u[32], l[32];
@@ -63,6 +75,8 @@ static void log_time(const char *what)
 }
 
 // esp_timer task: the SNTP callback runs in the lwIP thread, which must not wait on I2C.
+// After an SNTP sync: logs the RTC drift (RTC minus the just-synced system clock), writes the
+// system time to the RTC and logs the read-back.
 static void rtc_write_cb(void *arg)
 {
     (void)arg;
@@ -84,6 +98,8 @@ static void rtc_write_cb(void *arg)
     }
 }
 
+// SNTP sync callback (tcpip thread): records the sync and starts the RTC write timer (1 ms) so
+// the I2C work happens on the esp_timer task.
 static void on_sntp_sync(struct timeval *tv)
 {
     (void)tv;
@@ -94,6 +110,7 @@ static void on_sntp_sync(struct timeval *tv)
     esp_timer_start_once(s_rtc_write_timer, 1000);
 }
 
+// Run through esp_netif_tcpip_exec(), so esp_sntp_restart() executes in the lwIP tcpip thread.
 static esp_err_t sntp_restart_in_tcpip(void *ctx)
 {
     (void)ctx;
@@ -113,6 +130,9 @@ int net_services_last_drift_s(void)
 
 // ---- time zone ----
 
+// Rough POSIX TZ check: 1..NET_TZ_MAX printable ASCII characters without spaces, starting with
+// a letter (the zone name) or '<' (a quoted name such as "<+03>-3"). The rules themselves are
+// not parsed here.
 static bool tz_valid(const char *tz)
 {
     const size_t n = tz ? strlen(tz) : 0;
@@ -127,6 +147,7 @@ static bool tz_valid(const char *tz)
     return true;
 }
 
+// Makes localtime() and friends use s_tz.
 static void tz_apply(void)
 {
     setenv("TZ", s_tz, 1);
@@ -153,6 +174,7 @@ const char *net_services_tz(void)
     return s_tz;
 }
 
+// Saves to NVS first; the new zone is applied only if the save succeeded.
 esp_err_t net_services_set_tz(const char *posix_tz)
 {
     if (!tz_valid(posix_tz)) {
@@ -207,6 +229,8 @@ const char *net_services_hostname(void)
     return s_host;
 }
 
+// Saves to NVS first, then applies to DHCP (wifi_manager) and mDNS, and refreshes the display's
+// network line through net_services_on_wifi().
 esp_err_t net_services_set_hostname(const char *hostname)
 {
     if (!wifi_manager_hostname_valid(hostname)) {
@@ -252,6 +276,7 @@ void net_services_on_wifi(const wifi_mgr_status_t *st, void *ctx)
     if (st->sta_probe) {
         return;  // brief station retry from the fallback soft-AP: keep showing the AP
     }
+    // Network line for the display: station SSID and IP, the soft-AP, or nothing.
     display_net_t n = { .mode = DISPLAY_NET_NONE };
     if (st->mode == WIFI_MGR_MODE_STA && st->sta_connected) {
         n.mode = DISPLAY_NET_STA;
@@ -277,6 +302,10 @@ void net_services_on_wifi(const wifi_mgr_status_t *st, void *ctx)
 
 // ---- start ----
 
+// Loads the hostname, creates the RTC write timer and sets the system clock from the RTC when it
+// holds a valid time. A missing RTC or an invalid RTC time is not an error (ESP_OK); only a timer
+// creation failure is returned. On a board without an RTC (BOARD_HAS_RTC 0, the ESP32-S3-GEEK)
+// it returns ESP_OK right after creating the timer: the clock then comes from SNTP only.
 esp_err_t net_services_init(void)
 {
     nvs_handle_t h;
@@ -321,6 +350,7 @@ esp_err_t net_services_init(void)
     return ESP_OK;
 }
 
+// Adds a service with at most one TXT item (none if txt_key is NULL).
 esp_err_t net_services_mdns_add(const char *type, const char *proto, uint16_t port,
                                 const char *txt_key, const char *txt_value)
 {
@@ -331,6 +361,8 @@ esp_err_t net_services_mdns_add(const char *type, const char *proto, uint16_t po
     return mdns_service_add(NULL, type, proto, port, txt_key ? &txt : NULL, txt_key ? 1 : 0);
 }
 
+// Starts mDNS (hostname, instance name, _http and _mcp services) and SNTP; both are tried even if
+// the first fails. Returns the mDNS error if any, otherwise the SNTP one.
 esp_err_t net_services_start(void)
 {
     esp_err_t err = mdns_init();

@@ -12,10 +12,16 @@ tmo = float(sys.argv[4]) if len(sys.argv) > 4 else 10
 
 
 def now():
+    """Wall-clock time HH:MM:SS.mmm for log lines."""
     return datetime.datetime.now().strftime("%H:%M:%S.%f")[:-3]
 
 
 def one(body):
+    """POST one MCP request on a new socket (Connection: close).
+
+    Returns (state, connect s, first-byte s, detail, local port); state is 'ok', 'empty',
+    'connect' (connect failed) or 'read' (no or incomplete answer).
+    """
     raw = json.dumps(body).encode()
     req = (f"POST /mcp HTTP/1.1\r\nHost: {ip}:8080\r\nContent-Type: application/json\r\n"
            f"Connection: close\r\nContent-Length: {len(raw)}\r\n\r\n").encode() + raw
@@ -47,6 +53,7 @@ def one(body):
         return ("read", t1 - t0, time.monotonic() - t1, repr(e), lport)
 
 
+# Each batch is a tools/list followed by a sensor_read, the pair seen failing in the soak.
 bad = 0
 slow = 0
 worst = 0.0

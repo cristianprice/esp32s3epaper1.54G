@@ -47,7 +47,10 @@ esp_err_t http_server_register(const httpd_uri_t *route);
 // Convenience: one route from parts.
 esp_err_t http_server_route(const char *uri, httpd_method_t method, esp_err_t (*handler)(httpd_req_t *));
 
+// Starts httpd and the async workers and installs the queued routes; a second call does
+// nothing. ESP_ERR_NO_MEM or the httpd_start() error on failure.
 esp_err_t http_server_start(void);
+// The httpd handle, NULL before start.
 httpd_handle_t http_server_handle(void);
 
 // Runs fn(req) in a worker task. Call it from a handler and return its result. fn returns
@@ -84,6 +87,8 @@ esp_err_t http_send_ok(httpd_req_t *req, const char *msg);
 
 // Receives the whole body (Content-Length required, <= max) into a NUL-terminated PSRAM
 // buffer. On failure an error response has already been sent and *out is NULL.
+// Exception: ESP_FAIL (connection failed or the body came too slowly) sends nothing; the handler
+// then returns ESP_FAIL so the connection is closed.
 esp_err_t http_recv_body(httpd_req_t *req, size_t max, char **out, size_t *len);
 // Receives and parses a JSON object body (HTTP_JSON_MAX_BODY). On failure an error response
 // has been sent and NULL is returned. An empty body gives an empty object.

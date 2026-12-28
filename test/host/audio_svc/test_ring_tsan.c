@@ -6,13 +6,17 @@
 #include <stdio.h>
 #include <string.h>
 #include "au_core.h"
+// Built and run by `make tsan` (part of `make test`); exits non-zero on a data mismatch or if the
+// number of frames read differs from the number written.
 
 #define TOTAL (32u * 1024 * 1024)
 
 static au_ring_t r;
-static unsigned long long bad;
-static _Atomic int frames_done;
+static unsigned long long bad;   // corrupted / out-of-order bytes or frames seen by a consumer
+static _Atomic int frames_done;  // set by the frame producer when it has finished writing
 
+// Byte-stream producer: writes TOTAL bytes of a position-derived pattern in random-sized chunks
+// (simple LCG), retrying partial writes until each chunk is in.
 static void *prod(void *a)
 {
     (void)a;
@@ -34,6 +38,7 @@ static void *prod(void *a)
     return NULL;
 }
 
+// Byte-stream consumer: reads random-sized chunks and checks each byte against the pattern.
 static void *cons(void *a)
 {
     (void)a;
@@ -50,7 +55,10 @@ static void *cons(void *a)
     return NULL;
 }
 
+// Frame test counters: frames written, dropped (ring full), read.
 static unsigned long long fw, fd, fr;
+// Frame producer: 200000 frames of 320 int16 samples, each written all-or-nothing; a frame that
+// does not fit is dropped rather than waited for.
 static void *fprod(void *a)
 {
     (void)a;
@@ -62,6 +70,8 @@ static void *fprod(void *a)
     frames_done = 1;
     return NULL;
 }
+// Frame consumer: reads whole frames only, checks each is intact and not a repeat of the previous
+// one, and stops once the producer is done and the ring is empty.
 static void *fcons(void *a)
 {
     (void)a;
@@ -83,6 +93,7 @@ static void *fcons(void *a)
 
 int main(void)
 {
+    // part 1: byte stream through a 4 KB ring
     au_ring_init(&r, 4096);
     pthread_t a, b;
     pthread_create(&a, NULL, prod, NULL);
@@ -91,6 +102,7 @@ int main(void)
     pthread_join(b, NULL);
     au_ring_deinit(&r);
 
+    // part 2: whole-frame writes with drops through an 8 KB ring
     au_ring_init(&r, 8192);
     pthread_create(&a, NULL, fprod, NULL);
     pthread_create(&b, NULL, fcons, NULL);

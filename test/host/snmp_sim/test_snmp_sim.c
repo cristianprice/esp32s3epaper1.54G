@@ -1,17 +1,29 @@
-/* Host tests for components/snmp_sim (run under ASan/UBSan). Usage: test_snmp_sim <fixtures dir> */
+/* Host tests for components/snmp_sim (run under ASan/UBSan). Usage: test_snmp_sim <fixtures dir>
+ * [real data dir]. Normally run by `make test` in this directory (see the Makefile for REAL=).
+ *
+ * The simulator runs on its POSIX port with datasets in per-test directories under TMP; most tests
+ * use synchronous mode (no background worker, no file watch: snmp_sim_poll() drives changes) and a
+ * fixed sysUpTime. Covered: OID sort keys, value text conversions, the .snmprec and .walk fixtures,
+ * long records, CRLF files, the upload protocol, 100k-OID round trips with full and sparse indexes,
+ * unsorted files with duplicates, overlays and save, conflicts with external changes, async save,
+ * overlay budget, SNMP SET and uptime, dataset discovery, index LRU and file handle limits, change
+ * detection, file replacement during a walk, and optional real recordings. */
 #include "test_common.h"
 #include "sim_internal.h"
 
 static const char *FIX;
-#define TMP "/tmp/snmp_sim_test"
+#define TMP "/tmp/snmp_sim_test"   /* each test uses its own subdirectory */
 
+/* Fixed sysUpTime (centiseconds) for datasets that serve a live uptime. */
 static uint32_t fake_uptime(void) { return 4242; }
 
+/* Empties and recreates TMP/sub. */
 static void setup_dir(const char *sub)
 {
     sh("rm -rf %s/%s && mkdir -p %s/%s", TMP, sub, TMP, sub);
 }
 
+/* Default config on TMP/sub with no file watch and the fixed uptime (static dir buffer: one at a time). */
 static snmp_sim_config_t cfg_for(const char *sub, bool background)
 {
     static char dir[256];
@@ -25,6 +37,7 @@ static snmp_sim_config_t cfg_for(const char *sub, bool background)
     return c;
 }
 
+/* GET by dotted OID string. */
 static snmp_sim_err_t get_s(const char *ds, const char *oidt, snmp_sim_value_t *v)
 {
     uint32_t oid[SNMP_SIM_OID_MAX];
@@ -32,11 +45,13 @@ static snmp_sim_err_t get_s(const char *ds, const char *oidt, snmp_sim_value_t *
     return snmp_sim_get(ds, oid, n, v);
 }
 
+/* Value is an OCTET STRING equal to s. */
 static bool val_str(const snmp_sim_value_t *v, const char *s)
 {
     return v->type == SNMP_SIM_T_OCTETS && v->len == strlen(s) && memcmp(v->v.bytes, s, v->len) == 0;
 }
 
+/* Value has the given type and bytes (hex string, two digits per byte). */
 static bool val_hex(const snmp_sim_value_t *v, uint8_t type, const char *hex)
 {
     uint8_t b[600];
@@ -49,6 +64,7 @@ static bool val_hex(const snmp_sim_value_t *v, uint8_t type, const char *hex)
     return v->type == type && v->len == n && memcmp(v->v.bytes, b, n) == 0;
 }
 
+/* The dataset's parse messages contain needle (on the given line, or any line if 0). */
 static bool has_msg(const char *ds, uint32_t line, const char *needle)
 {
     snmp_sim_msg_t m[SNMP_SIM_MSG_MAX];
@@ -58,6 +74,7 @@ static bool has_msg(const char *ds, uint32_t line, const char *needle)
     return false;
 }
 
+/* Prints a dataset's parse warnings/errors (debug aid). */
 static void dump_msgs(const char *ds)
 {
     snmp_sim_msg_t m[SNMP_SIM_MSG_MAX];
@@ -68,6 +85,8 @@ static void dump_msgs(const char *ds)
 
 /* ------------------------------------------------------------------ */
 
+/* Index key encoding of OIDs: byte-wise key order must equal OID order (sub-id boundaries of the
+ * variable-length encoding, prefixes, random OIDs), and keys must decode back. */
 static void test_keys(void)
 {
     uint32_t vals[] = {0, 1, 127, 128, 255, 16383, 16384, 2097151, 2097152, 268435455, 268435456, 4294967295u};
@@ -110,6 +129,7 @@ static void test_keys(void)
     }
 }
 
+/* Value parsing from and formatting to text for every type, and dataset name validation. */
 static void test_conversions(void)
 {
     snmp_sim_value_t v;
@@ -151,6 +171,7 @@ static void test_conversions(void)
     CHECK(!snmp_sim_valid_name(""));
 }
 
+/* fixtures/device.snmprec: types, live uptime, duplicates, variation records, per-line parse messages. */
 static void test_snmprec_fixture(void)
 {
     setup_dir("rec");
@@ -236,6 +257,8 @@ static void test_snmprec_fixture(void)
     snmp_sim_deinit();
 }
 
+/* Walk callbacks: raw_cb copies the first record's raw text into ctx and stops; count_cb accepts
+ * everything; replaced_cb counts records and checks each carries the value "replaced". */
 static bool raw_cb(void *ctx, const uint32_t *o, size_t ol, const snmp_sim_value_t *val, const char *raw, size_t rl)
 {
     (void)o; (void)ol; (void)val;
@@ -258,6 +281,7 @@ static bool replaced_cb(void *ctx, const uint32_t *a, size_t b, const snmp_sim_v
     return true;
 }
 
+/* fixtures/device.walk (net-snmp snmpwalk output): types, raw records, walks, symbolic OIDs refused. */
 static void test_walk_fixture(void)
 {
     setup_dir("walk");
@@ -356,6 +380,7 @@ static void test_walk_fixture(void)
     snmp_sim_deinit();
 }
 
+/* Walk callback that only counts records (ctx is an int). */
 static bool nop_cb(void *ctx, const uint32_t *a, size_t b, const snmp_sim_value_t *vv, const char *r, size_t rl)
 {
     (void)a; (void)b; (void)vv; (void)r; (void)rl;
@@ -481,6 +506,7 @@ static void test_upload_during_build(void)
     }
 }
 
+/* Files with CRLF line endings, including a Hex-STRING continued on the next line. */
 static void test_crlf(void)
 {
     setup_dir("crlf");
@@ -508,8 +534,10 @@ static void test_crlf(void)
 
 /* ------------------------------------------------------------------ */
 
+/* Walk state for seq_cb: the next expected generated cell (column c, row r), items seen, mismatch. */
 typedef struct { uint32_t c, r, cols, rows; uint32_t n; bool bad; } seq_ctx_t;
 
+/* Checks each walked record against the gen_oid()/gen_value() sequence. */
 static bool seq_cb(void *ctx, const uint32_t *oid, size_t ol, const snmp_sim_value_t *val, const char *raw, size_t rl)
 {
     (void)raw; (void)rl;
@@ -580,6 +608,7 @@ static void test_roundtrip_100k(snmp_sim_format_t fmt, bool sparse)
     snmp_sim_deinit();
 }
 
+/* Unsorted input with duplicate OIDs: served in OID order, later duplicate wins. */
 static void test_unsorted_dups(void)
 {
     setup_dir("uns");
@@ -660,6 +689,8 @@ static void test_unsorted_dups(void)
 
 /* ------------------------------------------------------------------ */
 
+/* Edits held in the overlay (change, delete, add past the end), then saved into the file in the
+ * dataset's own format; run for both formats with full and sparse indexes. */
 static void test_overlay_save(snmp_sim_format_t fmt, bool sparse)
 {
     setup_dir("ov");
@@ -762,6 +793,8 @@ static void test_overlay_save(snmp_sim_format_t fmt, bool sparse)
     snmp_sim_deinit();
 }
 
+/* Unsaved edits while the file is replaced externally: conflict flag, overlay kept on the new file,
+ * resolved by save (merge) or discard; the simulator's own save is not seen as an external change. */
 static void test_conflict(void)
 {
     setup_dir("cf");
@@ -904,6 +937,7 @@ static void test_overlay_budget(void)
     snmp_sim_deinit();
 }
 
+/* SNMP SET checks (writable, type, no creation), live sysUpTime, sidecar settings, .tmp recovery. */
 static void test_snmp_set_and_uptime(void)
 {
     setup_dir("set");
@@ -947,6 +981,7 @@ static void test_snmp_set_and_uptime(void)
     snmp_sim_deinit();
 }
 
+/* Dataset discovery: valid/invalid file names, community handling, card removal, removed files. */
 static void test_discovery(void)
 {
     setup_dir("disc");
@@ -997,6 +1032,8 @@ static void test_discovery(void)
     snmp_sim_deinit();
 }
 
+/* index_budget: least recently used datasets fall back to sparse indexes or are evicted after
+ * evict_idle_ms; more datasets than max_open_files are reopened on demand. */
 static void test_lru(void)
 {
     setup_dir("lru");
@@ -1105,8 +1142,10 @@ static void test_change_detection(void)
     snmp_sim_deinit();
 }
 
+/* Walk state for replace_cb: records seen, whether the file was replaced, mismatches. */
 typedef struct { int n; bool replaced; uint32_t bad; } rw_ctx_t;
 
+/* Verifies the walk keeps returning the old file's records after the file is replaced mid-walk. */
 static bool replace_cb(void *ctx, const uint32_t *oid, size_t ol, const snmp_sim_value_t *val, const char *raw, size_t rl)
 {
     (void)raw; (void)rl;
@@ -1131,6 +1170,7 @@ static bool replace_cb(void *ctx, const uint32_t *oid, size_t ol, const snmp_sim
     return true;
 }
 
+/* A walk in progress keeps its snapshot when the file is replaced and re-indexed (background mode). */
 static void test_replace_during_walk(void)
 {
     setup_dir("rw");

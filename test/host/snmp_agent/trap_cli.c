@@ -14,6 +14,8 @@
 
 int main(int argc, char **argv)
 {
+    /* Fake board state from port_posix: real clock (traps carry real uptimes), connected Wi-Fi
+     * and valid sensor readings, then one poll so the MIB values are filled in. */
     sa_fake_reset();
     sa_fake.fake_clock = false;
     if (snmp_agent_init() != ESP_OK) {
@@ -48,6 +50,8 @@ int main(int argc, char **argv)
         fprintf(stderr, "usage: trap_cli [--user JSON]... [--engine] TRAP_JSON\n");
         return 2;
     }
+    /* Exit codes: 0 sent (JSON result on stdout), 1 send failed ({"error":...} on stdout),
+     * 2 usage/init/user errors (stderr). */
     cJSON *args = cJSON_Parse(req);
     char err[160];
     cJSON *out = args ? snmp_agent_json_send_trap(args, err, sizeof(err)) : NULL;

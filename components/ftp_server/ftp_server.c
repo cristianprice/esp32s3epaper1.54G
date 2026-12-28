@@ -1,3 +1,22 @@
+// FTP server for the SD card; see ftp_server.h for the command set and the settings.
+//
+// Protocol: RFC 959 (base protocol), RFC 2389 (FEAT/OPTS), RFC 2428 (EPSV), RFC 3659 (SIZE,
+// MDTM, REST STREAM, MLST/MLSD). Passive mode only; every transfer is binary stream mode.
+//
+// Tasks: a listener task ("ftp") accepts control connections on FTP_PORT and hands each one
+// to a persistent per-slot session task ("ftp_s0", "ftp_s1", ...) through a 1-deep queue. A
+// session task runs its whole control session, data transfers included, so a slow transfer
+// only blocks its own session. All these task stacks are in PSRAM.
+//
+// Locking: s_mux is a spinlock (critical section), so only short copies are done inside it.
+// It guards s_cfg, the slot table (s_sess, s_reserved), the per-slot transfer labels
+// (s_xfer), the counters, s_running and s_next_port. A session_t is owned by its session
+// task; other tasks only read its display fields through ftp_server_get_status().
+// Disabling the server bumps s_generation; idle sessions notice within about 1 s (the control
+// socket's receive timeout) and close with 421.
+//
+// Memory: session_t and listing buffers are in PSRAM; the transfer buffer comes from
+// sd_buf_alloc() and only exists while a RETR/STOR/APPE runs.
 #include "board.h"
 #include "ftp_server.h"
 
@@ -25,7 +44,7 @@ static const char *TAG = "ftp";
 
 #define LINE_MAX_LEN     1100      // a 255-character UTF-8 name can take 1020 bytes
 #define XFER_BUF         (32 * 1024)   // PSRAM
-#define DATA_ACCEPT_S    15
+#define DATA_ACCEPT_S    15        // start_data waits this long for the client to connect
 #define DATA_TIMEOUT_S   30        // SO_RCVTIMEO of the data socket
 #define SEND_SLICE_S     5         // SO_SNDTIMEO of the data and control sockets (send_all re-checks progress)
 #ifndef FTP_STALL_WINDOW_S
@@ -34,10 +53,12 @@ static const char *TAG = "ftp";
 #ifndef FTP_STALL_MIN_BYTES
 #define FTP_STALL_MIN_BYTES 4096
 #endif
-#define SESSION_STACK    6144
-#define LISTING_MAX      (2 * 1024 * 1024)
+#define SESSION_STACK    6144      // per-session task stack (PSRAM)
+#define LISTING_MAX      (2 * 1024 * 1024)   // in-memory listing cap; larger answers 451
 #define NVS_NS           "ftp"
 
+// One control session. Allocated (PSRAM) by accept_client on the listener task, then owned by
+// its session task, which frees it when the session ends.
 typedef struct {
     int slot;
     int ctrl;
@@ -47,13 +68,13 @@ typedef struct {
     char user[33];
     bool logged_in;
     char cwd[SD_VPATH_MAX];
-    char rnfr[SD_VPATH_MAX];
-    bool rnfr_set;
-    uint64_t rest;
-    int64_t last_us;
-    char rbuf[LINE_MAX_LEN + 1];
+    char rnfr[SD_VPATH_MAX];       // RNFR source, valid while rnfr_set
+    bool rnfr_set;                 // only for the command right after RNFR
+    uint64_t rest;                 // REST offset for the next RETR/STOR, then cleared
+    int64_t last_us;               // last command or end of transfer (idle timeout)
+    char rbuf[LINE_MAX_LEN + 1];   // received bytes not yet split into lines
     size_t rlen;
-    char line[LINE_MAX_LEN + 1];
+    char line[LINE_MAX_LEN + 1];   // current command line, Telnet bytes and CR removed
     char *xbuf;                    // transfer buffer while a transfer runs (internal, DMA)
     size_t xcap;
 } session_t;
@@ -64,16 +85,18 @@ static ftp_config_t s_cfg = { .enabled = true, .read_only = false, .pasv_min = 5
 static session_t *s_sess[FTP_MAX_SESSIONS];       // guarded by s_mux; NULL until the session is ready
 static bool s_reserved[FTP_MAX_SESSIONS];         // guarded by s_mux; slot taken by a connecting client
 static char s_xfer[FTP_MAX_SESSIONS][80];         // guarded by s_mux
-static uint64_t s_bytes_rx, s_bytes_tx;
+static uint64_t s_bytes_rx, s_bytes_tx;           // guarded by s_mux (also the counters below)
 static uint32_t s_files_rx, s_files_tx, s_total, s_rejected;
 static volatile uint32_t s_generation;            // bumped on disable: sessions of older generations quit
-static bool s_running;
-static uint16_t s_next_port;
-static TaskHandle_t s_listener;
+static bool s_running;                            // listener open; guarded by s_mux
+static uint16_t s_next_port;                      // next passive port to try; guarded by s_mux
+static TaskHandle_t s_listener;                   // notified when the settings change
 static QueueHandle_t s_slot_q[FTP_MAX_SESSIONS];  // new sessions for each session task
 
 // ---- settings ----
 
+// Reads the settings from NVS; a missing key keeps the default in s_cfg. Called once by
+// ftp_server_start() before any task exists.
 static void load_config(void)
 {
     nvs_handle_t h;
@@ -100,6 +123,7 @@ static void load_config(void)
     nvs_close(h);
 }
 
+// Writes all settings to the NVS namespace. Returns the nvs_open or nvs_commit error.
 static esp_err_t save_config(const ftp_config_t *c)
 {
     nvs_handle_t h;
@@ -124,6 +148,9 @@ void ftp_server_get_config(ftp_config_t *out)
     portEXIT_CRITICAL(&s_mux);
 }
 
+// Validates, applies under s_mux, saves to NVS and wakes the listener so it opens or closes its
+// socket. Turning the server off bumps s_generation so the open sessions close. Returns ESP_OK
+// even when the NVS save fails (msg says so); ESP_ERR_INVALID_ARG only for bad values.
 esp_err_t ftp_server_configure(const ftp_config_t *c, char *msg, size_t len)
 {
     if (c->pasv_min < 1024 || c->pasv_max < c->pasv_min || c->pasv_max - c->pasv_min > 99) {
@@ -151,6 +178,8 @@ esp_err_t ftp_server_configure(const ftp_config_t *c, char *msg, size_t len)
     return ESP_OK;
 }
 
+// Snapshot of the settings, sessions and counters. Reserved slots whose session is not yet
+// published (s_sess still NULL) are skipped.
 void ftp_server_get_status(ftp_status_t *out)
 {
     memset(out, 0, sizeof *out);
@@ -215,6 +244,8 @@ static bool send_all(int fd, const char *p, size_t n)
     return true;
 }
 
+// Sends a single-line reply "<code> <text>" + CRLF (RFC 959 section 4.2); long text is cut.
+// When the send fails the control socket is shut down, so the session's next read ends it.
 static void reply(session_t *s, int code, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
 static void reply(session_t *s, int code, const char *fmt, ...)
 {
@@ -234,6 +265,7 @@ static void reply(session_t *s, int code, const char *fmt, ...)
     }
 }
 
+// Sets (fmt != NULL) or clears (fmt == NULL) this slot's transfer label shown in the status.
 static void set_xfer(session_t *s, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 static void set_xfer(session_t *s, const char *fmt, ...)
 {
@@ -258,6 +290,8 @@ static int read_line(session_t *s)
         if (nl) {
             size_t n = (size_t)(nl - s->rbuf);
             size_t o = 0;
+            // RFC 959 section 4.1.3: before ABOR a client may send Telnet IP and Synch (IAC IP,
+            // IAC DM). An IAC and the byte after it are skipped; a lone DM (0xf2) is dropped.
             for (size_t i = 0; i < n; i++) {
                 const unsigned char c = (unsigned char)s->rbuf[i];
                 if (c == 0xff && i + 1 < n) {  // Telnet IAC sequence (clients send it before ABOR)
@@ -301,6 +335,9 @@ static int read_line(session_t *s)
 }
 
 // During a transfer: true if the client sent ABOR (other commands are answered 4xx and dropped).
+// Polled between buffers of a transfer: a non-blocking MSG_PEEK costs one recv per buffer, and
+// a command is only consumed once its whole line has arrived. A lost control connection also
+// counts as an abort.
 static bool abort_requested(session_t *s)
 {
     char tmp[64];
@@ -328,6 +365,8 @@ static bool abort_requested(session_t *s)
     return false;
 }
 
+// Maps an sd_service error to an FTP reply code (RFC 959 section 4.2.1): 553 name not allowed,
+// 552 storage exceeded (card full), 451 local error, 550 anything else (not found, busy...).
 static int sd_reply_code(esp_err_t err)
 {
     switch (err) {
@@ -340,6 +379,7 @@ static int sd_reply_code(esp_err_t err)
     }
 }
 
+// Replies to a failed SD operation with sd_reply_code() and a short message.
 static void reply_sd(session_t *s, esp_err_t err)
 {
     const char *m = err == ESP_ERR_INVALID_STATE ? "File busy"
@@ -359,6 +399,10 @@ static void close_pasv(session_t *s)
     }
 }
 
+// Opens a passive listener (backlog 1, any local address) on the next port of the configured
+// range; ports are handed out round robin across sessions through s_next_port. Tries each port
+// of the range once. Returns the port, or -1 if none could be bound. The data connection is
+// accepted from whichever client connects first; the peer address is not checked.
 static int open_pasv(session_t *s)
 {
     close_pasv(s);
@@ -389,6 +433,9 @@ static int open_pasv(session_t *s)
     return -1;
 }
 
+// Waits up to DATA_ACCEPT_S for the data connection, then closes the passive listener. Gives the
+// data socket the SEND_SLICE_S send timeout (send_all) and the DATA_TIMEOUT_S receive timeout
+// (a stalled upload fails). Returns the socket or -1.
 static int accept_data(session_t *s)
 {
     if (s->pasv < 0) {
@@ -427,6 +474,8 @@ static int start_data(session_t *s, const char *what)
     return fd;
 }
 
+// Transfer buffer from sd_service, allocated for each transfer and freed after it. xcap is the
+// size actually obtained.
 static bool alloc_xbuf(session_t *s)
 {
     if (s->xbuf == NULL) {
@@ -445,6 +494,8 @@ static void free_xbuf(session_t *s)
 // ---- listings ----
 
 typedef struct {
+    // The whole listing is built in PSRAM before the data connection is opened, so an SD error
+    // or an overflow can still be answered on the control channel.
     char *buf;
     size_t len, cap;
     int fmt;          // 0 LIST, 1 NLST, 2 MLSD
@@ -475,6 +526,8 @@ static void lappend(listing_t *l, const char *p, size_t n)
     l->len += n;
 }
 
+// RFC 3659 section 7 facts for MLST/MLSD. modify is UTC (YYYYMMDDHHMMSS, section 2.3); the perm
+// letters are those of section 7.5.5.
 static void fmt_mlst_facts(const sd_entry_t *e, char *out, size_t len)
 {
     struct tm tm;
@@ -488,6 +541,7 @@ static void fmt_mlst_facts(const sd_entry_t *e, char *out, size_t len)
     }
 }
 
+// Appends one entry in the listing's format.
 static void list_line(listing_t *l, const sd_entry_t *e)
 {
     char line[SD_NAME_MAX + 128];
@@ -503,6 +557,7 @@ static void list_line(listing_t *l, const sd_entry_t *e)
         struct tm tm;
         localtime_r(&e->mtime, &tm);
         char date[16];
+        // Like ls: time of day for entries from the last ~6 months, the year for older ones.
         const bool recent = e->mtime <= l->now + 3600 && l->now - e->mtime < 180L * 86400;
         strftime(date, sizeof date, recent ? "%b %e %H:%M" : "%b %e  %Y", &tm);
         n = snprintf(line, sizeof line, "%s 1 ftp ftp %13llu %s %s\r\n", e->dir ? "drwxr-xr-x" : "-rw-r--r--",
@@ -513,6 +568,7 @@ static void list_line(listing_t *l, const sd_entry_t *e)
     }
 }
 
+// sd_list() callback; returns false to stop the walk once the listing overflowed.
 static bool list_cb(const sd_entry_t *e, void *arg)
 {
     listing_t *l = arg;
@@ -520,6 +576,8 @@ static bool list_cb(const sd_entry_t *e, void *arg)
     return !l->overflow;
 }
 
+// LIST, NLST and MLSD (fmt 0, 1, 2). A file argument lists just that file, except for MLSD,
+// which needs a directory (RFC 3659 section 7.1).
 static void do_list(session_t *s, const char *arg, int fmt)
 {
     // LIST options ("-la") are ignored; the rest is a path.
@@ -577,6 +635,7 @@ static void do_list(session_t *s, const char *arg, int fmt)
 
 // ---- file transfers ----
 
+// Adds to the since-boot data counters; file_done also counts one complete file.
 static void add_bytes(bool rx, uint64_t n, bool file_done)
 {
     portENTER_CRITICAL(&s_mux);
@@ -590,6 +649,9 @@ static void add_bytes(bool rx, uint64_t n, bool file_done)
     portEXIT_CRITICAL(&s_mux);
 }
 
+// RETR, resuming at a pending REST offset (RFC 3659 section 5, REST STREAM). Sends the file in
+// xcap-sized chunks and checks for ABOR after each one. An aborted transfer gets 426 and then
+// 226, the sequence RFC 959 section 4.1.3 gives for ABOR during a transfer.
 static void do_retr(session_t *s, const char *arg)
 {
     const uint64_t rest = s->rest;
@@ -623,7 +685,7 @@ static void do_retr(session_t *s, const char *arg)
         free_xbuf(s);
         return;
     }
-    wifi_manager_perf_hold(true);
+    wifi_manager_perf_hold(true);  // Wi-Fi power save off during the transfer
     set_xfer(s, "RETR %.60s", v);
     const int64_t t0 = esp_timer_get_time();
     uint64_t sent = 0;
@@ -668,6 +730,10 @@ static void do_retr(session_t *s, const char *arg)
     }
 }
 
+// STOR and APPE. With a pending REST (STOR only) the file is opened for writing at that offset,
+// which must not be past its end. In stream mode the client marks the end of the file by
+// closing the data connection (RFC 959 section 3.4.1). A failing sd_close() (final flush)
+// counts as a write error; ESP_ERR_INVALID_SIZE from the card is reported as 552 card full.
 static void do_stor(session_t *s, const char *arg, bool append)
 {
     const uint64_t rest = s->rest;
@@ -778,6 +844,7 @@ static void do_stor(session_t *s, const char *arg, bool append)
 
 // ---- commands ----
 
+// Doubles embedded double quotes for a 257 reply (RFC 959 Appendix II).
 static void quote_path(const char *in, char *out, size_t len)
 {
     size_t o = 0;
@@ -790,6 +857,7 @@ static void quote_path(const char *in, char *out, size_t len)
     out[o] = '\0';
 }
 
+// Replies 550 and returns false in read-only mode.
 static bool write_allowed(session_t *s)
 {
     ftp_config_t cfg;
@@ -801,6 +869,7 @@ static bool write_allowed(session_t *s)
     return true;
 }
 
+// Runs one command line (s->line, split in place into verb and argument; the verb is upper-cased).
 // Returns false to end the session.
 static bool command(session_t *s)
 {
@@ -816,6 +885,7 @@ static bool command(session_t *s)
     }
 #define CMD(x) (strcmp(cmd, x) == 0)
 
+    // Commands up to the login check work before USER/PASS; any password is accepted.
     if (CMD("USER")) {
         strlcpy(s->user, *arg ? arg : "anonymous", sizeof s->user);
         s->logged_in = false;
@@ -836,6 +906,7 @@ static bool command(session_t *s)
         return true;
     }
     if (CMD("FEAT")) {
+        // Multi-line FEAT reply (RFC 2389 section 3.2); the MLST line lists the facts (RFC 3659 section 7.8).
         static const char F[] = "211-Features:\r\n EPSV\r\n PASV\r\n SIZE\r\n MDTM\r\n REST STREAM\r\n"
                                 " MLST type*;size*;modify*;perm*;\r\n UTF8\r\n211 End\r\n";
         send_all(s->ctrl, F, sizeof F - 1);
@@ -884,6 +955,7 @@ static bool command(session_t *s)
             reply(s, 250, "Directory changed to %s", v);
         }
     } else if (CMD("TYPE")) {
+        // TYPE A is accepted but data is never converted: every transfer is binary.
         const char t = (char)toupper((unsigned char)arg[0]);
         if (t == 'A' || t == 'I' || t == 'L') {
             reply(s, 200, "Type set to %c", t);
@@ -895,6 +967,8 @@ static bool command(session_t *s)
     } else if (CMD("STRU")) {
         reply(s, toupper((unsigned char)arg[0]) == 'F' ? 200 : 504, "Structure F only");
     } else if (CMD("PASV")) {
+        // 227 reply (RFC 959 section 4.1.2): h1,h2,h3,h4,p1,p2 with the address this client reached,
+        // right on both the station and the soft-AP interface.
         const int port = open_pasv(s);
         const uint32_t ip = ntohl(s->local_ip.s_addr);
         if (port < 0 || ip == 0) {
@@ -904,6 +978,7 @@ static bool command(session_t *s)
                   (unsigned)(ip >> 8 & 0xff), (unsigned)(ip & 0xff), port >> 8, port & 0xff);
         }
     } else if (CMD("EPSV")) {
+        // RFC 2428 section 3: the 229 reply carries only the port; EPSV ALL is just acknowledged.
         if (strcasecmp(arg, "ALL") == 0) {
             reply(s, 200, "EPSV ALL ok");
         } else {
@@ -1029,7 +1104,7 @@ static bool command(session_t *s)
                 reply(s, 250, "Renamed");
             }
         }
-    } else if (CMD("ABOR")) {
+    } else if (CMD("ABOR")) {  // outside a transfer; during one, abort_requested() handles it
         close_pasv(s);
         reply(s, 225, "No transfer to abort");
     } else if (CMD("ALLO")) {
@@ -1048,6 +1123,7 @@ static bool command(session_t *s)
     } else {
         reply(s, 502, "Command not implemented");
     }
+    // RNTO must come right after RNFR: any other command clears the pending rename.
     s->rnfr_set = false;
     return true;
 #undef CMD
@@ -1055,6 +1131,8 @@ static bool command(session_t *s)
 
 // ---- sessions ----
 
+// Runs one control session on its session task until QUIT, an error, the idle timeout or a
+// disable, then closes its sockets, unpublishes the slot and frees the session.
 static void run_session(session_t *s)
 {
     const uint32_t gen = s_generation;
@@ -1107,6 +1185,10 @@ static void session_task(void *arg)
     }
 }
 
+// On the listener task: accepts one control connection, reserves a free slot under s_mux, builds
+// the session and queues it to that slot's session task. With no free slot it answers 421 and
+// closes. The control socket gets a 1 s receive timeout, so read_line() can check the idle
+// timeout and the enabled flag, and the SEND_SLICE_S send timeout used by send_all().
 static void accept_client(int lfd)
 {
     struct sockaddr_in peer;
@@ -1179,6 +1261,7 @@ static void accept_client(int lfd)
     }
 }
 
+// TCP listener on FTP_PORT. Returns the socket, or -1 (logged).
 static int open_listener(void)
 {
     int fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
@@ -1196,6 +1279,9 @@ static int open_listener(void)
     return fd;
 }
 
+// Opens or closes the listener as the enabled setting changes (a task notification from
+// ftp_server_configure() wakes it) and accepts clients with a 1 s select. Without a listener it
+// retries every 5 s while enabled (e.g. bind failed) or sleeps until notified.
 static void listener_task(void *arg)
 {
     (void)arg;
@@ -1232,6 +1318,8 @@ static void listener_task(void *arg)
     }
 }
 
+// Creates the per-slot queues and session tasks, then the listener task (priority 4, stacks in
+// PSRAM). A second call does nothing. ESP_ERR_NO_MEM if a queue or task cannot be created.
 esp_err_t ftp_server_start(void)
 {
     if (s_listener) {

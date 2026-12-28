@@ -4,6 +4,9 @@
 // The panel keeps its picture without power, so it is powered only for the length of a
 // refresh: epd_show() powers it on, wakes it, sends the frame, refreshes (~20 s), puts it in
 // deep sleep and switches its rail off again. It can be called any number of times.
+//
+// Threading: epd_show() and epd_show_color() may be called from any task; concurrent calls run
+// one after the other (internal mutex). They call epd_bus_init() themselves if needed.
 #pragma once
 
 #include <stdint.h>

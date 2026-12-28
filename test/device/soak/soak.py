@@ -68,6 +68,8 @@ import urllib.parse
 # ----------------------------------------------------------------------------------------------
 # configuration
 
+# Default intervals (s), sizes (bytes) and report thresholds; every key can be overridden with
+# --set KEY=VALUE (see `soak.py defaults`).
 DEFAULTS = {
     "mem_interval": 30, "rest_interval": 10, "mcp_interval": 20,
     "sd_interval": 300, "sd_size": 1_000_000,
@@ -89,6 +91,7 @@ DEFAULTS = {
     "stack_warn": 1024, "stack_crit": 512,
     "max_error_pct": 1.0,          # per service
 }
+# Job names, as used by --disable and the thread names.
 JOBS = ["mem", "rest", "mcp", "sd", "ftp", "http", "snmp", "image", "audio", "live"]
 # first run of each job, in seconds after start (spreads the load)
 FIRST = {"mem": 0, "rest": 3, "mcp": 6, "sd": 30, "ftp": 60, "http": 15, "snmp": 45,
@@ -96,6 +99,7 @@ FIRST = {"mem": 0, "rest": 3, "mcp": 6, "sd": 30, "ftp": 60, "http": 15, "snmp":
 
 
 def parse_size(v):
+    """Parse a size such as '4M', '256k' or '1000000' (decimal multiples) into bytes."""
     m = re.fullmatch(r"\s*([\d.]+)\s*([kKmMgG]?)[bB]?\s*", str(v))
     if not m:
         raise ValueError(f"bad size {v!r}")
@@ -104,6 +108,7 @@ def parse_size(v):
 
 
 def parse_duration(v):
+    """Parse a duration such as '10m', '2h' or '90' (seconds) into seconds."""
     m = re.fullmatch(r"\s*([\d.]+)\s*([smhd]?)\s*", str(v))
     if not m:
         raise ValueError(f"bad duration {v!r}")
@@ -139,6 +144,7 @@ class Skip(Exception):
 
 
 def now_iso():
+    """Local wall-clock time as an ISO 8601 string (seconds), for CSV rows and console lines."""
     return time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime())
 
 
@@ -168,15 +174,18 @@ class Recorder:
         self.counts = {}
 
     def elapsed(self):
+        """Seconds since the start of the run, rounded to 0.1 s."""
         return round(time.monotonic() - self.t0, 1)
 
     def _row(self, name, row):
+        """Append one row to the named CSV file and flush it (thread safe)."""
         with self.lock:
             f, w = self.files[name]
             w.writerow(row)
             f.flush()
 
     def op(self, service, op, result, ms, detail=""):
+        """Record one operation (result ok/busy/error/skip) with its latency; errors are also printed."""
         detail = str(detail).replace("\n", " ")[:300]
         self._row("ops", [now_iso(), self.elapsed(), service, op, result, round(ms, 1), detail])
         with self.lock:
@@ -186,13 +195,16 @@ class Recorder:
             print(f"{now_iso()} ERROR {service}/{op}: {detail}", flush=True)
 
     def event(self, kind, detail=""):
+        """Record and print a run event (start, reboot, unreachable, teardown ...)."""
         self._row("events", [now_iso(), self.elapsed(), kind, str(detail)[:500]])
         print(f"{now_iso()} EVENT {kind}: {detail}", flush=True)
 
     def mem(self, row):
+        """Record one memory poll (columns after time/elapsed as in MEM_HDR)."""
         self._row("memory", [now_iso(), self.elapsed()] + row)
 
     def task(self, row):
+        """Record one task stack high-water mark (columns after time/elapsed as in TASK_HDR)."""
         self._row("tasks", [now_iso(), self.elapsed()] + row)
 
     def close(self):
@@ -205,6 +217,12 @@ class Recorder:
 # device access
 
 class Device:
+    """HTTP/MCP access to the device's web server (port 8080 by default).
+
+    Short requests on that port go through a semaphore of max_8080 slots so the harness never
+    holds too many of the web server's connections; big SD transfers bypass it (gate=False).
+    TLS certificate checks are off (the simulator serves a self-signed certificate).
+    """
     def __init__(self, a, cfg, rec):
         self.host, self.port, self.cfg, self.rec = a.host, a.port, cfg, rec
         self.sem8080 = threading.BoundedSemaphore(int(cfg["max_8080"]))
@@ -213,6 +231,7 @@ class Device:
         self.ctx.verify_mode = ssl.CERT_NONE
 
     def timeout(self):
+        """Default per-request timeout in seconds (the `timeout` --set key)."""
         return float(self.cfg["timeout"])
 
     def request(self, method, path, body=None, headers=None, port=None, tls=False, timeout=None,
@@ -256,6 +275,7 @@ class Device:
                 sem.release()
 
     def json(self, method, path, body=None, ok=(200, 201), **kw):
+        """Request and decode a JSON answer; raise Busy on 409/503 and Fail on other unexpected status."""
         st, _, data = self.request(method, path, body=body, **kw)
         try:
             j = json.loads(data) if data else {}
@@ -269,9 +289,14 @@ class Device:
         raise Fail(msg)
 
     def get(self, path, **kw):
+        """GET a JSON endpoint (see json())."""
         return self.json("GET", path, **kw)
 
     def mcp(self, method, params=None):
+        """Send one MCP JSON-RPC 2.0 request to /mcp and return its result.
+
+        HTTP 503 and JSON-RPC error -32000 are treated as busy, anything else as a failure.
+        """
         body = {"jsonrpc": "2.0", "id": random.randint(1, 1 << 30), "method": method}
         if params is not None:
             body["params"] = params
@@ -289,6 +314,7 @@ class Device:
         return j["result"]
 
     def tool(self, name, args=None):
+        """Call an MCP tool; an isError result mentioning 'busy' raises Busy, otherwise Fail."""
         r = self.mcp("tools/call", {"name": name, "arguments": args or {}})
         if r.get("isError"):
             text = " ".join(c.get("text", "") for c in r.get("content", []))
@@ -298,6 +324,7 @@ class Device:
         return r
 
     def sd_put(self, path, data, timeout=None):
+        """Upload a file to the SD card (PUT /api/sd/file); timeout scales with the size (~100 KB/s)."""
         q = urllib.parse.quote(path)
         st, _, b = self.request("PUT", f"/api/sd/file?path={q}", body=data, gate=False,
                                 headers={"Content-Type": "application/octet-stream"},
@@ -308,6 +335,7 @@ class Device:
             raise Fail(f"PUT {path}: {st} {b[:200]!r}")
 
     def sd_get_sha(self, path, timeout=None):
+        """Download a SD file, streaming it into sha256; returns (byte count, hex digest)."""
         h = hashlib.sha256()
         q = urllib.parse.quote(path)
         st, _, n = self.request("GET", f"/api/sd/file?path={q}", sink=h.update, gate=False,
@@ -319,6 +347,10 @@ class Device:
         return n, h.hexdigest()
 
     def sd_delete(self, path, retry_busy_s=0):
+        """Delete a SD file or empty directory; 404 counts as done.
+
+        A 409 (file in use) is retried every 3 s for up to retry_busy_s seconds.
+        """
         q = urllib.parse.quote(path)
         end = time.monotonic() + retry_busy_s
         while True:
@@ -333,6 +365,7 @@ class Device:
             raise Fail(f"DELETE {path}: {st} {b[:200]!r}")
 
     def mkdir(self, path):
+        """Create a SD directory with parents; 409 (already exists) is accepted."""
         self.json("POST", "/api/sd/mkdir", {"path": path, "parents": True}, ok=(200, 201, 409))
 
 
@@ -343,6 +376,9 @@ WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 
 class WebSocket:
+    """Blocking WebSocket client: does the HTTP upgrade handshake in the constructor and checks
+    Sec-WebSocket-Accept (RFC 6455 section 4). Client frames are masked as the RFC requires.
+    """
     def __init__(self, host, port, path, timeout):
         self.s = socket.create_connection((host, port), timeout=timeout)
         key = base64.b64encode(os.urandom(16)).decode()
@@ -367,6 +403,7 @@ class WebSocket:
             raise Fail("websocket: bad Sec-WebSocket-Accept")
 
     def _exact(self, n):
+        """Return exactly n bytes from the socket (buffered); EOFError if the peer closes."""
         while len(self.buf) < n:
             d = self.s.recv(65536)
             if not d:
@@ -405,6 +442,7 @@ class WebSocket:
                 return op0, msg
 
     def send(self, op, payload=b""):
+        """Send one masked, unfragmented frame with the given opcode."""
         mask = os.urandom(4)
         n = len(payload)
         hdr = bytes([0x80 | op])
@@ -453,6 +491,7 @@ def make_bmp(w, h, seed):
 # the harness
 
 class Soak:
+    """The harness: owns the device client, the recorder and one thread per enabled job."""
     def __init__(self, a, cfg, first, out):
         self.a, self.cfg, self.first, self.out = a, cfg, first, out
         self.t0 = time.monotonic()
@@ -478,11 +517,17 @@ class Soak:
         self.snmp_dir = None
 
     def seq(self):
+        """Next sequence number (thread safe), used to make unique file names."""
         with self.n_lock:
             self.n += 1
             return self.n
 
     def run_op(self, service, op, fn):
+        """Run fn(), time it and record the outcome; returns 'ok', 'busy', 'skip' or 'error'.
+
+        fn's return value is stored as the detail text. Network and parsing exceptions count as errors
+        so one bad operation never kills the job thread.
+        """
         t = time.monotonic()
         try:
             detail = fn()
@@ -503,6 +548,11 @@ class Soak:
     # ---------------- setup / teardown
 
     def setup(self):
+        """Read the device state, write config.json and prepare what the enabled jobs need.
+
+        Jobs whose prerequisites are missing (no card, no simulator profile, no SNMP, ...) are dropped
+        from self.enabled.
+        """
         st = self.dev.get("/api/status")
         info = {"host": self.a.host, "firmware": st.get("device", {}).get("firmware"),
                 "idf": st.get("device", {}).get("idf"), "uptime_s": st.get("uptime_s"),
@@ -548,6 +598,7 @@ class Soak:
             json.dump(info, f, indent=1)
 
     def setup_http(self):
+        """Upload a small and a big test file into the active HTTP simulator profile's www/soak/."""
         s = self.dev.get("/api/sim/http")
         prof = s.get("profile")
         if not prof:
@@ -569,6 +620,11 @@ class Soak:
         return f"profile {prof} ports {sim['http_port']}/{sim['https_port']}, big {len(big)} B"
 
     def setup_snmp(self):
+        """Check that the firmware has SNMP and snmpbulkwalk exists; add the temporary v3 user 'soak'.
+
+        The net-snmp tools get a private, empty config dir (snmp_dir) so local snmp.conf files do
+        not change the walks.
+        """
         st, _, data = self.dev.request("GET", "/api/snmp")
         if st != 200:
             raise Skip(f"no SNMP in this firmware (GET /api/snmp -> {st}); snmp job off")
@@ -591,6 +647,7 @@ class Soak:
         return f"community {snmp['community']} v2c {snmp['v2c']} v3 {snmp['v3']}"
 
     def setup_image(self):
+        """Remember the image on screen and upload the two soak test BMPs."""
         d = self.dev.get("/api/display")
         self.orig_image = d.get("image")
         for i, name in enumerate(("a", "b")):
@@ -600,6 +657,7 @@ class Soak:
         return f"screen had {json.dumps(self.orig_image)[:200]}"
 
     def teardown(self):
+        """Remove everything the harness created and put the original image back."""
         self.rec.event("teardown", "restoring the device")
         if self.orig_image is not None and self.images:
             self.run_op("teardown", "restore_image", self.restore_image)
@@ -619,6 +677,7 @@ class Soak:
             self.run_op("teardown", "soak_dir", self.cleanup_soak_dir)
 
     def restore_image(self):
+        """Show again what was on the screen before the run (image file or plain colour)."""
         o = self.orig_image or {}
         if o.get("kind") == "file" and o.get("path"):
             body = {"path": o["path"]}
@@ -634,6 +693,7 @@ class Soak:
         return "the screen had no image: cleared to white (the placeholder cannot be restored)"
 
     def cleanup_soak_dir(self):
+        """Delete the files left in /soak and then the directory itself."""
         st, _, data = self.dev.request("GET", "/api/sd/list?path=/soak&limit=0")
         if st != 200:
             return f"list /soak: {st}"
@@ -646,6 +706,11 @@ class Soak:
     # ---------------- jobs
 
     def job_mem(self):
+        """Poll /api/status and /api/sys/memory, record heaps, sockets and task stacks.
+
+        Detects reboots (uptime going back by more than 5 s) and logs unreachable / reachable
+        events; the unreachable event is logged after 1, 3, 10 and every 60 failed polls.
+        """
         try:
             st = self.dev.get("/api/status")
             m = self.dev.get("/api/sys/memory")
@@ -673,10 +738,15 @@ class Soak:
             self.rec.task([up, key, t.get("prio"), t.get("stack_in"), t.get("stack_free_min")])
         return f"int {i.get('free')} min {i.get('min_free')} big {i.get('largest')} psram {p.get('free')} sock {s.get('open')}"
 
+    # Read-only endpoints job_rest cycles through (one per run).
     REST_PATHS = ["/api/status", "/api/sensors", "/api/sd", "/api/display", "/api/audio", "/api/ftp",
                   "/api/sim/http", "/api/wifi", "/api/time", "/api/sensors/history?minutes=60&points=60"]
 
     def job_rest(self):
+        """GET the next read-only REST endpoint and check it answers valid JSON.
+
+        A 404 from optional features (audio, HTTP simulator, SNMP) counts as a skip.
+        """
         paths = list(self.REST_PATHS)
         if self.snmp:
             paths += ["/api/snmp", "/api/sim/snmp"]
@@ -703,6 +773,7 @@ class Soak:
         self.run_op("rest", path.split("?")[0], go)
 
     def job_mcp(self):
+        """MCP round: tools/list (expects at least 10 tools) and three read-only tool calls."""
         def tools_list():
             r = self.dev.mcp("tools/list", {})
             n = len(r.get("tools", []))
@@ -730,6 +801,7 @@ class Soak:
         self.run_op("mcp", "sd_list", call("sd_list", {"path": "/", "limit": 50}))
 
     def job_sd(self):
+        """Upload a random sd_size file under /soak, read it back and compare sha256, then delete it."""
         n = self.seq()
         path = f"/soak/sd-{n}.bin"
         data = os.urandom(int(self.cfg["sd_size"]))
@@ -747,6 +819,7 @@ class Soak:
         self.run_op("sd", "delete", lambda: self.dev.sd_delete(path, retry_busy_s=10))
 
     def ftp_connect(self):
+        """Open an anonymous FTP session to port 21; a 421 greeting (too many sessions) is Busy."""
         f = ftplib.FTP(timeout=self.dev.timeout())
         try:
             f.connect(self.a.host, 21)
@@ -762,6 +835,7 @@ class Soak:
         return f
 
     def job_ftp(self):
+        """FTP round on one session: STOR a random file, RETR it and compare sha256, then DELE."""
         n = self.seq()
         path = f"/soak/ftp-{n}.bin"
         data = os.urandom(int(self.cfg["ftp_size"]))
@@ -804,12 +878,17 @@ class Soak:
 
     @staticmethod
     def _ftp_close(f):
+        """QUIT the FTP session, or just close the socket if that fails."""
         try:
             f.quit()
         except (OSError, ftplib.Error, EOFError):
             f.close()
 
     def http_get(self, tls, path, sha, length=None):
+        """GET a file from the HTTP simulator (HTTP or HTTPS port) and check its sha256.
+
+        Skips when that listener is disabled in the profile; large files report throughput.
+        """
         port = self.sim["https_port"] if tls else self.sim["http_port"]
         if not port:
             raise Skip("listener disabled")
@@ -827,16 +906,22 @@ class Soak:
         return f"{n} B {n / dt / 1e6:.2f} MB/s" if n > 100_000 else f"{n} B"
 
     def job_http(self):
+        """Fetch the small test file over HTTP and over HTTPS."""
         self.run_op("http", "get_small", lambda: self.http_get(False, "/soak/small.txt", self.sim["small_sha"]))
         self.run_op("https", "get_small", lambda: self.http_get(True, "/soak/small.txt", self.sim["small_sha"]))
 
     def job_http_big(self):
+        """Fetch the big test file, alternating HTTP and HTTPS between runs."""
         tls = self.big_i % 2 == 1
         self.big_i += 1
         self.run_op("https" if tls else "http", "get_big",
                     lambda: self.http_get(tls, "/soak/big.bin", self.sim["big_sha"], self.sim["big_len"]))
 
     def snmp_walk(self, args, oid, min_rows):
+        """Run snmpbulkwalk (5 s timeout, 1 retry, 25 repetitions) and count the returned rows.
+
+        Fails on a non-zero exit code or fewer than min_rows rows.
+        """
         env = dict(os.environ, SNMPCONFPATH=self.snmp_dir, SNMP_PERSISTENT_DIR=self.snmp_dir, MIBS="")
         cmd = ["snmpbulkwalk"] + args + ["-On", "-t", "5", "-r", "1", "-Cr25", self.a.host, oid]
         p = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=300)
@@ -849,6 +934,9 @@ class Soak:
         return f"{len(rows)} rows"
 
     def job_snmp(self):
+        """SNMP round: v2c walk of MIB-II, v3 authPriv walks of IF-MIB and the private (enterprises)
+        branch, then a v2c walk of the next ready dataset (dataset name used as community).
+        """
         s = self.snmp
         if s["v2c"]:
             self.run_op("snmp", "v2c_mib2", lambda: self.snmp_walk(["-v2c", "-c", s["community"]], "1.3.6.1.2.1", 50))
@@ -873,6 +961,9 @@ class Soak:
             self.run_op("snmp", "v2c_dataset", dataset)
 
     def job_image(self):
+        """Show the next soak image and wait (up to 120 s) for the display refresh to complete
+        without error (e-paper: about 21 s; the GEEK LCD is much faster).
+        """
         path = self.images[self.image_i % len(self.images)]
         self.image_i += 1
         before = {}
@@ -899,6 +990,7 @@ class Soak:
         self.run_op("image", "refresh", refresh)
 
     def audio_wait(self, modes, timeout):
+        """Poll /api/audio every 0.5 s until its mode is one of `modes`; Fail on timeout."""
         end = time.monotonic() + timeout
         s = {}
         while time.monotonic() < end and not self.stop.is_set():
@@ -909,6 +1001,9 @@ class Soak:
         raise Fail(f"audio mode {s.get('mode')} after {timeout:.0f} s, wanted {modes}")
 
     def job_audio(self):
+        """Audio round under audio_lock: beep, record record_seconds, check the WAV header and length,
+        play it back and delete it.
+        """
         with self.audio_lock:
             def beep():
                 self.dev.json("POST", "/api/audio/beep", {"pattern": "double"})
@@ -959,6 +1054,11 @@ class Soak:
             self.run_op("audio", "delete", lambda: self.dev.sd_delete(path, retry_busy_s=20))
 
     def job_live(self):
+        """Listen to the live audio WebSocket for live_seconds under audio_lock.
+
+        Checks that the stream lasts (>= 90 %), the sample rate is 15000-16500 samples/s (16 kHz
+        16-bit mono, 2 bytes per sample) and no gap between messages exceeds 1 s.
+        """
         secs = float(self.cfg["live_seconds"])
         with self.audio_lock:
             def go():
@@ -1008,6 +1108,11 @@ class Soak:
     # ---------------- scheduling
 
     def loop(self, name, interval, first, fn):
+        """Job thread body: run fn every `interval` s, first at `first` s after start, until stop.
+
+        Exceptions are recorded, never raised. If a run overruns, the schedule restarts from now
+        instead of trying to catch up.
+        """
         nxt = self.t0 + first
         while not self.stop.is_set():
             delay = nxt - time.monotonic()
@@ -1027,6 +1132,7 @@ class Soak:
                 nxt = time.monotonic() + interval
 
     def start_threads(self):
+        """Start one daemon thread per enabled job (plus http_big, 60 s after the first http run)."""
         c, f = self.cfg, self.first
         spec = {"mem": (c["mem_interval"], self.job_mem), "rest": (c["rest_interval"], self.job_rest),
                 "mcp": (c["mcp_interval"], self.job_mcp), "sd": (c["sd_interval"], self.job_sd),
@@ -1049,10 +1155,15 @@ class Soak:
             t.start()
 
     def mem_wrapped(self):
+        """Memory job entry point: run job_mem through run_op so polls are recorded as ops."""
         self.run_op("mem", "poll", self.job_mem)
 
 
 def load_cfg(a):
+    """Build the run config from DEFAULTS, the --quick profile and --set overrides.
+
+    Returns (cfg, first-run offsets, duration in s or None).
+    """
     cfg = dict(DEFAULTS)
     first = dict(FIRST)
     dur = None
@@ -1072,6 +1183,9 @@ def load_cfg(a):
 
 
 def cmd_run(a):
+    """`soak.py run`: set up, run the jobs for the duration (or until SIGINT/SIGTERM), tear down
+    and write the report. Exit status 0 when the overall verdict is PASS.
+    """
     a.disable = set(x for x in (a.disable or "").split(",") if x)
     bad = a.disable - set(JOBS)
     if bad:
@@ -1122,6 +1236,7 @@ def cmd_run(a):
 # report
 
 def read_csv(path):
+    """Read a CSV file into a list of dicts; empty list when the file is missing."""
     if not os.path.exists(path):
         return []
     with open(path, newline="", encoding="utf-8") as f:
@@ -1129,6 +1244,7 @@ def read_csv(path):
 
 
 def num(v):
+    """float(v), or None when v is empty or not a number."""
     try:
         return float(v)
     except (TypeError, ValueError):
@@ -1136,6 +1252,7 @@ def num(v):
 
 
 def pct(vals, p):
+    """p-th percentile of vals with linear interpolation; None for an empty list."""
     if not vals:
         return None
     v = sorted(vals)
@@ -1179,10 +1296,12 @@ def segments(mem):
     return segs
 
 
+# Characters of the text sparkline, from lowest to highest value.
 SPARK = " .:-=+*#%@"
 
 
 def spark(vals, width=72):
+    """Render vals as a one-line text sparkline of at most `width` characters (slice minimum)."""
     vals = [v for v in vals if v is not None]
     if not vals:
         return ""
@@ -1248,6 +1367,12 @@ def svg_chart(mem, reboots_at, path):
 
 
 def report(out):
+    """Build report.md (and chart.svg) from the CSV files in `out`; returns True on overall PASS.
+
+    Checks: no reboot, per-service error rate, internal heap minimum, per-boot-segment leak fits
+    (a slope beyond its limit that also drifts more than twice the noise counts as a leak) and
+    critical task stacks.
+    """
     cfgp = os.path.join(out, "config.json")
     info = json.load(open(cfgp)) if os.path.exists(cfgp) else {}
     cfg = dict(DEFAULTS)
@@ -1446,6 +1571,7 @@ def report(out):
 
 
 def main():
+    """Command line: run, report or defaults."""
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0],
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)

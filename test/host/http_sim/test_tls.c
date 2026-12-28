@@ -6,10 +6,15 @@
 #include <sys/stat.h>
 #include "hs_core.h"
 #include "hs_port_posix.h"
+// Compiled into test_http_sim only when the Makefile finds the host mbedTLS libraries (HAVE_TLS);
+// otherwise tls_stub.c replaces it. test_tls() runs last, from test_http_sim.c main(); `make run` then
+// checks out_dir/cert.pem and key.pem with openssl (openssl-check target).
 
+// Defined in test_http_sim.c: shared check/failure counters and the temporary card root.
 int hs_test_checks(int add, int fail);
 const char *hs_test_root(void);
 
+// Same as CHECK in test_http_sim.c, but counting through hs_test_checks(); non-fatal.
 #define CHECK(cond, ...) do { \
     hs_test_checks(1, 0); \
     if (!(cond)) { \
@@ -20,6 +25,7 @@ const char *hs_test_root(void);
     } \
 } while (0)
 
+// Writes data to out_dir/name (for the openssl check after the run).
 static void write_out(const char *dir, const char *name, const char *data)
 {
     char p[512];
@@ -30,6 +36,7 @@ static void write_out(const char *dir, const char *name, const char *data)
     fclose(f);
 }
 
+// Writes data to a path relative to the fake SD card root.
 static void put_card(const char *rel, const char *data)
 {
     char p[512];
@@ -40,6 +47,8 @@ static void put_card(const char *rel, const char *data)
     fclose(f);
 }
 
+// TLS test group: certificate generation, pair checks, device identity storage, profile pairs and
+// fallback, expiry, no-clock behaviour and the public tls_info API.
 void test_tls(const char *out_dir)
 {
     mkdir(out_dir, 0755);
@@ -50,6 +59,7 @@ void test_tls(const char *out_dir)
     const char *dns[] = {"simstation-154g", "simstation-154g.local", NULL};
     const uint8_t ip[4] = {192, 168, 1, 222};
 
+    // A timestamp before 2025-01-01 counts as "clock not set" (hs_time_valid).
     CHECK(hs_tls_generate(dns, ip, 1000, &a, err, sizeof(err)) == HS_ERR_STATE, "generated without a clock");
     CHECK(!strcmp(err, "system time is not set: cannot generate the device certificate"), "%s", err);
 
@@ -58,6 +68,7 @@ void test_tls(const char *out_dir)
     CHECK(a.key && strstr(a.key, "-----BEGIN EC PRIVATE KEY-----"), "PEM EC key");
     hs_tls_info_t info;
     CHECK(hs_tls_check_pair(&a, &info, err, sizeof(err)) == HS_OK, "pair: %s", err);
+    // SHA-256 fingerprint as 32 colon-separated hex bytes: 32 * 2 + 31 = 95 chars.
     CHECK(strlen(info.fingerprint) == 95 && info.fingerprint[2] == ':', "fingerprint %s", info.fingerprint);
     CHECK(!strcmp(info.sans, "DNS:simstation-154g, DNS:simstation-154g.local, IP:192.168.1.222"), "sans %s", info.sans);
     CHECK(!strcmp(info.not_after, "2036-12-31T23:00:00Z"), "not_after %s", info.not_after);

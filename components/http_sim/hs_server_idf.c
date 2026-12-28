@@ -10,6 +10,18 @@
 //
 // HTTPS identity (profile tls/ pair or device certificate) is resolved in a one-shot task
 // with an internal stack (mbedTLS key generation, NVS write); it waits for a valid clock.
+//
+// Tasks and locking:
+//   - listener tasks (esp_http_server, PSRAM stacks): on_request() only queues the request;
+//   - hs_wk0..2 workers (PSRAM stacks): serve_job(), never write flash or NVS;
+//   - hs_tls (one-shot, internal stack): https_task();
+//   - esp_timer task: reap_cb() (1 s) and ip_wait_cb() (500 ms), both use a non-blocking
+//     take of s_lock and simply skip a tick when it is busy;
+//   - REST/MCP callers via the hs_device_ops_t callbacks, and the sd_service event task.
+// s_lock (FreeRTOS mutex) protects the listener structs (handles, ports, errors, pairs,
+// pending) and serialises start/stop. `active` and `inflight` are atomics read by workers
+// without the lock. The per-connection slot table is guarded by the s_slot_mux spinlock
+// because it is touched from listener and worker tasks.
 #include "board.h"
 #include <stdatomic.h>
 #include <string.h>
@@ -57,6 +69,7 @@ static const char *TAG = "http_sim";
 #define HS_IDLE_MAX_MS    30000    // close any session idle this long
 #define HS_TLS_IP_WAIT_MS 30000    // at boot, wait this long for an IP (it goes into the certificate SANs)
 
+// One per listener (HTTP and HTTPS). Fields other than the atomics are protected by s_lock.
 typedef struct {
     const char *name;
     bool tls;
@@ -71,6 +84,7 @@ typedef struct {
     struct { int fd; int64_t last_ms; int busy; } slot[HS_SLOTS];   // per-connection activity (reaper)
 } listener_t;
 
+// Queue element: an async copy of the request (httpd_req_async_handler_begin) and its listener.
 typedef struct {
     httpd_req_t *req;
     listener_t *l;
@@ -141,6 +155,8 @@ static void reap_listener(listener_t *l)
     for (int i = 0; i < nclose; i++) httpd_sess_trigger_close(l->h, close_fd[i]);
 }
 
+// esp_timer callback (every second): never blocks on s_lock, which may be held for seconds
+// while a listener stops.
 static void reap_cb(void *arg)
 {
     (void)arg;
@@ -149,6 +165,8 @@ static void reap_cb(void *arg)
     reap_listener(&s_https);
     xSemaphoreGive(s_lock);
 }
+// s_jobs: request queue (HS_QUEUE entries) feeding the workers. s_https_gen: generation of the
+// HTTPS identity job; bumping it cancels a pending or deferred job. s_started: start succeeded.
 static QueueHandle_t s_jobs;
 static atomic_int s_https_gen;
 static bool s_started;
@@ -161,6 +179,8 @@ typedef struct {
     bool force;              // send even while the listener is stopping (refusals)
 } sink_ctx_t;
 
+// hs_sink_t send: loops over partial httpd_send() writes; gives up when the listener is stopping
+// (unless force) or the send fails / times out (send_wait_timeout).
 static int sink_send(void *ctx, const void *data, size_t len)
 {
     sink_ctx_t *c = ctx;
@@ -175,6 +195,7 @@ static int sink_send(void *ctx, const void *data, size_t len)
     return 0;
 }
 
+// hs_sink_t sleep for delay_ms, in 100 ms steps so a stopping listener is not held up.
 static void sink_sleep(void *ctx, uint32_t ms)
 {
     sink_ctx_t *c = ctx;
@@ -188,6 +209,7 @@ static void sink_sleep(void *ctx, uint32_t ms)
 // Reads and drops the request body: at most HS_REQ_BODY_MAX bytes in HS_REQ_BODY_TIME_MS.
 static bool drain_body(httpd_req_t *req, listener_t *l)
 {
+    // Small stack buffer: workers run on PSRAM stacks with 8 KB; the bytes are discarded.
     char buf[256];
     size_t left = req->content_len;
     int64_t deadline = hs_now_ms() + HS_REQ_BODY_TIME_MS;
@@ -201,6 +223,9 @@ static bool drain_body(httpd_req_t *req, listener_t *l)
     return true;
 }
 
+// Worker side of one request: 413 (and close) above HS_REQ_BODY_MAX, else drain the body and
+// run hs_serve(). Chunked request bodies are not supported by esp_http_server (INTEGRATION.md
+// 7.5). Ends with httpd_req_async_handler_complete(), which frees the request copy.
 static void serve_job(const job_t *job)
 {
     httpd_req_t *req = job->req;
@@ -224,6 +249,7 @@ static void serve_job(const job_t *job)
     httpd_req_async_handler_complete(req);
 }
 
+// Worker loop: one job at a time; inflight lets stop_listener() wait for running responses.
 static void worker_task(void *arg)
 {
     (void)arg;
@@ -235,6 +261,7 @@ static void worker_task(void *arg)
     }
 }
 
+// Sends a short error from the listener task itself (no worker) and closes the connection.
 static esp_err_t refuse(httpd_req_t *req, listener_t *l, int status)
 {
     sink_ctx_t ctx = {req, l, true};
@@ -243,6 +270,9 @@ static esp_err_t refuse(httpd_req_t *req, listener_t *l, int status)
     return ESP_FAIL;   // closes the connection
 }
 
+// Wildcard handler for every method and URI, running in the listener task. It must not block:
+// it copies the request for async handling and queues it. If the queue is full, the copy is
+// answered 503 right here and closed. Returning ESP_OK leaves the session open for the worker.
 static esp_err_t on_request(httpd_req_t *req)
 {
     listener_t *l = req->user_ctx;
@@ -267,6 +297,8 @@ static esp_err_t on_request(httpd_req_t *req)
     return ESP_OK;
 }
 
+// Settings shared by both listeners. recv/send_wait_timeout are in seconds (esp_http_server).
+// Listener stacks go to PSRAM (task_caps, needs CONFIG_SPIRAM_ALLOW_STACK_EXTERNAL_MEMORY).
 static void base_config(httpd_config_t *c, uint16_t port, uint16_t ctrl, uint16_t sockets, size_t stack)
 {
     c->server_port = port;
@@ -283,6 +315,7 @@ static void base_config(httpd_config_t *c, uint16_t port, uint16_t ctrl, uint16_
     c->task_priority = tskIDLE_PRIORITY + 4;
 }
 
+// One wildcard handler (every URI) with HTTP_ANY: all routing is done by the portable core.
 static esp_err_t register_handler(listener_t *l)
 {
     const httpd_uri_t uri = {.uri = "/*", .method = HTTP_ANY, .handler = on_request, .user_ctx = l};
@@ -291,6 +324,7 @@ static esp_err_t register_handler(listener_t *l)
 
 // ---- HTTP listener ----
 
+// Caller holds s_lock. Starts the plain HTTP server; error text kept in s_http.error for status.
 static int start_http(uint16_t port)
 {
     httpd_config_t c = HTTPD_DEFAULT_CONFIG();
@@ -312,6 +346,9 @@ static int start_http(uint16_t port)
     return HS_OK;
 }
 
+// Caller holds s_lock. Marks the listener inactive (workers abort sends and sleeps), waits up
+// to HS_STOP_WAIT_MS for in-flight requests, then stops the server and frees the PEM pair the
+// TLS server was using.
 static void stop_listener(listener_t *l)
 {
     if (!l->h) return;
@@ -331,11 +368,13 @@ static void stop_listener(listener_t *l)
 // ---- HTTPS listener ----
 
 #if CONFIG_ESP_HTTPS_SERVER_ENABLE
+// Counts successful TLS sessions (handshake done).
 static void tls_user_cb(esp_https_server_user_cb_arg_t *arg)
 {
     if (arg->user_cb_state == HTTPD_SSL_USER_CB_SESS_CREATE) hs_count_tls(true);
 }
 
+// Counts TLS errors (failed handshakes etc.) from the esp_https_server event.
 static void on_https_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
     (void)arg; (void)base; (void)data;
@@ -343,11 +382,17 @@ static void on_https_event(void *arg, esp_event_base_t base, int32_t id, void *d
 }
 #endif
 
+// Identity job, heap allocated; the task frees it. gen must still match s_https_gen to act.
 typedef struct {
     int gen;
     bool regenerate;
 } tls_job_t;
 
+// One-shot hs_tls task: resolve the identity (hs_tls_identity, may generate a key and write
+// NVS, hence the internal stack), publish its info, then start the HTTPS server with it under
+// s_lock. Without a valid clock it retries every 5 s. If a newer job or a stop bumped
+// s_https_gen meanwhile, the result is dropped. The PEM pair is kept in s_https.pair while the
+// server runs (esp_https_server parses it per handshake).
 static void https_task(void *arg)
 {
     tls_job_t job = *(tls_job_t *)arg;
@@ -440,6 +485,7 @@ static esp_timer_handle_t s_ip_timer;
 static tls_job_t *s_ip_job;
 static int64_t s_ip_since;
 
+// esp_timer callback (every 500 ms) while a deferred identity job waits for an IP address.
 static void ip_wait_cb(void *arg)
 {
     (void)arg;
@@ -483,6 +529,7 @@ static int start_https(uint16_t port, bool regenerate)
     return HS_OK;
 }
 
+// Caller holds s_lock.
 static void stop_https(void)
 {
     atomic_fetch_add(&s_https_gen, 1);      // cancels a pending identity task
@@ -492,6 +539,7 @@ static void stop_https(void)
 
 // ---- configuration ----
 
+// Listeners run only when /http exists on the card (INTEGRATION.md 2).
 static bool http_dir_exists(void)
 {
     hs_stat_t st;
@@ -499,6 +547,9 @@ static bool http_dir_exists(void)
 }
 
 // Caller holds s_lock.
+// Brings the listeners in line with c: stops/starts only those whose enable state or port
+// changed. If the new HTTP port cannot be opened, the old port is restarted (rollback) and the
+// error returned. HTTPS start is asynchronous, so its errors show up later in status.
 static int apply(const http_sim_config_t *old, const http_sim_config_t *c, char *err, size_t n)
 {
     bool run = http_dir_exists();
@@ -518,6 +569,7 @@ static int apply(const http_sim_config_t *old, const http_sim_config_t *c, char 
     return e;
 }
 
+// hs_device_ops_t callbacks, called by hs_core.c without its own lock held.
 static int op_apply_config(const http_sim_config_t *old, const http_sim_config_t *c, char *err, size_t n)
 {
     if (err && n) err[0] = 0;
@@ -556,6 +608,7 @@ static int op_tls_regenerate(char *err, size_t n)
     return e;
 }
 
+// status.http / status.https objects. Caller holds s_lock.
 static void listener_json(const listener_t *l, cJSON *o)
 {
     cJSON_AddBoolToObject(o, "running", l->h != NULL);
@@ -573,6 +626,8 @@ static void op_listener_status(cJSON *http, cJSON *https)
     xSemaphoreGive(s_lock);
 }
 
+// sd_service listener: a card inserted later starts the enabled listeners. Runs in the task
+// that reported the event (see INTEGRATION.md 9.8 for the stack note).
 static void on_sd_event(sd_event_t ev, void *arg)
 {
     (void)arg;
@@ -591,6 +646,7 @@ typedef struct {
     int result;
 } init_job_t;
 
+// One-shot hs_init task: hs_core_init() on an internal stack, then wakes the caller.
 static void init_task(void *arg)
 {
     init_job_t *job = arg;
@@ -600,6 +656,9 @@ static void init_task(void *arg)
     vTaskDelete(NULL);
 }
 
+// Order: mutex and queue, workers, core init (blocking, in hs_init), device ops, HTTPS error
+// events, SD insert events, reaper timer, then the listeners. Not safe to call twice
+// concurrently; a second call after success is a no-op.
 int http_sim_start(const http_sim_init_t *init)
 {
     if (s_started) return HS_OK;
@@ -654,6 +713,7 @@ bool http_sim_started(void)
     return s_started;
 }
 
+// Stops both listeners (workers and timers stay). s_started is left set.
 void http_sim_stop(void)
 {
     if (!s_started) return;

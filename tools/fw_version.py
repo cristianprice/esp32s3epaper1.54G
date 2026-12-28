@@ -16,6 +16,10 @@ import subprocess
 
 
 def update(project_dir):
+    """Write `git describe` to version.txt; on change, touch CMakeLists.txt to force a reconfigure.
+
+    Falls back to 'unknown' when git is missing or the folder is not a repository.
+    """
     try:
         ver = subprocess.run(["git", "describe", "--always", "--tags", "--dirty"], cwd=project_dir,
                              capture_output=True, text=True, check=True).stdout.strip()
@@ -33,6 +37,8 @@ def update(project_dir):
         print("firmware version: %s (was %s)" % (ver, old))
 
 
+# Under PlatformIO, Import and env exist (SCons globals); run as a plain script they do not and
+# the project root is taken from this file's location.
 try:
     Import("env")  # noqa: F821  (PlatformIO pre-script)
     update(env.subst("$PROJECT_DIR"))  # noqa: F821

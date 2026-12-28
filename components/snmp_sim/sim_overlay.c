@@ -1,4 +1,9 @@
-/* Overlay of live edits: a sorted array of (key, value | tombstone) in PSRAM. */
+/* Overlay of live edits: a sorted array of (key, value | tombstone) in PSRAM.
+ *
+ * No locking here: each dataset's overlay is protected by its dataset lock (snmp_sim.c). Only
+ * the global byte counter is shared between datasets, hence atomic. Every entry carries the
+ * overlay's sequence number at its last change, so a save can clear exactly the entries it
+ * wrote (sim_ov_clear(max_seq)) and keep edits made while it ran. */
 #include <stdatomic.h>
 #include <stddef.h>
 #include <string.h>
@@ -18,6 +23,7 @@ static size_t value_size(const snmp_sim_value_t *v)
     return offsetof(snmp_sim_value_t, v) + (v->len < 8 ? 8 : v->len);
 }
 
+/* Compact heap copy of a value (value_size bytes). NULL on out of memory. */
 snmp_sim_value_t *sim_value_dup(const snmp_sim_value_t *v)
 {
     snmp_sim_value_t *d = ssp_malloc(value_size(v));
@@ -25,6 +31,7 @@ snmp_sim_value_t *sim_value_dup(const snmp_sim_value_t *v)
     return d;
 }
 
+/* Upper estimate of what one more entry adds to sim_ov_bytes(), for the budget check. */
 size_t sim_ov_cost(size_t klen, const snmp_sim_value_t *val)
 {
     return klen + (val ? value_size(val) : 0) + 2 * sizeof(sim_ov_ent_t);   /* the array doubles */
@@ -47,6 +54,8 @@ static uint32_t lower(const sim_overlay_t *ov, const uint8_t *k, size_t kl)
     return lo;
 }
 
+/* Entry for key k: the existing one, or a new zeroed one inserted in order (array doubled when
+ * full, key copied). NULL on out of memory. */
 static sim_ov_ent_t *slot(sim_overlay_t *ov, const uint8_t *k, size_t kl)
 {
     uint32_t i = lower(ov, k, kl);
@@ -72,6 +81,7 @@ static sim_ov_ent_t *slot(sim_overlay_t *ov, const uint8_t *k, size_t kl)
     return e;
 }
 
+/* Sets (or replaces) the value of key; clears a tombstone. false on out of memory. */
 bool sim_ov_set(sim_overlay_t *ov, const uint8_t *key, size_t klen, const snmp_sim_value_t *val)
 {
     snmp_sim_value_t *d = sim_value_dup(val);
@@ -87,6 +97,7 @@ bool sim_ov_set(sim_overlay_t *ov, const uint8_t *key, size_t klen, const snmp_s
     return true;
 }
 
+/* Marks key deleted (tombstone), freeing any value. false on out of memory. */
 bool sim_ov_del(sim_overlay_t *ov, const uint8_t *key, size_t klen)
 {
     sim_ov_ent_t *e = slot(ov, key, klen);
@@ -99,6 +110,7 @@ bool sim_ov_del(sim_overlay_t *ov, const uint8_t *key, size_t klen)
     return true;
 }
 
+/* Exact match (value or tombstone), or NULL. */
 const sim_ov_ent_t *sim_ov_find(const sim_overlay_t *ov, const uint8_t *key, size_t klen)
 {
     uint32_t i = lower(ov, key, klen);
@@ -106,6 +118,7 @@ const sim_ov_ent_t *sim_ov_find(const sim_overlay_t *ov, const uint8_t *key, siz
     return NULL;
 }
 
+/* First entry with a key strictly greater than key (GETNEXT order), or NULL. */
 const sim_ov_ent_t *sim_ov_next(const sim_overlay_t *ov, const uint8_t *key, size_t klen)
 {
     uint32_t i = lower(ov, key, klen);
@@ -113,6 +126,8 @@ const sim_ov_ent_t *sim_ov_next(const sim_overlay_t *ov, const uint8_t *key, siz
     return i < ov->n ? &ov->e[i] : NULL;
 }
 
+/* Frees the entries with seq <= max_seq, keeping the order of the rest; the array itself is
+ * freed when nothing is left. */
 void sim_ov_clear(sim_overlay_t *ov, uint32_t max_seq)
 {
     uint32_t k = 0;
@@ -134,6 +149,7 @@ void sim_ov_clear(sim_overlay_t *ov, uint32_t max_seq)
     }
 }
 
+/* Deep copy (the save snapshot); counted in the global budget. On failure dst is empty. */
 bool sim_ov_copy(const sim_overlay_t *src, sim_overlay_t *dst)
 {
     memset(dst, 0, sizeof(*dst));

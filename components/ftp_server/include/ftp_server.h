@@ -55,11 +55,19 @@ typedef struct {
     uint32_t sessions_total, sessions_rejected;
 } ftp_status_t;
 
+// Threading: the getters may be called from any task and do not block (a short spinlock copy).
+// FTP runs in its own tasks (listener + one per session slot).
+//
 // Loads the settings and starts the listener when enabled.
+// Call once at boot, after nvs_flash_init(). ESP_ERR_NO_MEM if its tasks cannot be created.
 esp_err_t ftp_server_start(void);
+// Snapshot of the settings, open sessions and since-boot counters.
 void ftp_server_get_status(ftp_status_t *out);
+// Current settings.
 void ftp_server_get_config(ftp_config_t *out);
 // Validates, saves to NVS and applies. ESP_ERR_INVALID_ARG with a message in msg.
+// Otherwise ESP_OK, with msg "saved" or a note that the NVS save failed. Writes flash (NVS), so
+// do not call it from a task whose stack is in PSRAM.
 esp_err_t ftp_server_configure(const ftp_config_t *cfg, char *msg, size_t len);
 
 #ifdef __cplusplus

@@ -1,6 +1,12 @@
 // HTTPS identity with mbedTLS: profile tls/ pair check, device ECDSA P-256 self-signed
 // certificate (generated once, kept in the key/value store), fingerprint and validity.
 // Portable: builds against ESP-IDF's mbedTLS and a host build of the same mbedTLS sources.
+//
+// No shared state: every function works on caller-provided buffers. On the device it runs in
+// the one-shot hs_tls task (internal stack, 8 KB; see hs_server_idf.c), which also does the
+// key/value (NVS) writes. PEM buffers are hs_malloc'd (PSRAM on the device); key material is
+// zeroised before it is freed (hs_pem_pair_free). PEM lengths include the terminating NUL,
+// as mbedTLS's PEM parsers require.
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -18,17 +24,21 @@
 #include "psa/crypto.h"
 #endif
 
+// PEM_FILE_MAX: largest PEM file under tls/ accepted from the card. CERT_BUF / KEY_BUF: output buffers
+// for the generated ECDSA P-256 certificate and key (also the key/value read buffer).
 #define PEM_FILE_MAX   16384
 #define CERT_BUF       2048
 #define KEY_BUF        512
 #define VALID_YEARS    10
 #define TIME_MIN       1735689600   // 2025-01-01: earlier means the clock is not set
 
+// The HTTPS layer waits for a valid clock before generating a certificate (INTEGRATION.md 2).
 bool hs_time_valid(time_t now)
 {
     return now >= TIME_MIN;
 }
 
+// mbedTLS f_rng callback backed by the port's RNG (esp_random on the device).
 static int rng(void *ctx, unsigned char *out, size_t n)
 {
     (void)ctx;
@@ -36,6 +46,8 @@ static int rng(void *ctx, unsigned char *out, size_t n)
     return 0;
 }
 
+// PSA must be initialised before key operations when mbedTLS is built with PSA crypto;
+// psa_crypto_init() is idempotent.
 static void crypto_init(void)
 {
 #if defined(MBEDTLS_PSA_CRYPTO_C)
@@ -43,6 +55,7 @@ static void crypto_init(void)
 #endif
 }
 
+// Formats the message into err (if given) and returns code.
 static int fail(char *err, size_t n, int code, const char *fmt, ...) __attribute__((format(printf, 4, 5)));
 static int fail(char *err, size_t n, int code, const char *fmt, ...)
 {
@@ -55,6 +68,7 @@ static int fail(char *err, size_t n, int code, const char *fmt, ...)
     return code;
 }
 
+// Zeroises the key, frees both buffers and resets the struct (safe on an empty pair).
 void hs_pem_pair_free(hs_pem_pair_t *p)
 {
     if (p->key) mbedtls_platform_zeroize(p->key, p->key_len);
@@ -74,16 +88,21 @@ static int64_t days_from_civil(int y, int m, int d)
     return era * 146097 + doe - 719468;
 }
 
+// X.509 time (UTC) -> seconds since the epoch, without relying on timegm().
 static int64_t x509_epoch(const mbedtls_x509_time *t)
 {
     return days_from_civil(t->year, t->mon, t->day) * 86400 + t->hour * 3600 + t->min * 60 + t->sec;
 }
 
+// ISO 8601 UTC, "2026-12-21T10:00:00Z".
 static void fmt_time(const mbedtls_x509_time *t, char *out, size_t n)
 {
     snprintf(out, n, "%04d-%02d-%02dT%02d:%02d:%02dZ", t->year, t->mon, t->day, t->hour, t->min, t->sec);
 }
 
+// Fills fingerprint (SHA-256 of the DER certificate, colon-separated hex as browsers show it),
+// validity, subject DN and the DNS / IPv4 SANs (others are skipped; the list is cut when the
+// buffer is full).
 static void fill_info(const mbedtls_x509_crt *crt, hs_tls_info_t *info)
 {
     unsigned char hash[32];
@@ -111,6 +130,9 @@ static void fill_info(const mbedtls_x509_crt *crt, hs_tls_info_t *info)
     }
 }
 
+// Parses the PEM certificate and unencrypted key, checks the key matches the certificate's
+// public key, and rejects an expired certificate (only when the clock is valid). info is
+// filled also for an expired certificate. Returns HS_OK or HS_ERR_INVALID with the reason.
 int hs_tls_check_pair(const hs_pem_pair_t *p, hs_tls_info_t *info, char *err, size_t n)
 {
     crypto_init();
@@ -141,6 +163,12 @@ int hs_tls_check_pair(const hs_pem_pair_t *p, hs_tls_info_t *info, char *err, si
     return e;
 }
 
+// Self-signed X.509 v3: CN=<first DNS name>, O=SimStation; random positive 128-bit serial
+// (RFC 5280 section 4.1.2.2: positive, at most 20 octets); basicConstraints CA=false;
+// keyUsage digitalSignature and extKeyUsage serverAuth (what an ECDHE-ECDSA TLS server key
+// needs); SANs: up to 4 DNS names and the IPv4 address. notBefore is now - 1 h to tolerate
+// small client clock skew. The chain of mbedTLS calls counts `step` so a failure message says
+// which call failed.
 int hs_tls_generate(const char *const *dns, const uint8_t *ip, time_t now, hs_pem_pair_t *out, char *err, size_t n)
 {
     memset(out, 0, sizeof(*out));
@@ -230,6 +258,8 @@ int hs_tls_generate(const char *const *dns, const uint8_t *ip, time_t now, hs_pe
     return HS_OK;
 }
 
+// Reads a PEM file from the card (1..PEM_FILE_MAX bytes) as a NUL-terminated buffer; *len
+// includes the NUL.
 static int read_pem(const char *vpath, char **out, size_t *len)
 {
     hs_file_t *f;
@@ -255,6 +285,8 @@ static int read_pem(const char *vpath, char **out, size_t *len)
     return HS_OK;
 }
 
+// Reads a PEM stored in the key/value store (stored with its NUL; anything else is treated
+// as not found).
 static int kv_get_pem(const char *key, char **out, size_t *len)
 {
     char *buf = hs_malloc(CERT_BUF);
@@ -266,6 +298,10 @@ static int kv_get_pem(const char *key, char **out, size_t *len)
     return HS_OK;
 }
 
+// The device certificate: the stored pair if present, valid and not expired (unless
+// regenerate), else a new one for <hostname>, <hostname>.local and the current IPv4 address
+// (if any), saved to the key/value store. A failed save only means a new certificate (and
+// fingerprint) after the next reboot.
 static int device_identity(bool regenerate, hs_pem_pair_t *out, hs_tls_info_t *info, char *err, size_t n)
 {
     char why[160];
@@ -291,6 +327,9 @@ static int device_identity(bool regenerate, hs_pem_pair_t *out, hs_tls_info_t *i
     return hs_tls_check_pair(out, info, err, n);
 }
 
+// Profile pair first: if either tls/cert.pem or tls/key.pem exists, both must be readable and
+// match; otherwise the reason is recorded in info->error and the device certificate is used.
+// regenerate with a valid profile pair still renews the stored device certificate.
 int hs_tls_identity(const char *profile_base, bool regenerate, hs_pem_pair_t *out, hs_tls_info_t *info,
                     char *err, size_t n)
 {

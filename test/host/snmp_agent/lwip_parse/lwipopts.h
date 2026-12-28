@@ -4,6 +4,7 @@
  * happens before authentication. */
 #pragma once
 
+/* bare raw-API build: no OS, sockets, TCP or IPv6; heap and pools on malloc (so ASan sees them) */
 #define NO_SYS                       1
 #define LWIP_NETCONN                 0
 #define LWIP_SOCKET                  0

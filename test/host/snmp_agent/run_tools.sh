@@ -8,6 +8,7 @@
 #   apt download snmptrapd libnetsnmptrapd40t64 && for f in *.deb; do dpkg -x $f x; done
 #   SNMPTRAPD=$PWD/x/usr/sbin/snmptrapd LD_LIBRARY_PATH=$PWD/x/usr/lib/x86_64-linux-gnu ./run_tools.sh
 # On the dev host it is unpacked in ~/epd_tools/snmp/sa/x.
+# Exit status: 0 all cases passed, 1 a case failed, 2 trap_cli not built, 77 skipped (no snmptrapd).
 set -u
 OUT=${OUT:-/tmp/snmp_agent_host}
 CLI=$OUT/trap_cli

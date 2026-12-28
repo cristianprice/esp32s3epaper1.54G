@@ -1,5 +1,9 @@
 /* Block cache over dataset files: fixed-size blocks in PSRAM, LRU replacement, keyed by
- * (index generation id, block number) so a rebuilt index never sees blocks of an older one. */
+ * (index generation id, block number) so a rebuilt index never sees blocks of an older one.
+ *
+ * One mutex (c->lock) protects everything, including the open FILE handles of the indexes
+ * (sim_index_t.f / fbuf are only touched under it); it is held across the fread of a miss.
+ * Blocks are found by a linear scan: the cache is small (default 256 KB / 4 KB = 64 blocks). */
 #include <string.h>
 #include <sys/stat.h>
 #include "sim_internal.h"
@@ -11,6 +15,7 @@ typedef struct {
     uint32_t len;      /* valid bytes (short at end of file) */
 } blk_t;
 
+/* Upper bound for max_files (snmp_sim_config_t.max_open_files). */
 #define MAX_HANDLES 16
 
 struct sim_cache {
@@ -25,6 +30,7 @@ struct sim_cache {
     uint32_t hits, misses;
 };
 
+/* At least 4 blocks of at least 512 bytes. NULL on out of memory. */
 sim_cache_t *sim_cache_create(size_t size, size_t block, uint32_t max_files)
 {
     if (block < 512) block = 512;
@@ -65,6 +71,7 @@ FILE *sim_fopen_rb(const char *path, char **buf)
     return f;
 }
 
+/* Closes open[i] (frees its PSRAM stdio buffer) and removes it from the LRU list. Lock held. */
 static void close_slot(sim_cache_t *c, uint32_t i)
 {
     sim_index_t *ix = c->open[i];
@@ -103,6 +110,8 @@ static FILE *file_of(sim_cache_t *c, sim_index_t *ix)
     return f;
 }
 
+/* Block blkno of the index's file: a hit, or read into the LRU (or an empty) slot. NULL on
+ * I/O error or when the file cannot be (re)opened or no longer matches. Lock held. */
 static blk_t *get_block(sim_cache_t *c, sim_index_t *ix, uint32_t blkno, uint8_t **data)
 {
     uint32_t file_id = ix->id;
@@ -158,6 +167,7 @@ size_t sim_cache_read(sim_cache_t *c, sim_index_t *ix, uint32_t off, uint8_t *ds
     return total;
 }
 
+/* Called before an index is freed (idx_destroy in snmp_sim.c). */
 void sim_cache_drop(sim_cache_t *c, sim_index_t *ix)
 {
     ssp_mutex_lock(c->lock, UINT32_MAX);
