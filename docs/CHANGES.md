@@ -295,3 +295,17 @@ replaced the per-phase one (phase 13).
   "not available on this board" text; ENTITY-MIB rows per board; `ssAudioState`
   `notAvailable(6)`. E-paper env: same sdkconfig (only the partition-file path changed),
   0 warnings.
+- **Phase 14.2: GEEK verification and budgets**: http_sim frees the PEM pair when the TLS
+  identity fails (PSRAM leak on every 5 s HTTPS retry; host test added). GEEK PSRAM budgets
+  after a 97 KB low with a 12 MP JPEG:
+  - JPEG input 384 KB and 8 MP, decoded to RGB565.
+  - The preview frame exists only while a preview is encoded.
+  - MCP requests 256 KB, `sd_read` 64 KB per call.
+  - SNMP-sim index 384 KB, cache 64 KB, overlays 128 KB.
+  - Worst case measured: 584 KB of PSRAM free.
+
+  Device tests are board-aware (`soak.py` reads `board.features`; SNMP 02/03/09), and the GEEK
+  scripts are in `test/device/geek/`. On the GEEK: SNMP 01-04 and 13 pass, core checks 12/12,
+  the TF card passes (50 MB REST/FTP with sha256, MCP chunked, remount), images, HTTP(S) and a
+  10-minute soak pass. The TIME_WAIT fix is verified on the GEEK (a reused port connects after
+  4-6 s, 127 s before).
