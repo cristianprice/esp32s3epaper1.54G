@@ -1,3 +1,14 @@
+// esp_http_server wrapper for port 8080; see http_server.h for the usage rules.
+//
+// Tasks: handlers run in the httpd task, one at a time; http_run_async() hands long requests to
+// HTTP_ASYNC_WORKERS worker tasks ("http_io0", ...) whose stacks are in PSRAM.
+//
+// Locking: s_mtx (created on first use) serialises route registration and server start
+// (s_pending, s_routes, s_route_count, s_server). The Connection: close flags s_req_close and
+// s_req_async are only touched in the httpd task.
+//
+// Memory: the route tables are static .bss in PSRAM (EXT_RAM_BSS_ATTR); request bodies, query
+// strings and cJSON trees are allocated PSRAM first.
 #include "http_server.h"
 
 #include <ctype.h>
@@ -20,7 +31,7 @@
 
 static const char *TAG = "http";
 
-#define RECV_TIMEOUT_RETRIES 5
+#define RECV_TIMEOUT_RETRIES 5   // httpd_req_recv timeouts (10 s each) tolerated per body, in total
 // Whole-body deadline (slow-drip clients): BODY_TIME_BASE_S plus 1 s per BODY_MIN_RATE bytes.
 #define BODY_TIME_BASE_S     30
 #define BODY_MIN_RATE        2048
@@ -35,6 +46,7 @@ static bool s_json_hooks;
 
 // ---- memory ----
 
+// PSRAM first, any internal memory as the fallback.
 void *http_psram_alloc(size_t size)
 {
     return heap_caps_malloc_prefer(size, 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_DEFAULT);
@@ -56,6 +68,7 @@ void http_server_json_init(void)
 
 // ---- registration ----
 
+// Registration mutex, created on first use.
 static void lock(void)
 {
     if (s_mtx == NULL) {
@@ -78,6 +91,8 @@ EXT_RAM_BSS_ATTR static httpd_uri_t s_routes[HTTP_SERVER_MAX_ROUTES];  // origin
 static bool s_req_close;     // the request being handled asked for Connection: close
 static bool s_req_async;     // its handler passed it to an async worker
 
+// True if the Connection header lists the "close" option. The header is a comma-separated
+// list of case-insensitive options (RFC 9110 section 7.6.1).
 static bool wants_close(httpd_req_t *req)
 {
     char v[24];
@@ -92,6 +107,10 @@ static bool wants_close(httpd_req_t *req)
     return false;
 }
 
+// Handler installed for every non-WebSocket route. req->user_ctx points at the original route in
+// s_routes; its own user_ctx is restored before its handler runs. After a "close" request the
+// connection is closed once the response is out (RFC 9112 section 9.6), unless the handler went
+// async (then the worker closes it) or failed (httpd closes it anyway).
 static esp_err_t dispatch(httpd_req_t *req)
 {
     const httpd_uri_t *r = req->user_ctx;
@@ -109,6 +128,8 @@ static esp_err_t dispatch(httpd_req_t *req)
     return err;
 }
 
+// Registers one route with httpd, wrapped in dispatch() unless it is a WebSocket route.
+// Caller holds s_mtx and the server is running.
 static esp_err_t install(const httpd_uri_t *route)
 {
     if (s_route_count >= HTTP_SERVER_MAX_ROUTES) {
@@ -161,12 +182,14 @@ httpd_handle_t http_server_handle(void)
 
 // ---- responses ----
 
+// CORS open to any origin and no caching, on every JSON response.
 static void common_headers(httpd_req_t *req)
 {
     httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
 }
 
+// When the JSON cannot be printed (out of memory) a fixed 500 body is sent instead.
 esp_err_t http_send_json(httpd_req_t *req, const char *status, cJSON *obj)
 {
     char *text = obj ? cJSON_PrintUnformatted(obj) : NULL;
@@ -209,6 +232,8 @@ esp_err_t http_send_ok(httpd_req_t *req, const char *msg)
 
 // ---- requests ----
 
+// Returns ESP_ERR_INVALID_SIZE (413 sent), ESP_ERR_NO_MEM (503 sent) or ESP_FAIL (receive
+// failed or too slow, nothing sent; the handler returns ESP_FAIL so httpd closes the socket).
 esp_err_t http_recv_body(httpd_req_t *req, size_t max, char **out, size_t *len)
 {
     *out = NULL;
@@ -251,6 +276,7 @@ esp_err_t http_recv_body(httpd_req_t *req, size_t max, char **out, size_t *len)
     return ESP_OK;
 }
 
+// The depth pre-scan runs before cJSON, which recurses once per nesting level (json_depth.h).
 cJSON *http_recv_json(httpd_req_t *req)
 {
     if (req->content_len == 0) {
@@ -276,6 +302,7 @@ cJSON *http_recv_json(httpd_req_t *req)
     return o;
 }
 
+// In-place form decoding: '+' becomes a space and %XX a byte; a malformed % sequence is kept.
 static void url_decode(char *s)
 {
     char *w = s;
@@ -293,6 +320,8 @@ static void url_decode(char *s)
     *w = '\0';
 }
 
+// The query string is copied to a temporary PSRAM buffer. false also when the value does not
+// fit in buf or memory is short.
 bool http_query_str(httpd_req_t *req, const char *key, char *buf, size_t len)
 {
     const size_t qlen = httpd_req_get_url_query_len(req);
@@ -312,6 +341,7 @@ bool http_query_str(httpd_req_t *req, const char *key, char *buf, size_t len)
     return found;
 }
 
+// The whole value must be a base-10 integer; *out is untouched otherwise.
 bool http_query_int(httpd_req_t *req, const char *key, long *out)
 {
     char buf[24];
@@ -329,6 +359,7 @@ bool http_query_int(httpd_req_t *req, const char *key, long *out)
 
 // ---- async workers ----
 
+// One request handed to a worker; req is the copy made by httpd_req_async_handler_begin().
 typedef struct {
     httpd_req_t *req;
     http_async_fn_t fn;
@@ -338,6 +369,8 @@ typedef struct {
 static QueueHandle_t s_async_q;
 static SemaphoreHandle_t s_async_free;   // counts idle workers
 
+// Worker loop: runs a job, closes the session after an error or a Connection: close request,
+// completes the async request (httpd may then reuse the socket) and marks itself idle.
 static void async_worker(void *arg)
 {
     (void)arg;
@@ -355,6 +388,7 @@ static void async_worker(void *arg)
     }
 }
 
+// Job queue, counting semaphore of idle workers and the worker tasks (priority 5).
 static esp_err_t async_init(void)
 {
     s_async_q = xQueueCreate(HTTP_ASYNC_WORKERS, sizeof(async_job_t));
@@ -379,6 +413,8 @@ int http_async_busy(void)
     return s_async_free ? HTTP_ASYNC_WORKERS - (int)uxSemaphoreGetCount(s_async_free) : 0;
 }
 
+// Called from a handler in the httpd task (it reads s_req_close). Taking s_async_free without
+// waiting reserves an idle worker before the request is detached from httpd.
 esp_err_t http_try_async(httpd_req_t *req, http_async_fn_t fn)
 {
     if (s_async_q == NULL || xSemaphoreTake(s_async_free, 0) != pdTRUE) {
@@ -432,6 +468,8 @@ esp_err_t http_send_raw(httpd_req_t *req, const char *buf, size_t len)
 
 // ---- server ----
 
+// 404 handler for unmatched URIs. It does not go through dispatch(), so it handles
+// Connection: close itself.
 static esp_err_t not_found(httpd_req_t *req, httpd_err_code_t code)
 {
     (void)code;
@@ -446,6 +484,9 @@ static esp_err_t not_found(httpd_req_t *req, httpd_err_code_t code)
     return err;
 }
 
+// Starts the async workers and httpd, then installs the routes queued so far. Idempotent.
+// lru_purge_enable lets httpd close the least recently used connection when all
+// HTTP_MAX_SOCKETS are in use; recv_wait_timeout is per httpd_req_recv call.
 esp_err_t http_server_start(void)
 {
     http_server_json_init();

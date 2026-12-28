@@ -1,3 +1,6 @@
+// JSON nesting-depth pre-scan; see json_depth.h. One pass over the text that only tracks whether
+// it is inside a string literal (a backslash escapes the next character, RFC 8259 section 7), so
+// brackets inside strings are not counted. A closing bracket without an opener is ignored.
 #include "json_depth.h"
 
 bool json_too_deep(const char *text, size_t len, int max)
