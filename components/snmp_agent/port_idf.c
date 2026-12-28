@@ -1,5 +1,15 @@
 /* ESP-IDF implementation of sa_port.h: FreeRTOS mutexes, NVS (namespace "snmp"), mbedTLS,
- * esp_timer, PSRAM allocations, and the board services sampled by the 1 s poll. */
+ * esp_timer, PSRAM allocations, and the board services sampled by the 1 s poll.
+ *
+ * Callers: the snmp_agent task (requests, poll), the snmp_trap worker, and API callers (httpd,
+ * MCP, app_main). The four locks are recursive mutexes created on first use. NVS writes
+ * (sa_kv_set/erase) only happen from API callers with internal stacks, never from the agent's
+ * PSRAM-stack tasks. Big buffers and hash contexts go to PSRAM (sa_malloc_big).
+ *
+ * Per board: nothing here is board-specific at compile time. On the ESP32-S3-GEEK there is no
+ * SHTC3 sample and sys_info reports USB power without a battery voltage; the agent samples them
+ * anyway, but the entity rows that would show them do not exist on that board
+ * (sa_mib_entity.c). */
 #include <arpa/inet.h>
 #include <string.h>
 #include "display_svc.h"
@@ -46,6 +56,7 @@
 static SemaphoreHandle_t s_lock, s_req, s_trap, s_save;
 static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
 
+/* Lazy creation, safe against two tasks racing on first use: the loser deletes its mutex. */
 static SemaphoreHandle_t get_mutex(SemaphoreHandle_t *m)
 {
     if (!*m) {
@@ -73,7 +84,7 @@ void sa_save_lock(void) { xSemaphoreTakeRecursive(get_mutex(&s_save), portMAX_DE
 void sa_save_unlock(void) { xSemaphoreGiveRecursive(s_save); }
 
 int64_t sa_now_us(void) { return esp_timer_get_time(); }
-/* same base as lwIP's sysUpTime (sys_now() / 10) */
+/* same base as lwIP's sysUpTime (sys_now() / 10); wraps after about 497 days like TimeTicks */
 uint32_t sa_uptime_cs(void) { return (uint32_t)(esp_timer_get_time() / 10000); }
 void sa_sleep_ms(uint32_t ms) { vTaskDelay(pdMS_TO_TICKS(ms) ? pdMS_TO_TICKS(ms) : 1); }
 uint32_t sa_random32(void) { return esp_random(); }
@@ -101,6 +112,7 @@ bool sa_worker_start(void (*fn)(void *), void *arg)
 #endif
 }
 
+/* PSRAM first; falls back to internal RAM when PSRAM is exhausted (audit M13, left open). */
 void *sa_malloc_big(size_t n)
 {
     void *p = heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -117,6 +129,7 @@ void sa_free(void *p) { free(p); }
 
 /* ------------------------------------------------------------------ NVS */
 
+/* Reads the size first, so a stored blob larger than buf is refused instead of truncated. */
 bool sa_kv_get(const char *key, void *buf, size_t *len)
 {
     nvs_handle_t h;
@@ -215,6 +228,8 @@ bool sa_hmac(int alg, const uint8_t *key, size_t key_len, const uint8_t *msg, si
     return true;
 }
 
+/* One-shot encrypt with a fresh context: DES-CBC (RFC 3414 8.1, no padding: the caller pads to
+ * 8 bytes) or AES-128-CFB (RFC 3826). false unless exactly len bytes came out. */
 static bool cipher(mbedtls_cipher_type_t type, const uint8_t *key, int key_bits, const uint8_t *iv, size_t iv_len,
                    const uint8_t *in, uint8_t *out, size_t len)
 {
@@ -246,6 +261,7 @@ bool sa_aes128_cfb_encrypt(const uint8_t key[16], const uint8_t iv[16], const ui
 
 /* ------------------------------------------------------------------ board identity */
 
+/* Board identity for sysDescr, entPhysicalTable and the automatic engine ID (STA MAC). */
 void sa_port_board(sa_board_t *out)
 {
     memset(out, 0, sizeof(*out));
@@ -278,6 +294,7 @@ static bool s_hooked;
 
 NETIF_DECLARE_EXT_CALLBACK(s_netif_cb)
 
+/* 0 = station netif, 1 = soft-AP netif, -1 = another netif (loopback) or NULL. */
 static int which(const struct netif *n)
 {
     for (int i = 0; i < 2; i++) {
@@ -313,6 +330,8 @@ static void sample(const struct netif *n, uint32_t gen, sa_netif_sample_t *s)
     s->ctr[SA_C_OUTERR] = c->ifouterrors;
 }
 
+/* Generation of a netif instance: the add counter plus lwIP's netif number, so a re-created
+ * netif never looks like the old one to sa_ifctr_update (counter restart from 0). */
 static uint32_t gen_of(int i, const struct netif *n)
 {
     return s_gen[i] << 8 | n->num;
@@ -409,6 +428,8 @@ static void wrap_netif(int i, struct netif *n)
     n->linkoutput = count_linkoutput;
 }
 
+/* lwIP netif extended callback (tcpip thread): keeps the last counters of a netif that is
+ * removed (mode switch), and wraps a newly added one. */
 static void netif_cb(struct netif *netif, netif_nsc_reason_t reason, const netif_ext_callback_args_t *args)
 {
     (void)args;
@@ -440,6 +461,9 @@ static bool in_list(const struct netif *n)
     return false;
 }
 
+/* Runs in the tcpip thread (tcpip_api_call): registers the netif callback once, (re)wraps the
+ * Wi-Fi netifs and samples their counters. A netif pointer from esp_netif is only used while it
+ * is in lwIP's list. */
 static err_t poll_fn(struct tcpip_api_call_data *call)
 {
     poll_call_t *pc = (poll_call_t *)call;
@@ -459,6 +483,7 @@ static err_t poll_fn(struct tcpip_api_call_data *call)
     return ERR_OK;
 }
 
+/* Blocks until the tcpip thread ran poll_fn; must be called without sa_lock held. */
 void sa_port_netif_poll(sa_netif_sample_t out[2], sa_netif_sample_t final[2])
 {
     poll_call_t pc;
@@ -473,6 +498,7 @@ void sa_port_netif_poll(sa_netif_sample_t out[2], sa_netif_sample_t final[2])
 
 /* ------------------------------------------------------------------ services */
 
+/* Negotiated PHY of the station link, for ifSpeed / ifHighSpeed. */
 static sa_phy_t sta_phy(void)
 {
     wifi_phy_mode_t m;
@@ -602,6 +628,7 @@ void sa_port_mem(sa_mem_t *out)
     out->psram_total = (uint32_t)heap_caps_get_total_size(MALLOC_CAP_SPIRAM);
 }
 
+/* Trap receivers: dotted IPv4 first, then a blocking DNS / mDNS lookup (trap path only). */
 bool sa_port_resolve(const char *host, uint32_t *ip)
 {
     struct in_addr a;

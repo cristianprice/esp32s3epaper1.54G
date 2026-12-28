@@ -1,6 +1,10 @@
 /* The 1 s poll: samples the services and the netif counters (no lock held while sampling,
  * because the port may wait for the tcpip thread), then updates the MIB state under the lock.
- * MIB callbacks only ever read this state. */
+ * MIB callbacks only ever read this state.
+ *
+ * Runs in the snmp_agent task (PSRAM stack) once a second, and once from snmp_agent_start() in
+ * app_main. Service getters are read the same way on every board; on boards without a sensor
+ * or battery the matching entity rows do not exist, so those values are never shown. */
 #include <string.h>
 #include "sa_internal.h"
 
@@ -9,6 +13,7 @@ static volatile uint32_t s_sd_event_cs;
 static const snmp_agent_app_hooks_t *s_hooks;
 static uint32_t s_tick;
 
+/* Stores the pointer only: hooks must stay valid (normally a static const table). */
 void snmp_agent_set_app_hooks(const snmp_agent_app_hooks_t *hooks)
 {
     sa_lock();
@@ -16,6 +21,8 @@ void snmp_agent_set_app_hooks(const snmp_agent_app_hooks_t *hooks)
     sa_unlock();
 }
 
+/* sd_service listener: only flags the event and its time for the next poll, which
+ * then moves entLastChangeTime even if the card was removed and re-inserted in between. */
 void sa_poll_sd_event(bool inserted)
 {
     (void)inserted;
@@ -45,6 +52,7 @@ void sa_poll_once(void)
     sa_port_display(&disp);
     sa_port_mem(&mem);
 
+    /* the hooks are called without sa_lock: they may take other components' locks */
     sa_lock();
     const snmp_agent_app_hooks_t *hooks = s_hooks;
     sa_unlock();

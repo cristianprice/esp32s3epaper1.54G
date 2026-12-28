@@ -1,7 +1,15 @@
 /* Traps and informs on request (PLAN 12), ported from esp32SnmpEmulator trap_sender.c onto the
  * portable BER encoder and USM primitives: v2c Trap/Inform, v3 Trap (this agent is the
  * authoritative engine) and v3 Inform (engine discovery per receiver, cached engine ID).
- * Nothing is stored: each call names its receivers. BSD sockets (lwIP on the device). */
+ * Nothing is stored: each call names its receivers. BSD sockets (lwIP on the device).
+ *
+ * Tasks: REST and MCP run it as jobs in the "snmp_trap" worker (sa_json.c, PSRAM stack);
+ * host tools call snmp_agent_send_trap directly, possibly in parallel. Locks: sa_trap_lock for
+ * the engine cache and the pacing bucket (short), sa_lock for agent state and counters,
+ * sa_req_lock per real-agent read (snmp_agent_read_oid). Memory: message, PDU and receive
+ * buffers (3 x 1472 B) and varbind arrays are PSRAM; the worker keeps its socket and buffers.
+ * Known limit (docs, review L1): inform acknowledgements and reports are matched by request or
+ * message ID only, not authenticated. Same on every board. */
 #include <ctype.h>
 #include <errno.h>
 #include <stdio.h>
@@ -20,8 +28,8 @@
 #include <unistd.h>
 #endif
 
-#define MSG_MAX       1472
-#define ENGINE_CACHE  4
+#define MSG_MAX       1472   /* one UDP datagram in a 1500-byte MTU */
+#define ENGINE_CACHE  4      /* receivers whose discovered engine (v3 informs) is remembered */
 
 typedef struct {
     sa_oid_t oid;
@@ -65,12 +73,14 @@ static const struct {
     const char *name;
     uint32_t last;
 } STD[] = { { "coldStart", 1 }, { "warmStart", 2 }, { "linkDown", 3 }, { "linkUp", 4 }, { "authenticationFailure", 5 } };
+/* snmpTraps (RFC 3418): the standard traps are snmpTraps.1 .. .5 */
 static const uint32_t SNMP_TRAPS[] = { 1, 3, 6, 1, 6, 3, 1, 1, 5 };
 static const uint32_t SYSUPTIME0[] = { 1, 3, 6, 1, 2, 1, 1, 3, 0 };
 static const uint32_t TRAPOID0[] = { 1, 3, 6, 1, 6, 3, 1, 1, 4, 1, 0 };
 
 /* ------------------------------------------------------------------ dataset resolver */
 
+/* Also bumps cfg_version, so the lwIP glue re-applies its configuration on the next packet. */
 void snmp_agent_set_dataset_resolver(const snmp_agent_dataset_ops_t *ops)
 {
     sa_lock();
@@ -105,6 +115,8 @@ static bool ieq(const char *a, const char *b)
     return !*a && !*b;
 }
 
+/* net-snmp style type letters (snmptrap) or full names; 0x104 is a private code for hex input
+ * (encoded as OCTET STRING); 0 = unknown. */
 static int type_from_name(const char *t)
 {
     if (!strcmp(t, "i") || ieq(t, "integer") || ieq(t, "integer32") || ieq(t, "int")) return ASN_INTEGER;
@@ -120,6 +132,7 @@ static int type_from_name(const char *t)
     return 0;
 }
 
+/* Whole decimal string: signed fits Integer32, unsigned at most max (no minus sign). */
 static bool parse_num(const char *s, bool sign, uint64_t max, int64_t *out)
 {
     char *end;
@@ -146,6 +159,7 @@ static bool parse_num(const char *s, bool sign, uint64_t max, int64_t *out)
     return true;
 }
 
+/* A literal varbind value from its type and text, in lwIP's raw value layout. */
 static bool literal(const char *type, const char *text, sa_val_t *v)
 {
     int t = type_from_name(type);
@@ -251,6 +265,8 @@ static void put_val(sa_ber_w_t *w, const sa_val_t *v)
     }
 }
 
+/* RFC 3416 4.2.6: the first two varbinds of a v2 Trap or Inform are sysUpTime.0 and
+ * snmpTrapOID.0, then the request's varbinds. */
 static void put_varbinds(sa_ber_w_t *w, const trap_t *t)
 {
     sa_oid_t o;
@@ -292,6 +308,7 @@ static void put_pdu(sa_ber_w_t *w, uint8_t tag, int32_t reqid, const trap_t *t)
     sa_ber_seq_end(w, m);
 }
 
+/* Community-based v2c message (version field 1); 0 when it does not fit cap. */
 static size_t build_v2c(uint8_t *buf, size_t cap, const char *community, const trap_t *t, bool inform, int32_t reqid)
 {
     sa_ber_w_t w;
@@ -304,7 +321,11 @@ static size_t build_v2c(uint8_t *buf, size_t cap, const char *community, const t
     return w.overflow ? 0 : w.pos;
 }
 
-/* SNMPv3 message around an encoded PDU. Keys are unused for noAuthNoPriv. */
+/* SNMPv3 message around an encoded PDU. Keys are unused for noAuthNoPriv.
+ * RFC 3412 msgGlobalData + RFC 3414 USM security parameters. The scoped PDU is encrypted
+ * first (privacy), then msgAuthenticationParameters is sent as 12 zero bytes and the HMAC
+ * over the whole finished message is written into that place (RFC 3414 6.3.1). The scratch
+ * buffers are PSRAM, freed before return. 0 on overflow or a crypto failure. */
 static size_t build_v3(uint8_t *buf, size_t cap, int32_t msgid, bool reportable, const uint8_t *eid, uint8_t elen,
                        uint32_t boots, uint32_t etime, const char *user, int auth, int priv, const uint8_t *akey,
                        const uint8_t *pkey, const uint8_t *pdu, size_t pdu_len)
@@ -389,6 +410,7 @@ typedef struct {
     sa_oid_t first_oid;
 } reply_t;
 
+/* PDU tag, request ID and the first varbind OID (a report names its usmStats counter there). */
 static bool parse_pdu(sa_ber_r_t *r, reply_t *out)
 {
     uint8_t tag;
@@ -407,6 +429,8 @@ static bool parse_pdu(sa_ber_r_t *r, reply_t *out)
     return true;
 }
 
+/* Just enough of a reply to match it: v2c Response (request ID), or v3 header fields, the
+ * authoritative engine ID, boots and time, and for plain-text v3 the PDU. */
 static bool parse_reply(const uint8_t *buf, size_t len, int *version, reply_t *out)
 {
     memset(out, 0, sizeof(*out));
@@ -452,6 +476,7 @@ static bool parse_reply(const uint8_t *buf, size_t len, int *version, reply_t *o
     return parse_pdu(&sc, out);
 }
 
+/* Name of the usmStats counter (1.3.6.1.6.3.15.1.1.<n>.0, RFC 3414) a report carries. */
 static const char *report_name(const sa_oid_t *o)
 {
     static const char *names[] = { "report", "unsupportedSecLevel", "notInTimeWindow", "unknownUserName",
@@ -485,6 +510,7 @@ static void rate_pace(void)
     }
 }
 
+/* One datagram; a successful send counts in snmpOutTraps. */
 static bool send_to(int sock, uint32_t ip, uint16_t port, const uint8_t *buf, size_t len)
 {
     struct sockaddr_in to;
@@ -620,11 +646,15 @@ static void engine_store(uint32_t ip, uint16_t port, const reply_t *r, engine_t 
     sa_trap_unlock();
 }
 
+/* The receiver's snmpEngineTime now, extrapolated from when its engine was learned. */
 static uint32_t engine_time_now(const engine_t *e)
 {
     return e->etime + (uint32_t)((sa_now_us() - e->at_us) / 1000000);
 }
 
+/* v3 credentials of a receiver: an agent user's stored keys (traps only), or inline names and
+ * passwords (auth defaults to sha, priv to aes when a priv_pass is given). An explicit level
+ * may lower the security level, never raise it. */
 static bool get_cred(const snmp_agent_trap_receiver_t *rc, cred_t *c, char *err, size_t n)
 {
     memset(c, 0, sizeof(*c));
@@ -707,6 +737,9 @@ static void time_limit_error(snmp_agent_trap_result_t *res)
     snprintf(res->error, sizeof(res->error), "call time limit (%d s) reached", sa_trap_call_max_ms / 1000);
 }
 
+/* One receiver: resolve, then v2c, or v3 with this agent as the authoritative engine (trap) or
+ * the receiver's engine, discovered and cached (inform). Informs retry `retries` times with
+ * timeout_ms each; nothing waits past `limit`. buf, pdu and rx are MSG_MAX each. */
 static void send_one(int sock, const snmp_agent_trap_receiver_t *rc, const trap_t *t, int timeout_ms, int retries,
                      int64_t limit, uint8_t *buf, uint8_t *pdu, uint8_t *rx, snmp_agent_trap_result_t *res)
 {
@@ -806,6 +839,7 @@ static void send_one(int sock, const snmp_agent_trap_receiver_t *rc, const trap_
     }
     sa_hex(eid, elen, res->engine_id);
 
+    /* inline passwords: localize to the engine ID in use (key cache in sa_usm.c) */
     if (!c.stored_keys || rc->inform) {
         if (!sa_usm_localize(c.auth, c.apass, strlen(c.apass), eid, elen, c.akey) ||
             (c.priv && !sa_usm_localize(c.auth, c.ppass, strlen(c.ppass), eid, elen, c.pkey))) {
@@ -899,6 +933,7 @@ static void send_one(int sock, const snmp_agent_trap_receiver_t *rc, const trap_
 
 /* ------------------------------------------------------------------ request parsing */
 
+/* Standard trap names map to snmpTraps.<n> (RFC 3418); anything else via sa_ref_parse. */
 bool sa_trap_oid_parse(const char *s, sa_oid_t *o)
 {
     for (size_t i = 0; i < SA_ARRAY_LEN(STD); i++) {
@@ -911,6 +946,7 @@ bool sa_trap_oid_parse(const char *s, sa_oid_t *o)
     return sa_ref_parse(s, o) && o->len >= 2;
 }
 
+/* Live value of a varbind: the real agent, or a simulated dataset through the resolver. */
 static bool read_live(const char *dataset, const sa_oid_t *oid, sa_val_t *v)
 {
     if (!dataset || !dataset[0]) {
@@ -926,6 +962,8 @@ static bool read_live(const char *dataset, const sa_oid_t *oid, sa_val_t *v)
     return ops->get(dataset, oid->v, oid->len, v, ops->ctx) == SNMP_AGENT_DS_OK;
 }
 
+/* Resolves the notification OID and every varbind (literal or live); the uptime is taken once,
+ * so every receiver gets the same sysUpTime.0. t->vb (PSRAM) is freed by the caller. */
 static bool build_trap(const snmp_agent_trap_t *req, trap_t *t, char *err, size_t n)
 {
     if (!sa_trap_oid_parse(req->trap_oid, &t->trap_oid)) {
@@ -1055,6 +1093,7 @@ int sa_trap_socket_open(void)
     return sock;
 }
 
+/* At most 64 datagrams, 16 bytes each read (the rest is discarded by recv). */
 void sa_trap_socket_drain(int sock)
 {
     uint8_t b[16];

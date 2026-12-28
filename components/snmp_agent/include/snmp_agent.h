@@ -4,9 +4,14 @@
 // MIBs: lwIP MIB-II (system, at, ip, icmp, tcp, udp, snmp), SNMP-FRAMEWORK-MIB and
 // SNMP-USM-MIB; our own IF-MIB interfaces group and ifXTable (ifIndex 1 = station wlan0,
 // 2 = soft-AP ap0, stable across mode switches, counters continuous across netif re-creation,
-// 64-bit HC counters), ENTITY-MIB (18 physical entities, the SD card row only while a card is
-// mounted), ENTITY-SENSOR-MIB (temperature, humidity, battery voltage, RSSI) and the private
+// 64-bit HC counters), ENTITY-MIB (up to 18 physical entities, the SD card row only while a card
+// is mounted), ENTITY-SENSOR-MIB (temperature, humidity, battery voltage, RSSI) and the private
 // application-state branch under the enterprise OID (docs/EPAPER154G-MIB.txt).
+//
+// Per board (SIMSTATION_BOARD_<NAME>, sa_mib_entity.c, sa_config.c): sysDescr and the
+// ENTITY-MIB rows describe the board the firmware is built for. On the ESP32-S3-GEEK the rows of
+// hardware it lacks (codec, microphone, speaker, SHTC3, RTC, battery: 8..16) do not exist, so
+// ENTITY-SENSOR-MIB has only the RSSI row, and ssAudioState reads notAvailable(6).
 //
 // Configuration lives in NVS (namespace "snmp") and is changed only through this API (web,
 // REST, MCP): versions, read community, enterprise OID, engine ID, sysName/sysContact/
@@ -107,7 +112,8 @@ esp_err_t snmp_agent_get_if_alias(int if_index, char *out, size_t len);
 esp_err_t snmp_agent_set_entity_alias(int ent_index, const char *alias, const char *asset_id);
 esp_err_t snmp_agent_get_entity_alias(int ent_index, char *alias, size_t alias_len,
                                       char *asset_id, size_t asset_len);
-// Name (entPhysicalName) of a row, or NULL for an index out of range.
+// Name (entPhysicalName) of a row, or NULL for an index out of range or a row this board does
+// not have.
 const char *snmp_agent_entity_name(int ent_index);
 
 // ---------------------------------------------------------------- v3 users
@@ -312,9 +318,12 @@ bool snmp_agent_read_oid(const uint32_t *oid, size_t oid_len, snmp_agent_value_t
 
 // ---------------------------------------------------------------- application state hooks
 
-// Optional providers for private-MIB objects whose owners do not exist yet (they keep their
+// Optional providers for private-MIB objects owned by other components (they keep their
 // defaults until set): the current screen image path, and the audio state
-// (0 = unknown, 1 = idle, 2 = recording, 3 = playing, 4 = paused).
+// (0 = unknown, 1 = idle, 2 = recording, 3 = playing, 4 = paused, 5 = not available on this
+// board). The hooks are called from the agent's poll without the agent lock held: once from
+// snmp_agent_start() (caller's task), then every second in the SNMP task (PSRAM stack); they
+// must not block for long. hooks must stay valid.
 typedef struct {
     bool (*image_path)(char *out, size_t len, void *ctx);
     int (*audio_state)(void *ctx);

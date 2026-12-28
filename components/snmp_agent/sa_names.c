@@ -50,6 +50,9 @@ static const sa_name_t NAMES[] = {
     { "entPhySensorValueTimeStamp", "1.3.6.1.2.1.99.1.1.1.7" },
 };
 
+/* "1.3.6..." or ".1.3.6...", or a name from NAMES with an optional ".<instance>" (any number of
+ * arcs, appended to the column OID). A name must match whole: "ifIndex" never matches
+ * "ifIndexFoo". false for anything else or an OID longer than SA_OID_MAX. */
 bool sa_ref_parse(const char *ref, sa_oid_t *out)
 {
     if (!ref || !*ref) {

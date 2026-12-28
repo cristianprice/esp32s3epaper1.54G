@@ -4,6 +4,9 @@
 #include <string.h>
 #include "sa_internal.h"
 
+/* Small LRU cache of localized keys, so repeated traps or informs with the same inline password
+ * and engine ID skip the 1 MB password hash. Keyed by a SHA-1 tag, not by the password itself;
+ * guarded by sa_lock (the hashing itself runs without it). */
 #define KEY_CACHE_N 4
 
 typedef struct {
@@ -15,7 +18,7 @@ typedef struct {
 
 static key_cache_t s_cache[KEY_CACHE_N];
 static uint32_t s_stamp;
-static uint64_t s_salt;
+static uint64_t s_salt;    /* privacy salt counter, random start (sa_lock) */
 
 static int hash_alg(int auth)
 {
@@ -54,6 +57,7 @@ static bool localize(int auth, const char *pass, size_t plen, const uint8_t *eid
     return ok;
 }
 
+/* Cached front end of localize(). Runs in the caller's task (API caller or trap worker). */
 bool sa_usm_localize(int auth, const char *pass, size_t plen, const uint8_t *eid, size_t elen, uint8_t key[20])
 {
     memset(key, 0, 20);
@@ -105,6 +109,8 @@ bool sa_usm_localize(int auth, const char *pass, size_t plen, const uint8_t *eid
     return true;
 }
 
+/* RFC 3414 6.3.1 / 7.3.1: HMAC over the whole message, the first 12 bytes are the
+ * msgAuthenticationParameters. MD5 keys are 16 bytes, SHA-1 keys 20. */
 bool sa_usm_hmac96(int auth, const uint8_t key[20], const uint8_t *msg, size_t len, uint8_t out[12])
 {
     uint8_t full[20];
@@ -122,6 +128,8 @@ static void put_u32(uint8_t *p, uint32_t v)
     p[3] = (uint8_t)v;
 }
 
+/* Encrypts an outgoing scoped PDU; salt receives msgPrivacyParameters. DES pads the plaintext
+ * with zeros to a multiple of 8 (out needs room for it). */
 bool sa_usm_encrypt(int priv, const uint8_t key[20], uint32_t boots, uint32_t etime,
                     const uint8_t *in, size_t len, uint8_t *out, size_t *out_len, uint8_t salt[8])
 {

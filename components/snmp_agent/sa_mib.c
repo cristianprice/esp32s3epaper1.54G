@@ -1,10 +1,15 @@
 /* Generic MIB engine: scalars and conceptual tables described by sa_mib_obj_t, with exact and
  * next-instance lookups in lexicographic OID order (tables column by column, rows ascending).
- * The lwIP glue (sa_lwip.c) and the host test responder both sit on top of it. */
+ * The lwIP glue (sa_lwip.c) and the host test responder both sit on top of it.
+ * Lookups take sa_lock for the whole call, so getters see one consistent poll snapshot; they
+ * run in the SNMP task, or in the caller of snmp_agent_read_oid. No allocation: row lists are
+ * built on the stack (SA_ROWS_MAX x SA_IDX_MAX words). */
 #include <string.h>
 #include "sa_internal.h"
 
-/* ------------------------------------------------------------------ values */
+/* ------------------------------------------------------------------ values
+ * Setters fill a value in lwIP's raw layout (see snmp_agent_value_t); strings and OIDs are
+ * truncated to SNMP_AGENT_VALUE_MAX bytes. */
 
 void sa_val_int(sa_val_t *v, int32_t i)
 {
@@ -68,6 +73,7 @@ void sa_val_truth(sa_val_t *v, bool b)
 
 /* ------------------------------------------------------------------ engine */
 
+/* Lexicographic OID compare (a shorter prefix sorts first): -1, 0, 1. */
 static int cmp_raw(const uint32_t *a, size_t al, const uint32_t *b, size_t bl)
 {
     size_t n = al < bl ? al : bl;
@@ -104,6 +110,7 @@ static bool has_col(const sa_mib_obj_t *o, uint32_t col)
     return false;
 }
 
+/* Scalar: <obj>.0; table: <entry>.<column>.<index>, column accessible and row present. */
 bool sa_mib_get(const sa_mib_module_t *m, const uint32_t *sub, size_t len, sa_val_t *v)
 {
     bool ok = false;
@@ -126,6 +133,9 @@ bool sa_mib_get(const sa_mib_module_t *m, const uint32_t *sub, size_t len, sa_va
     return ok;
 }
 
+/* Objects are scanned in ascending order and the first candidate after sub that has a value
+ * wins. A table is walked column by column, rows ascending, which is its OID order. A getter
+ * that answers false (no value) is skipped, so holes do not end a walk. */
 bool sa_mib_next(const sa_mib_module_t *m, const uint32_t *sub, size_t len, sa_oid_t *next, sa_val_t *v)
 {
     uint32_t cand[16];
@@ -194,6 +204,8 @@ bool sa_mib_read(const uint32_t *oid, size_t len, sa_val_t *v)
     return false;
 }
 
+/* Next instance across the agent's modules: continue inside the module that contains oid, or
+ * start at the first module after it. */
 bool sa_mib_read_next(const uint32_t *oid, size_t len, sa_oid_t *next, sa_val_t *v)
 {
     const sa_mib_module_t *mods[8];

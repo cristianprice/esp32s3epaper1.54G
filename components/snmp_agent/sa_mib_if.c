@@ -2,12 +2,14 @@
  * ifStackLastChange) for the two Wi-Fi interfaces. ifIndex 1 = station wlan0, 2 = soft-AP ap0,
  * whatever lwIP's netif numbers are. Counters come from lwIP's per-netif MIB2 counters through
  * sa_ifctr_t accumulators, so they continue across netif re-creation (mode switches) and
- * extend to 64 bits. */
+ * extend to 64 bits. The getters run under sa_lock and read only the poll's snapshot (g_sa);
+ * the accumulators are updated by the 1 s poll (sa_poll.c). Same on every board. */
 #include <string.h>
 #include "sa_internal.h"
 
 /* ------------------------------------------------------------------ counters */
 
+/* Folds one 32-bit netif sample into the 64-bit accumulators (poll, sa_lock held). */
 void sa_ifctr_update(sa_ifctr_t *c, const sa_netif_sample_t *s)
 {
     if (!s->present) {
@@ -31,6 +33,8 @@ void sa_ifctr_update(sa_ifctr_t *c, const sa_netif_sample_t *s)
     }
 }
 
+/* Nominal maximum rate of the PHY mode for ifSpeed (HT20: MCS7 with short guard interval,
+ * HT40: MCS7 SGI, LR: Espressif long range); 0 = unknown. */
 uint32_t sa_phy_speed_bps(sa_phy_t phy)
 {
     switch (phy) {
@@ -43,6 +47,7 @@ uint32_t sa_phy_speed_bps(sa_phy_t phy)
     }
 }
 
+/* ifOperStatus with ifLastChange (sysUpTime of the last change; 0 for the state at start). */
 static void set_oper(sa_if_t *i, int oper, uint32_t now_cs)
 {
     if (!i->known) {
@@ -54,6 +59,8 @@ static void set_oper(sa_if_t *i, int oper, uint32_t now_cs)
     i->oper = oper;
 }
 
+/* Station: up with an IP, dormant(5) while it is enabled and still trying (RFC 2863: waiting
+ * for an external event), else down. Soft-AP: up while the AP runs. */
 void sa_if_apply_wifi(sa_if_t ifs[2], const sa_wifi_t *w, uint32_t now_cs)
 {
     sa_if_t *sta = &ifs[0], *ap = &ifs[1];
@@ -83,6 +90,8 @@ static const sa_if_t *if_of(const uint32_t *idx)
     return (idx[0] >= 1 && idx[0] <= SNMP_AGENT_IF_COUNT) ? &g_sa.ifs[idx[0] - 1] : NULL;
 }
 
+/* Counter32 columns are the low 32 bits of the 64-bit totals, so ifInOctets always equals
+ * ifHCInOctets mod 2^32. */
 static uint32_t c32(const sa_if_t *i, int c)
 {
     return (uint32_t)i->ctr.acc[c];

@@ -11,7 +11,14 @@
  *     objects (snmpEnableAuthenTraps, ipForwarding, ...): the real agent is read-only.
  *   - dataset view (snmp_sim, phase 11): one leaf at .1 that forwards to the resolver.
  * Packets are handled one at a time under sa_req_lock(), so switching communities and MIB
- * lists per packet is safe. */
+ * lists per packet is safe.
+ *
+ * Task: "snmp_agent" (priority 5, no affinity), 10 KB stack in PSRAM (CMakeLists.txt sets
+ * SNMP_AGENT_TASK_STACK; -DSNMP_AGENT_STACK_INTERNAL=1 is the fallback for an internal stack).
+ * It also runs the 1 s poll (sa_poll.c) off the 1 s receive timeout. It never writes flash or
+ * NVS. Buffers: the packet copy and the lwIP system strings and value buffer are PSRAM
+ * allocations made by snmp_agent_start; lwIP's request struct sits on this task's stack.
+ * Nothing here depends on the board. */
 #include <string.h>
 #include "esp_attr.h"
 #include "esp_log.h"
@@ -92,6 +99,8 @@ static const snmp_agent_dataset_ops_t *s_ds_ops;
 
 /* ------------------------------------------------------------------ our modules as lwIP leaves */
 
+/* The agent module whose base OID is exactly the leaf's root (lwIP passes the OID of the leaf
+ * node, the instance OID is below it). */
 static const sa_mib_module_t *module_for(const u32_t *root, u8_t len)
 {
     const sa_mib_module_t *mods[8];
@@ -104,6 +113,8 @@ static const sa_mib_module_t *module_for(const u32_t *root, u8_t len)
     return NULL;
 }
 
+/* lwIP reads the value after get_instance: read it again (the state may have changed in
+ * between) and refuse a type change from the type get_instance reported. */
 static s16_t leaf_get_value(struct snmp_node_instance *ni, void *value)
 {
     const sa_mib_module_t *m = ni->reference.const_ptr;
@@ -149,6 +160,8 @@ static snmp_err_t leaf_get_next_instance(const u32_t *root, u8_t root_len, struc
     return SNMP_ERR_NOERROR;
 }
 
+/* One lwIP leaf node per agent module; lwIP hands it the whole instance OID below the arc and
+ * the generic MIB engine (sa_mib.c) does the rest. */
 #define SA_LEAF(name, arc) \
     static const struct snmp_leaf_node name = { .node = { SA_NODE_LEAF, arc }, \
                                                 .get_instance = leaf_get_instance, \
@@ -157,7 +170,7 @@ SA_LEAF(s_if_leaf, 2);
 SA_LEAF(s_ifmib_leaf, 31);
 SA_LEAF(s_entity_leaf, 47);
 SA_LEAF(s_sensor_leaf, 99);
-SA_LEAF(s_priv_leaf, 0);
+SA_LEAF(s_priv_leaf, 0);   /* its own MIB with the enterprise base, set by apply_config() */
 
 /* mib-2 with our interfaces group instead of lwIP's (ascending arcs) */
 static const struct snmp_node *const s_mib2_nodes[] = {
@@ -194,6 +207,7 @@ u8_t __wrap_netif_to_num(const struct netif *netif)
 
 static const u32_t s_ds_base[] = { 1 };
 
+/* Dataset result -> lwIP error for SETs: a missing object cannot be created (noCreation). */
 static snmp_err_t ds_err(snmp_agent_ds_result_t r)
 {
     switch (r) {
@@ -207,6 +221,7 @@ static snmp_err_t ds_err(snmp_agent_ds_result_t r)
     }
 }
 
+/* The dataset MIB is based at .1 with the leaf arc 1, so the full OID is 1 + the instance. */
 static size_t ds_full(const struct snmp_node_instance *ni, uint32_t *full)
 {
     full[0] = 1;
@@ -244,6 +259,7 @@ static snmp_err_t ds_set_test(struct snmp_node_instance *ni, u16_t len, void *va
     return ds_err(s_ds_ops->set_test(s_ds_name, full, n, &s_val, s_ds_ops->ctx));
 }
 
+/* Commit phase: set_test already accepted the value, so a failure here is commitFailed. */
 static snmp_err_t ds_set_value(struct snmp_node_instance *ni, u16_t len, void *value)
 {
     if (!s_ds_rw || !s_ds_ops->set) {
@@ -301,7 +317,9 @@ static const struct snmp_leaf_node s_ds_leaf = { .node = { SA_NODE_LEAF, 1 },
 static const struct snmp_mib s_ds_mib = SNMP_MIB_CREATE(s_ds_base, &s_ds_leaf.node);
 static const struct snmp_mib *s_ds_mibs[] = { &s_ds_mib };
 
-/* ------------------------------------------------------------------ SNMPv3 USM callbacks */
+/* ------------------------------------------------------------------ SNMPv3 USM callbacks
+ * lwIP's snmpv3.h interface, called from snmp_receive() in the SNMP task: engine ID, boots and
+ * time come from the agent state, users from the agent's user table (read-only to lwIP). */
 
 void snmpv3_get_engine_id(const char **id, u8_t *len)
 {
@@ -355,6 +373,8 @@ static const sa_user_t *usable_user(const char *name)
     return (u && lwip_user_ok(u)) ? u : NULL;
 }
 
+/* Keys of a usable user (keys localized to the current engine ID, name fits); ERR_VAL makes lwIP
+ * answer unknownUserName. */
 err_t snmpv3_get_user(const char *username, snmpv3_auth_algo_t *auth_algo, u8_t *auth_key,
                       snmpv3_priv_algo_t *priv_algo, u8_t *priv_key)
 {
@@ -427,6 +447,7 @@ err_t snmpv3_get_username(char *username, u8_t index)
 
 /* ------------------------------------------------------------------ transport (replaces snmp_netconn.c) */
 
+/* lwIP's transport hooks; the agent owns the netconn (snmp_netconn.c is not built). */
 err_t snmp_sendto(void *handle, struct pbuf *p, const ip_addr_t *dst, u16_t port)
 {
     struct netbuf buf;
@@ -505,6 +526,7 @@ static void apply_config(void)
 static int s_bind_ver = -1;
 static char s_bind_name[SNMP_AGENT_NAME_MAX + 1];
 
+/* Agent counters live in g_sa and are bumped under sa_lock. */
 static void count(uint32_t *c)
 {
     sa_lock();
@@ -619,6 +641,7 @@ static void handle(struct netbuf *nb)
     sa_req_unlock();
 }
 
+/* The SNMP task: one request at a time; the 1 s receive timeout also paces the poll. */
 static void snmp_task(void *arg)
 {
     (void)arg;
@@ -640,6 +663,8 @@ static void snmp_task(void *arg)
     }
 }
 
+/* Called once from app_main after snmp_agent_init(): lwIP setup, first poll (also registers the
+ * netif hook through the tcpip thread), UDP 161 netconn, then the task. */
 esp_err_t snmp_agent_start(void)
 {
     if (!g_sa.initialised) {
@@ -704,6 +729,8 @@ esp_err_t snmp_agent_start(void)
 
 /* ------------------------------------------------------------------ reads for traps and REST */
 
+/* Any task (trap worker, API callers): takes sa_req_lock, so it waits for a packet in progress
+ * and always sees the device MIBs (handle() restores them before it unlocks). */
 bool snmp_agent_read_oid(const uint32_t *oid, size_t len, snmp_agent_value_t *out)
 {
     if (!oid || !len || len > SNMP_MAX_OBJ_ID_LEN || !s_conn) {
@@ -734,6 +761,7 @@ bool snmp_agent_read_oid(const uint32_t *oid, size_t len, snmp_agent_value_t *ou
 
 /* ------------------------------------------------------------------ counters */
 
+/* Called by the trap path, outside the SNMP task: a plain increment of a statistics counter. */
 void sa_lwip_count_trap(void)
 {
     snmp_stats.outtraps++;

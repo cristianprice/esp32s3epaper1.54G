@@ -1,5 +1,7 @@
 /* Internal interfaces of the SNMP agent. Everything here is portable C (no lwIP, no ESP-IDF):
- * it is built both into the firmware and into the host unit tests. */
+ * it is built both into the firmware and into the host unit tests.
+ * Locking: g_sa (configuration, users, live snapshot, counters) is guarded by sa_lock(); see
+ * sa_port.h for the other three locks. */
 #pragma once
 #include "snmp_agent.h"
 #include "sa_port.h"

@@ -5,8 +5,12 @@
 #include "sa_internal.h"
 
 enum { G_WIFI = 1, G_STORAGE = 2, G_FTP = 3, G_DISPLAY = 4, G_AUDIO = 5, G_MEMORY = 6 };
+/* sa_mib_obj_t.tag of a private object: group in bits 8.., object in bits 0..7 */
 #define TAG(g, o) ((uint32_t)((g) << 8 | (o)))
 
+/* All private objects are scalars read from the poll snapshot; enumerations are shifted to the
+ * MIB's values (docs/EPAPER154G-MIB.txt). Same objects on every board; on a board without
+ * audio the hook reports 5, read as notAvailable(6). */
 static bool priv_get(const sa_mib_obj_t *o, uint32_t col, const uint32_t *idx, sa_val_t *v)
 {
     (void)col; (void)idx;
@@ -65,6 +69,7 @@ static const sa_mib_obj_t PRIV_OBJS[] = {
     S(G_MEMORY, 1), S(G_MEMORY, 2), S(G_MEMORY, 3), S(G_MEMORY, 4), S(G_MEMORY, 5), S(G_MEMORY, 6),
 };
 
+/* Not const (unlike the other modules): the base follows the enterprise OID (apply_derived). */
 sa_mib_module_t sa_mod_private = {
     .name = "private",
     .base = { .v = { 1, 3, 6, 1, 4, 1, 99999, 2 }, .len = 8 },   /* set from the enterprise OID */

@@ -99,6 +99,8 @@ void sa_sig_give(void *p)
     pthread_mutex_unlock(&s->m);
 }
 
+/* Binary semaphore semantics like FreeRTOS: consumes one give. The timeout is real time even
+ * with the fake clock. */
 bool sa_sig_take(void *p, uint32_t ms)
 {
     sa_sigobj_t *s = p;
@@ -330,6 +332,8 @@ bool sa_aes128_cfb_encrypt(const uint8_t key[16], const uint8_t iv[16], const ui
 
 /* ------------------------------------------------------------------ board and live state */
 
+/* Default fake board: e-paper identity (8 MB flash and PSRAM), like the host build's entity
+ * table (no SIMSTATION_BOARD_GEEK). */
 void sa_fake_reset(void)
 {
     memset(&sa_fake, 0, sizeof(sa_fake));
@@ -416,6 +420,7 @@ bool sa_host_system_get(const uint32_t *oid, size_t len, sa_val_t *v)
     return ok;
 }
 
+/* Host stand-in for the lwIP-backed read in sa_lwip.c: system group plus the agent modules. */
 bool snmp_agent_read_oid(const uint32_t *oid, size_t len, snmp_agent_value_t *out)
 {
     return sa_host_system_get(oid, len, out) || sa_mib_read(oid, len, out);

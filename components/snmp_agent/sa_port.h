@@ -101,6 +101,9 @@ typedef struct {
     sa_phy_t sta_phy, ap_phy;
 } sa_wifi_t;
 
+/* SHTC3 and battery readings. Boards without that hardware (ESP32-S3-GEEK) have no real
+ * reading (no SHTC3 sample; sys_info reports USB power with mv -1), and their entity rows do
+ * not exist, so no MIB object shows these values there. */
 typedef struct {
     int status;            /* 0 = no read yet, 1 = ok, 2 = unavailable */
     int32_t temp_c100, rh_c100;

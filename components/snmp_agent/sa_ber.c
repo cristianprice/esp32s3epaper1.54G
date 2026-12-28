@@ -1,4 +1,9 @@
-/* Minimal BER encoder/decoder and OID helpers (ported from esp32SnmpEmulator ber.c). */
+/* Minimal BER encoder/decoder and OID helpers (ported from esp32SnmpEmulator ber.c).
+ * Used by the trap path (sa_trap.c: encoding notifications, decoding inform responses and
+ * discovery reports) and by OID parsing (enterprise OID, trap varbind refs). Requests to the
+ * agent itself are decoded by lwIP (and pre-parsed by sa_peek.c, which has its own stricter
+ * reader).
+ * Portable C, no allocation, no locks: buffers belong to the caller. */
 #include <errno.h>
 #include <string.h>
 #include <stdio.h>
@@ -73,7 +78,9 @@ bool sa_oid_append(sa_oid_t *oid, uint32_t sub)
     return true;
 }
 
-/* ---------- writer ---------- */
+/* ---------- writer ----------
+ * The writer never writes past cap: it keeps counting pos and sets overflow, so the caller
+ * checks overflow once at the end (and pos tells the size that would have been needed). */
 
 void sa_ber_w_init(sa_ber_w_t *w, uint8_t *buf, size_t cap)
 {
@@ -115,6 +122,8 @@ void sa_ber_put_tl(sa_ber_w_t *w, uint8_t tag, size_t len)
     }
 }
 
+/* Always a 3-byte long-form length (0x82 hh ll), back-patched by sa_ber_seq_end: allowed by
+ * BER (not DER) and keeps nested sequences single-pass. */
 size_t sa_ber_seq_begin(sa_ber_w_t *w, uint8_t tag)
 {
     put_byte(w, tag);
@@ -152,6 +161,8 @@ void sa_ber_put_int(sa_ber_w_t *w, uint8_t tag, int64_t v)
     sa_ber_put_raw(w, tmp + start, (size_t)(8 - start));
 }
 
+/* Unsigned types (Counter32/64, Gauge32, TimeTicks): a leading 0x00 byte is kept when the top
+ * bit is set, so up to 9 content bytes for Counter64. */
 void sa_ber_put_uint(sa_ber_w_t *w, uint8_t tag, uint64_t v)
 {
     uint8_t tmp[9];
@@ -175,6 +186,7 @@ void sa_ber_put_null(sa_ber_w_t *w, uint8_t tag)
     put_byte(w, 0);
 }
 
+/* Bytes of one OID sub-identifier in base-128 (7 bits per byte, high bit = more follows). */
 static int sub_len(uint32_t v)
 {
     int n = 1;
@@ -241,7 +253,8 @@ bool sa_ber_put_val(sa_ber_w_t *w, const sa_bval_t *v)
     return !w->overflow;
 }
 
-/* ---------- reader ---------- */
+/* ---------- reader ----------
+ * Every read checks the remaining span first, so a declared length never reads past end. */
 
 void sa_ber_r_init(sa_ber_r_t *r, const uint8_t *p, size_t len)
 {
@@ -249,6 +262,8 @@ void sa_ber_r_init(sa_ber_r_t *r, const uint8_t *p, size_t len)
     r->end = p + len;
 }
 
+/* Single-byte tag and a short or long length (at most 3 length bytes); false when the content
+ * would run past the end. */
 bool sa_ber_read_tl(sa_ber_r_t *r, uint8_t *tag, size_t *len)
 {
     if (r->end - r->p < 2) return false;
@@ -305,6 +320,8 @@ bool sa_ber_get_str(sa_ber_r_t *r, uint8_t expect_tag, const uint8_t **s, size_t
     return true;
 }
 
+/* X.690 8.19: the first sub-identifier holds 40 * arc1 + arc2 (arc1 = 2 takes everything from
+ * 80 up). Rejects sub-identifiers above 32 bits and a truncated last one. */
 bool sa_ber_decode_oid(const uint8_t *p, size_t len, sa_oid_t *oid)
 {
     oid->len = 0;

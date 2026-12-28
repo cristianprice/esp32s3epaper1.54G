@@ -1,5 +1,15 @@
 /* Agent configuration (NVS namespace "snmp"), engine ID and boots, v3 users with localized
- * keys, ifAlias and entity aliases. Portable: storage goes through sa_kv_*. */
+ * keys, ifAlias and entity aliases. Portable: storage goes through sa_kv_*.
+ *
+ * Callers: snmp_agent_init() from app_main, the setters from API callers (httpd, MCP) whose
+ * stacks are internal, because they write NVS. g_sa is guarded by sa_lock; NVS writes are
+ * ordered by sa_save_lock and done after sa_unlock (see "persistence" below). The state
+ * (about 5 KB) and the NVS blobs are PSRAM allocations. Key localization (about 1 MB of
+ * hashing per key) runs in the caller's task without sa_lock.
+ *
+ * NVS keys: "cfg", "alias", "u0".."u7" (one per user slot), and "boots" (a bare u32). The
+ * cfg, alias and user blobs start with a version word; one with another version or size is
+ * ignored (defaults stay). */
 #include <ctype.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -19,6 +29,8 @@
 
 static sa_state_t *s_state;
 
+/* Allocated on first use (snmp_agent_init in practice); without it nothing in the agent
+ * works, so failing that early allocation aborts. */
 sa_state_t *sa_state(void)
 {
     if (!s_state) {
@@ -115,6 +127,7 @@ bool sa_validate_text(const char *s, size_t max, bool allow_empty)
     return true;
 }
 
+/* Community: printable ASCII without spaces, 1..32 bytes (no NUL tricks, see sa_peek.c). */
 static bool valid_community(const char *s)
 {
     size_t n = s ? strlen(s) : 0;
@@ -129,12 +142,16 @@ static bool valid_community(const char *s)
     return true;
 }
 
+/* Enterprise OID: below 1.3.6.1.4.1 (enterprises), 7..20 arcs; arc 7 is the PEN used in the
+ * automatic engine ID. */
 static bool parse_enterprise(const char *s, sa_oid_t *out)
 {
     static const uint32_t pfx[] = { 1, 3, 6, 1, 4, 1 };
     return sa_oid_parse(s, out) && out->len >= 7 && out->len <= 20 && !memcmp(out->v, pfx, sizeof(pfx));
 }
 
+/* RFC 3411 SnmpEngineID, new format: bit 7 set + 31-bit PEN, format octet 3 (MAC), 6 bytes
+ * of the station MAC: 11 bytes. */
 void sa_engine_id_auto(uint32_t pen, const uint8_t mac[6], uint8_t out[12], uint8_t *len)
 {
     out[0] = (uint8_t)(0x80 | ((pen >> 24) & 0x7F));
@@ -181,6 +198,8 @@ static void derive(const snmp_agent_config_t *c, sa_oid_t *ent, uint8_t *eid, ui
     }
 }
 
+/* sa_lock held: recomputes engine ID and enterprise, moves the private MIB module base to
+ * <enterprise>.2 and bumps cfg_version (sa_lwip.c re-applies to lwIP on the next packet). */
 static void apply_derived(void)
 {
     derive(&g_sa.cfg, &g_sa.enterprise, g_sa.eid, &g_sa.eid_len);
@@ -320,6 +339,8 @@ void sa_config_defaults(sa_state_t *s, const sa_board_t *b)
              b->fw_version, b->idf_version);
 }
 
+/* Called from snmp_agent_init (sa_lock held, app_main stack): loads every blob over the
+ * defaults, then increments and saves snmpEngineBoots. */
 esp_err_t sa_config_load(void)
 {
     /* the blobs in PSRAM, not on the 4 KB app_main stack (audit L7) */
@@ -365,6 +386,7 @@ esp_err_t sa_config_load(void)
     return saved ? ESP_OK : ESP_FAIL;
 }
 
+/* Once per boot, from app_main (writes NVS): defaults, NVS load, boots + 1. */
 esp_err_t snmp_agent_init(void)
 {
     sa_board_t b;
@@ -386,6 +408,7 @@ void snmp_agent_get_config(snmp_agent_config_t *out)
     sa_unlock();
 }
 
+/* Validates a whole configuration without changing anything; msg says what is wrong. */
 static esp_err_t check_cfg(const snmp_agent_config_t *cfg, char *msg, size_t n)
 {
     sa_oid_t ent;
@@ -687,7 +710,8 @@ static bool valid_pass(const char *p)
     return n >= SNMP_AGENT_PASS_MIN && n <= SNMP_AGENT_PASS_MAX;
 }
 
-/* Common validation; *view_out gets the normalised view. */
+/* Common validation of add and update: name (and its length with the current engine ID),
+ * protocols, view. */
 static esp_err_t check_user(const snmp_agent_user_t *u, char *msg, size_t n)
 {
     if (!sa_validate_name(u->name, SNMP_AGENT_NAME_MAX)) {
@@ -773,6 +797,8 @@ static esp_err_t make_user(const snmp_agent_user_t *u, const char *ap, const cha
     return ESP_OK;
 }
 
+/* Keys are derived before any lock is taken; whether the name exists and a slot is free is
+ * checked under the lock, at the moment the user is stored. */
 esp_err_t snmp_agent_add_user(const snmp_agent_user_t *u, const char *ap, const char *pp, char *msg, size_t n)
 {
     if (!u) {
@@ -899,6 +925,8 @@ esp_err_t snmp_agent_remove_user(const char *name)
 
 /* ------------------------------------------------------------------ engine, counters */
 
+/* snmpEngineTime in seconds since boot (minus the offset lwIP sets when it resets the engine
+ * time, sa_lwip.c snmpv3_reset_engine_time). */
 uint32_t sa_engine_time(void)
 {
     uint32_t t = sa_uptime_cs() / 100;
@@ -915,7 +943,7 @@ void snmp_agent_get_engine(snmp_agent_engine_t *out)
     out->configured = g_sa.cfg.engine_id_hex[0] != 0;
     out->boots = g_sa.boots;
     out->time_s = sa_engine_time();
-    out->max_msg = 1472;
+    out->max_msg = 1472;   /* 1500-byte Ethernet MTU minus IP and UDP headers */
     sa_unlock();
 }
 

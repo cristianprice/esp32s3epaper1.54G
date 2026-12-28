@@ -1,9 +1,15 @@
-/* JSON front end (snmp_agent_json.h) for REST and MCP. */
+/* JSON front end (snmp_agent_json.h) for REST and MCP.
+ *
+ * Called from API tasks (httpd, its async workers, the MCP task); the trap jobs run in the
+ * agent's "snmp_trap" worker (PSRAM stack, never writes flash or NVS). Request copies, user
+ * lists and trap arrays are PSRAM allocations (audit L7), not stack. The job table is guarded
+ * by sa_lock. Receiver passwords copied into a trap job are zeroed when the job ends. */
 #include <stdio.h>
 #include <string.h>
 #include "sa_internal.h"
 #include "snmp_agent_json.h"
 
+/* String member k, or NULL when missing or not a string. */
 static const char *jstr(const cJSON *o, const char *k)
 {
     const cJSON *j = cJSON_GetObjectItemCaseSensitive(o, k);
@@ -98,6 +104,7 @@ cJSON *snmp_agent_json_config(void)
         snmp_agent_get_entity_alias(i, alias, sizeof(alias), asset, sizeof(asset));
         cJSON *e = cJSON_CreateObject();
         cJSON_AddNumberToObject(e, "index", i);
+        /* NULL for a row this board lacks: cJSON then adds no "name" key for that entry */
         cJSON_AddStringToObject(e, "name", snmp_agent_entity_name(i));
         cJSON_AddStringToObject(e, "alias", alias);
         cJSON_AddStringToObject(e, "asset_id", asset);
@@ -106,6 +113,9 @@ cJSON *snmp_agent_json_config(void)
     return o;
 }
 
+/* Starts from the current config in c, overlays the keys present in `in`, collects alias
+ * changes, then hands both to sa_config_apply (which validates everything before changing
+ * anything). */
 static esp_err_t set_config_with(const cJSON *in, snmp_agent_config_t *c, char *msg, size_t n)
 {
     if (!cJSON_IsObject(in)) {
@@ -235,6 +245,7 @@ cJSON *snmp_agent_json_users(void)
     return a;
 }
 
+/* Overlays auth, priv, access and view from `in` onto u (missing keys keep u's values). */
 static esp_err_t user_fields(const cJSON *in, snmp_agent_user_t *u, char *msg, size_t n)
 {
     const char *a = jstr(in, "auth"), *p = jstr(in, "priv"), *acc = jstr(in, "access");
@@ -342,6 +353,7 @@ cJSON *snmp_agent_json_counters(void)
 
 /* ------------------------------------------------------------------ traps */
 
+/* Literal varbind value as text: a string as is, a number as an integer, null as "". */
 static bool copy_value(const cJSON *v, char *dst, size_t cap)
 {
     if (cJSON_IsString(v)) {
@@ -517,6 +529,7 @@ done:
     return good;
 }
 
+/* A receiver counts as sent when the trap left or the inform was acknowledged. */
 static bool result_good(const snmp_agent_trap_result_t *r)
 {
     return !strcmp(r->status, "sent") || !strcmp(r->status, "acked");
@@ -747,6 +760,7 @@ esp_err_t snmp_agent_json_trap_start(void)
     return jobs_ready() ? ESP_OK : ESP_ERR_NO_MEM;
 }
 
+/* Slot of job id, or NULL (unknown, or its slot was reused); sa_lock held. */
 static job_t *job_find(uint32_t id)
 {
     for (int i = 0; s_jobs && id && i < SNMP_AGENT_TRAP_JOBS_KEPT; i++) {
@@ -793,6 +807,8 @@ esp_err_t snmp_agent_json_trap_status(uint32_t id, cJSON **out)
     return *out ? ESP_OK : ESP_ERR_NO_MEM;
 }
 
+/* Validates (no live reads), queues into a free slot or the oldest finished one, wakes the
+ * worker, then waits on the slot's signal until the job ends or wait_ms passes. */
 esp_err_t snmp_agent_json_trap_submit(const cJSON *args, int wait_ms, cJSON **out, char *err, size_t n)
 {
     *out = NULL;

@@ -10,6 +10,8 @@
 #include <string.h>
 #include "sa_internal.h"
 
+/* IANAPhysicalClass values used by the tables below. Row fields: name, class, parent
+ * (entPhysicalContainedIn), relative position, manufacturer, model, description, FRU. */
 enum { CL_OTHER = 1, CL_CHASSIS = 3, CL_CONTAINER = 5, CL_SENSOR = 8, CL_MODULE = 9, CL_PORT = 10,
        CL_CPU = 12, CL_BATTERY = 14, CL_STORAGE = 15 };
 
@@ -62,6 +64,8 @@ const sa_ent_row_t sa_ent_rows[SNMP_AGENT_ENT_ROWS] = {
 };
 #endif
 
+/* A row exists when this board has the hardware, and the SD card row only while a card is
+ * mounted (entLastChangeTime moves with it, sa_poll.c). */
 bool sa_ent_present(int idx)
 {
     if (idx < 1 || idx > SNMP_AGENT_ENT_ROWS) {
@@ -101,6 +105,7 @@ static void fmt_size(uint64_t bytes, char *out, size_t len)
     }
 }
 
+/* entPhysicalDescr: the static text, or built from the board (module) or the card (SD). */
 static void descr_of(int idx, char *out, size_t len)
 {
     const sa_ent_row_t *r = &sa_ent_rows[idx - 1];
@@ -118,6 +123,9 @@ static void descr_of(int idx, char *out, size_t len)
     }
 }
 
+/* entPhysicalEntry columns 2..18 (RFC 6933): Descr, VendorType, ContainedIn, Class,
+ * ParentRelPos, Name, HardwareRev, FirmwareRev, SoftwareRev, SerialNum, MfgName, ModelName,
+ * Alias, AssetID, IsFRU, MfgDate, Uris. */
 static bool phys_table(const sa_mib_obj_t *o, uint32_t col, const uint32_t *idx, sa_val_t *v)
 {
     (void)o;
@@ -225,6 +233,7 @@ static bool alias_table(const sa_mib_obj_t *o, uint32_t col, const uint32_t *idx
     return true;
 }
 
+/* entPhysicalContainsTable: one row per (parent, child) pair of rows present on this board. */
 static size_t contains_rows(uint32_t rows[][SA_IDX_MAX], size_t max)
 {
     size_t n = 0;
@@ -284,6 +293,10 @@ const sa_mib_module_t sa_mod_entity = {   /* flash, not DRAM (audit L8) */
 
 /* ------------------------------------------------------------------ entPhySensorTable */
 
+/* Sensor type, scale and status values (EntitySensorDataType, EntitySensorDataScale,
+ * EntitySensorStatus of RFC 3433; ST_DBM = 14 is not in RFC 3433's type list). A value reads
+ * with its scale and precision: 235 with units(9) and precision 1 = 23.5 C, 3987 with
+ * milli(8) and precision 0 = 3.987 V. */
 enum { ST_CELSIUS = 8, ST_PERCENT_RH = 9, ST_VOLTS_DC = 4, ST_DBM = 14 };
 enum { SC_MILLI = 8, SC_UNITS = 9 };
 enum { SS_OK = 1, SS_UNAVAILABLE = 2, SS_NONOPERATIONAL = 3 };
@@ -332,6 +345,7 @@ void sa_sensor_reading(int idx, int32_t *value, int *status, uint32_t *stamp_cs)
     }
 }
 
+/* Sensor rows of present entities only: on the ESP32-S3-GEEK just the RSSI row (17). */
 static size_t sensor_rows(uint32_t rows[][SA_IDX_MAX], size_t max)
 {
     static const uint32_t idx[] = { SA_ENT_TEMP, SA_ENT_HUM, SA_ENT_BATT_V, SA_ENT_RSSI };
