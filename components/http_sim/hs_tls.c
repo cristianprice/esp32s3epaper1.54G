@@ -319,7 +319,10 @@ int hs_tls_identity(const char *profile_base, bool regenerate, hs_pem_pair_t *ou
                     hs_tls_info_t dinfo;
                     int e = device_identity(true, &dev, &dinfo, err, n);
                     hs_pem_pair_free(&dev);
-                    if (e != HS_OK) return e;
+                    if (e != HS_OK) {
+                        hs_pem_pair_free(out);   // errors never hand out a pair (the caller retries)
+                        return e;
+                    }
                 }
                 return HS_OK;
             }

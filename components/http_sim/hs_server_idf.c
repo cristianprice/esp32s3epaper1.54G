@@ -370,6 +370,7 @@ static void https_task(void *arg)
             xSemaphoreGive(s_lock);
             if (!waiting_logged) ESP_LOGW(TAG, "HTTPS: %s", err);
             waiting_logged = true;
+            hs_pem_pair_free(&pair);
             vTaskDelay(pdMS_TO_TICKS(5000));
             continue;
         }
@@ -378,6 +379,7 @@ static void https_task(void *arg)
         if (atomic_load(&s_https_gen) != job.gen) {
             hs_pem_pair_free(&pair);
         } else if (e != HS_OK) {
+            hs_pem_pair_free(&pair);
             snprintf(s_https.error, sizeof(s_https.error), "%s", err);
             ESP_LOGE(TAG, "HTTPS: %s", err);
         } else {

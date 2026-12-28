@@ -107,6 +107,17 @@ void test_tls(const char *out_dir)
     CHECK(p.cert && !strcmp(p.cert, a.cert), "profile cert served");
     hs_pem_pair_free(&p);
 
+    // Valid profile pair, but regenerating the device certificate fails (no clock): the error
+    // must not hand out the profile pair (https_task retries every 5 s; ASan reports a leak).
+    hs_posix_kv_clear();
+    hs_posix_set_wall(1000);
+    CHECK(hs_tls_identity("/http/lab-tls", true, &p, &i1, err, sizeof(err)) == HS_ERR_STATE, "regenerate without a clock");
+    CHECK(p.cert == NULL && p.key == NULL, "no pair returned with an error");
+    hs_pem_pair_free(&p);
+    hs_posix_set_wall(1798761600);
+    CHECK(hs_tls_identity(NULL, false, &p, &i3, err, sizeof(err)) == HS_OK, "device identity again: %s", err);
+    hs_pem_pair_free(&p);
+
     // Broken pair: falls back to the device certificate with an error.
     put_card("http/lab-tls/tls/key.pem", b.key);
     CHECK(hs_tls_identity("/http/lab-tls", false, &p, &i1, err, sizeof(err)) == HS_OK, "fallback: %s", err);
