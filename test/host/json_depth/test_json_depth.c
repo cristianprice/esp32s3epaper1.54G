@@ -1,10 +1,14 @@
 // Host test for components/http_server/json_depth.c.  `make test`
+//
+// json_too_deep() is the pre-scan that refuses untrusted REST/MCP bodies nesting deeper than
+// JSON_DEPTH_MAX before cJSON's recursive parser can overflow the httpd stack (see json_depth.h).
+// Built with ASan/UBSan, so an over-read past `len` fails the run. Exit code 1 on any failure.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "json_depth.h"
 
-static int s_fail;
+static int s_fail;   // failed CHECKs (non-fatal)
 
 #define CHECK(cond)                                                       \
     do {                                                                  \
@@ -14,6 +18,7 @@ static int s_fail;
         }                                                                 \
     } while (0)
 
+// json_too_deep() on a NUL-terminated string with the production limit.
 static bool deep(const char *s)
 {
     return json_too_deep(s, strlen(s), JSON_DEPTH_MAX);

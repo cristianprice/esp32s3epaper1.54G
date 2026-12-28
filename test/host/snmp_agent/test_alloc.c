@@ -25,6 +25,7 @@
 #include "sa_internal.h"
 #include "snmp_agent_json.h"
 
+/* The real libc functions, reached through the linker's --wrap aliases. */
 void *__real_malloc(size_t n);
 void *__real_calloc(size_t n, size_t s);
 void *__real_realloc(void *p, size_t n);
@@ -32,19 +33,24 @@ void __real_free(void *p);
 int __real_socket(int d, int t, int p);
 int __real_close(int fd);
 
+/* Heap classes (array index 0 unused): device internal RAM, device PSRAM. */
 enum { C_INT = 1, C_BIG = 2 };
+/* Live allocations: open-addressing hash table pointer -> class, linear probing, (void *)1 marks a
+ * deleted slot. All counters and the table are protected by s_mx (the agent's threads allocate too). */
 #define TAB (1u << 16)
 static struct { void *p; int c; } s_tab[TAB];
 static pthread_mutex_t s_mx = PTHREAD_MUTEX_INITIALIZER;
 static __thread volatile int t_cjson;  /* inside a cJSON hook: PSRAM on the device */
-static long s_alloc[3], s_free[3], s_live[3];
-static int s_sock_open[1024];
+static long s_alloc[3], s_free[3], s_live[3];   /* per class: allocations, frees, currently live */
+static int s_sock_open[1024];                   /* fds opened through socket(), counted as internal */
 
+/* Hash of a pointer (multiplicative, low 4 bits dropped) to its first probe slot. */
 static size_t slot(void *p)
 {
     return ((uintptr_t)p >> 4) * 2654435761u & (TAB - 1);
 }
 
+/* Records a new allocation, classed PSRAM if made inside sa_*_big() or a cJSON hook, else internal. */
 static void rec_add(void *p)
 {
     if (!p) {
@@ -64,6 +70,8 @@ static void rec_add(void *p)
     pthread_mutex_unlock(&s_mx);
 }
 
+/* Forgets an allocation and counts the free against the class it was recorded with. Pointers not
+ * in the table (allocated before tracing could see them) are ignored. */
 static void rec_del(void *p)
 {
     if (!p) {
@@ -81,6 +89,7 @@ static void rec_del(void *p)
     pthread_mutex_unlock(&s_mx);
 }
 
+/* The --wrap replacements: forward to libc and record. */
 void *__wrap_malloc(size_t n) { void *p = __real_malloc(n); rec_add(p); return p; }
 void *__wrap_calloc(size_t n, size_t s) { void *p = __real_calloc(n, s); rec_add(p); return p; }
 void __wrap_free(void *p) { rec_del(p); __real_free(p); }
@@ -92,6 +101,7 @@ void *__wrap_realloc(void *p, size_t n)
     return q;
 }
 
+/* A socket stands for one internal allocation on the device (see the header comment). */
 int __wrap_socket(int d, int t, int pr)
 {
     int fd = __real_socket(d, t, pr);
@@ -119,6 +129,7 @@ int __wrap_close(int fd)
     return __real_close(fd);
 }
 
+/* cJSON hooks: mark allocations made through cJSON as PSRAM, like the firmware's hooks. */
 static void *cj_malloc(size_t n)
 {
     t_cjson++;
@@ -129,6 +140,7 @@ static void *cj_malloc(size_t n)
 
 static void cj_free(void *p) { free(p); }
 
+/* Snapshot of the counters; show() prints the difference between two. */
 typedef struct { long a[3], f[3], l[3]; } snap_t;
 
 static snap_t snap(void)
@@ -154,6 +166,8 @@ static void show(const char *what, snap_t a, snap_t b)
 static int s_lsock, s_lport;
 static volatile int s_lstop;
 
+/* Turns each v2c InformRequest into a Response by rewriting the PDU tag and echoing it back (enough
+ * for the agent to see an ack); everything else is ignored. Assumes the 0x82 long-form outer length. */
 static void *listen_thread(void *arg)
 {
     (void)arg;
@@ -176,6 +190,8 @@ static void *listen_thread(void *arg)
 
 static int s_fail;
 
+/* Submits one trap job (JSON request) and waits up to 5 s for it; returns the result's "sent"
+ * count (-1 if there is no result) and counts a failure unless the job ends in state "done". */
 static int run_job(const char *json)
 {
     cJSON *in = cJSON_Parse(json);
@@ -208,6 +224,7 @@ int main(void)
     snmp_agent_user_t u = { .name = "shades", .auth = SNMP_AGENT_AUTH_SHA, .priv = SNMP_AGENT_PRIV_AES };
     snmp_agent_add_user(&u, "authpass1", "privpass1", msg, sizeof(msg));
 
+    /* the loopback receiver's socket is made with the real socket() so it is not counted */
     s_lsock = __real_socket(AF_INET, SOCK_DGRAM, 0);
     struct sockaddr_in a = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
     bind(s_lsock, (struct sockaddr *)&a, sizeof(a));
@@ -256,6 +273,7 @@ int main(void)
     snap_t s2 = snap();
     show("warm-up: 10 jobs", s1, s2);
 
+    /* measured phase: 4 more of each kind; the inform to port 9 (k == 4) is expected to time out */
     long int_allocs = 0, int_live = 0;
     for (int k = 0; k < 5; k++) {
         snap_t b = snap();

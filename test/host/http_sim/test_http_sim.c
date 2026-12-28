@@ -1,4 +1,13 @@
 // Host tests for components/http_sim (built with ASan/UBSan by the Makefile).
+//
+// Run: `make test` in this directory, i.e. test_http_sim <fixtures dir> <TLS output dir>.
+// The core runs on its POSIX port (port_posix.c / hs_port_posix.h): the "SD card" is a mkdtemp
+// directory under /tmp, the clock and key/value store are fakes the tests control, and responses
+// are written into an in-memory fake connection instead of a socket. Covered: path normalization and
+// helpers, routes.json validation fixtures, route matching, www/ static files, send failures,
+// snapshot swaps, live edits/save/conflict, profiles and card removal, late card insertion, and
+// (test_tls.c, or the SKIPPED stub) TLS. Set HS_VERBOSE=1 for the core's log output.
+// Checks are non-fatal; the exit code is 1 if any failed.
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <stdarg.h>
@@ -10,8 +19,8 @@
 #include "hs_core.h"
 #include "hs_port_posix.h"
 
-static int s_checks, s_failures;
-static char s_root[256];
+static int s_checks, s_failures;   // CHECK totals (test_tls.c adds via hs_test_checks)
+static char s_root[256];           // temporary directory standing in for the SD card
 static const char *s_fixtures = "fixtures";
 
 #define CHECK(cond, ...) do { \
@@ -29,6 +38,7 @@ static const char *s_fixtures = "fixtures";
 
 // ---- files under the fake card ----
 
+// mkdir -p for a path relative to the card root.
 static void mkdirs(const char *rel)
 {
     char p[512];
@@ -39,6 +49,7 @@ static void mkdirs(const char *rel)
     mkdir(p, 0755);
 }
 
+// Writes a file on the card (creating parent dirs); exits with status 2 on failure.
 static void put_file(const char *rel, const void *data, size_t len)
 {
     char p[512];
@@ -58,6 +69,7 @@ static void put_text(const char *rel, const char *text)
     put_file(rel, text, strlen(text));
 }
 
+// Reads a whole file into a NUL-terminated malloc'd buffer (caller frees); NULL if missing.
 static char *read_file(const char *path, size_t *len)
 {
     FILE *f = fopen(path, "rb");
@@ -89,6 +101,8 @@ static bool card_exists(const char *rel)
 
 // ---- a fake connection ----
 
+// Sink context: accumulates everything hs_serve sends, records requested delays instead of
+// sleeping, and can simulate a client that disconnects on the n-th send.
 typedef struct {
     char *data;
     size_t len, cap;
@@ -116,6 +130,7 @@ static void conn_sleep(void *ctx, uint32_t ms)
     ((conn_t *)ctx)->slept += ms;
 }
 
+// A parsed response: status code, raw head (up to and including the blank line), body view into c.data.
 typedef struct {
     int status;
     char head[4096];
@@ -132,6 +147,8 @@ static void resp_free(resp_t *r)
     memset(r, 0, sizeof(*r));
 }
 
+// Serves one request (ae = Accept-Encoding, may be NULL) through hs_serve into r and splits the
+// output at the first CRLFCRLF into head and body; status is parsed from "HTTP/1.1 NNN".
 static void request(resp_t *r, const char *method, const char *uri, const char *ae)
 {
     memset(r, 0, sizeof(*r));
@@ -173,6 +190,7 @@ static bool has_header(const resp_t *r, const char *name)
     return strcasestr(r->head, key) != NULL;
 }
 
+// Moves the fake clock past the core's card poll interval, so the next request re-checks the card.
 static void next_poll(void)
 {
     hs_posix_advance_ms(HS_POLL_INTERVAL_MS + 1);
@@ -190,6 +208,7 @@ static void touch_back(const char *rel, int seconds)
     if (system(cmd) != 0) fprintf(stderr, "touch failed\n");
 }
 
+// Restarts the core with an empty key/value store and the card present.
 static void reset_core(void)
 {
     hs_core_deinit();
@@ -201,6 +220,8 @@ static void reset_core(void)
 
 // ======================================================================================
 
+// Pure helpers: target normalization (percent-decoding, dot segments, rejected traversal/control
+// bytes), relative body_file paths, Accept-Encoding gzip negotiation, MIME types, profile names, Allow.
 static void test_paths(void)
 {
     static const struct { const char *in, *out; bool trailing; } ok[] = {
@@ -423,6 +444,8 @@ static const char *s_lab_routes =
 
 static unsigned char s_blob[20000];
 
+// Creates the "lab" profile (routes, data/ and www/ files, a tls/key.pem that must never be served)
+// and a one-route "default" profile on the fake card.
 static void make_lab(void)
 {
     put_text("http/lab/routes.json", s_lab_routes);
@@ -440,6 +463,7 @@ static void make_lab(void)
     put_text("http/default/routes.json", "[{\"method\": \"GET\", \"path\": \"/\", \"body\": \"default profile\"}]");
 }
 
+// Route matching on the lab profile: methods, wildcards, body_file, status/headers, delays, HEAD/405.
 static void test_matching(void)
 {
     reset_core();
@@ -610,6 +634,8 @@ static void test_matching(void)
     }
 }
 
+// Static files from www/ (index.html, .gz variants, MIME types, the test-a-route API). Runs on the lab
+// profile left selected by test_matching (no reset_core here).
 static void test_www(void)
 {
     resp_t r;
@@ -773,6 +799,7 @@ static void test_snapshot_swap(void)
 
 // ---- live edits, save, reload, conflict ----
 
+// Number of routes in the live table (http_sim_list_routes).
 static int route_count(void)
 {
     cJSON *l = http_sim_list_routes();
@@ -781,6 +808,7 @@ static int route_count(void)
     return n;
 }
 
+// The core's "state" field from http_sim_status() (static buffer).
 static const char *state(void)
 {
     static char s[32];
@@ -790,6 +818,8 @@ static const char *state(void)
     return s;
 }
 
+// Route edits through the API: upsert/insert/replace, hit counters, save, discard, conflict with a
+// changed file on the card, interrupted-save recovery, broken or deleted routes.json.
 static void test_live_edit(void)
 {
     reset_core();
@@ -961,6 +991,7 @@ static void test_live_edit(void)
     CHECK_INT(route_count(), 11);
 }
 
+// Profile selection and persistence, unsaved-edit protection, card removal/insertion, counters, config.
 static void test_card_and_profiles(void)
 {
     reset_core();
@@ -1070,6 +1101,7 @@ static void test_late_card(void)
 
 void test_tls(const char *out_dir);     // test_tls.c (or the SKIPPED stub)
 
+// argv[1]: fixtures dir (default "fixtures"), argv[2]: TLS output dir (default /tmp/hs_tls_out).
 int main(int argc, char **argv)
 {
     if (argc > 1) s_fixtures = argv[1];

@@ -5,6 +5,8 @@
 // Europe/Bucharest time, base64.
 //
 // Usage: test_audio <fixture dir>   (MP3 fixtures from gen_fixtures.sh; skipped if absent)
+// Normally run via `make test` in this directory (builds libhelix, generates fixtures, then runs
+// this and the TSan ring test). Exit code 1 if any check failed.
 #include <math.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -15,18 +17,22 @@
 #include <unistd.h>
 #include "au_core.h"
 
+// POSIX port hooks (port_posix.c): the fake SD card root and the wall clock.
 void au_posix_set_root(const char *root);
 void au_posix_set_wall(time_t t, bool valid);
 
+// Non-fatal checks: failures are counted and printed, the test carries on.
 static int g_fail, g_checks;
 #define CHECK(c, ...) do { g_checks++; if (!(c)) { g_fail++; printf("FAIL %s:%d: %s: ", __FILE__, __LINE__, #c); \
     printf(__VA_ARGS__); printf("\n"); } } while (0)
 #define CHECKQ(c) CHECK(c, "%s", "")
 
-static const char *ROOT = "/tmp/au_card_test";
+static const char *ROOT = "/tmp/au_card_test";   // stands in for the SD card; recreated by main()
 static uint32_t rng = 12345;
+// Deterministic LCG for test data (24-bit output).
 static uint32_t rnd(void) { rng = rng * 1664525u + 1013904223u; return rng >> 8; }
 
+// File helpers: vpath is a card path ("/x.wav") mapped under ROOT; write_file exits on failure.
 static void abs_of(const char *vpath, char *out, size_t len) { snprintf(out, len, "%s%s", ROOT, vpath); }
 
 static void write_file(const char *vpath, const void *d, size_t n)
@@ -63,6 +69,7 @@ static uint64_t file_size(const char *vpath)
 // ---------------------------------------------------------------------------------------
 // Ring buffer
 // ---------------------------------------------------------------------------------------
+// Single-threaded ring semantics: size validation, partial writes/reads, wrap-around.
 static void test_ring_basic(void)
 {
     au_ring_t r;
@@ -85,6 +92,8 @@ static void test_ring_basic(void)
     au_ring_deinit(&r);
 }
 
+// Two-thread stress: the producer writes a position-derived byte pattern in random-sized pieces,
+// the consumer reads random-sized pieces and counts bytes that do not match it.
 typedef struct { au_ring_t *r; uint64_t total; int whole; uint64_t bad; } stress_t;
 
 static void *producer(void *arg)
@@ -127,6 +136,7 @@ static void *consumer(void *arg)
     return NULL;
 }
 
+// 20 MB through a 4 KB ring with one producer and one consumer thread.
 static void test_ring_stress(void)
 {
     au_ring_t r;
@@ -166,6 +176,7 @@ static void test_ring_frames(void)
 // ---------------------------------------------------------------------------------------
 // WAV building helpers
 // ---------------------------------------------------------------------------------------
+// Growable byte buffer with little-endian writers and RIFF chunk helper (id, size, data, pad byte).
 typedef struct { uint8_t *b; size_t n, cap; } buf_t;
 static void put(buf_t *b, const void *d, size_t n)
 {
@@ -201,6 +212,8 @@ static int16_t enc_sample(uint8_t *p, int16_t s, uint16_t format, uint16_t bits)
     }
 }
 
+// WAV to build: format tag (1 PCM, 3 float), layout, and flags for unusual chunk layouts
+// (WAVE_FORMAT_EXTENSIBLE, LIST/fact chunks, odd-sized junk, data before fmt, bad block align).
 typedef struct {
     uint16_t format, bits, channels;
     uint32_t rate;
@@ -278,6 +291,8 @@ static int16_t *decode_src(const char *vpath, au_src_info_t *info, size_t *n, in
     return out;
 }
 
+// Every supported PCM/float format x mono/stereo x common rates x chunk-layout variants, decoded
+// through au_src and compared with the expected samples.
 static void test_wav_formats(void)
 {
     const struct { uint16_t fmt, bits; } F[] = { { 1, 8 }, { 1, 16 }, { 1, 24 }, { 1, 32 }, { 3, 32 } };
@@ -369,6 +384,8 @@ static void test_wav_writer_roundtrip(void)
     CHECKQ(au_wavw_open(&w, "/nodir/x.wav", 16000, 1, 16) != AU_OK);
 }
 
+// Truncated, malformed and hostile WAV headers must fail cleanly; then random mutations of valid
+// files (ASan/UBSan catch any out-of-bounds access).
 static void test_wav_corrupt(void)
 {
     au_io_t io;
@@ -513,6 +530,7 @@ static void test_wav_repair(void)
 // ---------------------------------------------------------------------------------------
 // DSP
 // ---------------------------------------------------------------------------------------
+// Magnitude of frequency f in x (Goertzel algorithm), normalised to roughly the sine amplitude.
 static double goertzel_mag(const int16_t *x, size_t n, double f, double rate)
 {
     double w = 2 * M_PI * f / rate, c = 2 * cos(w), s1 = 0, s2 = 0;
@@ -520,6 +538,8 @@ static double goertzel_mag(const int16_t *x, size_t n, double f, double rate)
     return sqrt(s1 * s1 + s2 * s2 - c * s1 * s2) / (n / 2.0);
 }
 
+// Resampler on 1 s 1 kHz tones for up/down/identity rate pairs: output length, chunked == one shot,
+// tone kept with little energy elsewhere.
 static void test_resampler(void)
 {
     const uint32_t pairs[][2] = { { 44100, 16000 }, { 16000, 48000 }, { 48000, 44100 }, { 22050, 16000 }, { 8000, 48000 },
@@ -563,6 +583,7 @@ static void test_resampler(void)
     }
 }
 
+// Downmix, mono conversion, volume and mixer saturation, level meter.
 static void test_convert_mix(void)
 {
     int16_t st[8] = { 1000, -1000, 32767, 32767, -32768, -32768, 100, 300 };
@@ -612,6 +633,7 @@ static double zc_freq(const int16_t *x, size_t n, uint32_t rate)
     return zc * (double)rate / (2.0 * n);
 }
 
+// Beep patterns: number of tones, their frequencies (zero crossings) and durations.
 static void test_beeps(void)
 {
     const uint32_t rate = 48000;
@@ -684,6 +706,8 @@ static void test_beeps(void)
 // ---------------------------------------------------------------------------------------
 // MP3
 // ---------------------------------------------------------------------------------------
+// Decodes a whole MP3 file with au_mp3 at its native rate/channels (interleaved s16, caller frees);
+// errs gets the decoder's count of skipped/bad frames.
 static int16_t *decode_mp3_native(const char *path_abs, au_mp3_info_t *info, size_t *frames, uint16_t *chans, uint32_t *errs,
                                   int *err)
 {
@@ -737,6 +761,8 @@ static int best_lag(const int16_t *a, size_t na, const int16_t *b, size_t nb, in
     return bl;
 }
 
+// For each fixture in manifest.txt: decode with libhelix and compare with ffmpeg's reference decode
+// after aligning by cross-correlation. Skipped when the fixtures are missing.
 static void test_mp3(const char *fix)
 {
     char man[512];
@@ -893,6 +919,7 @@ static void test_mp3(const char *fix)
 // ---------------------------------------------------------------------------------------
 // Sources at odd rates, names, base64
 // ---------------------------------------------------------------------------------------
+// Output rate choice for unusual input rates, 96 kHz stereo WAV resampled to 48 kHz, non-audio input.
 static void test_src_rates(void)
 {
     CHECKQ(au_pick_out_rate(44100) == 44100 && au_pick_out_rate(11025) == 11025);
@@ -917,12 +944,14 @@ static void test_src_rates(void)
     CHECKQ(au_src_open(&io, &s, &info) == AU_ERR_FORMAT);
 }
 
+// au_rec_name() clash check: does the card path exist.
 static bool exists_cb(const char *vpath, void *arg)
 {
     (void)arg;
     return au_fexists(vpath);
 }
 
+// Recording file names: local time with DST, same-second clashes, counter names when the clock is unset.
 static void test_names(void)
 {
     setenv("TZ", "EET-2EEST,M3.5.0/3,M10.5.0/4", 1);   // Europe/Bucharest
@@ -963,6 +992,8 @@ static void test_names(void)
     CHECKQ(au_rec_name(tiny, sizeof(tiny), "/recordings", winter, true, 0, NULL, NULL) == AU_ERR_INVALID);
 }
 
+// Base64 decoder against a reference encoder (random data, with and without line breaks), plus
+// invalid input.
 static void test_b64(void)
 {
     static const char tbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";

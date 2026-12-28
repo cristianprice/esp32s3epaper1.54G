@@ -3,6 +3,7 @@
 #include <stdint.h>
 #include <string.h>
 
+/* Frame being built: bytes and length. No bounds checks: callers keep frames under 4 KB. */
 typedef struct {
     uint8_t b[4096];
     size_t n;
@@ -11,6 +12,7 @@ typedef struct {
 /* length form for every TLV the builder writes: 0 minimal, 2 = 0x82 hh ll, 4 = 0x84 00 00 hh ll */
 static int fr_len_form;
 
+/* Appends n raw bytes. */
 static inline void fr_put(fr_buf_t *o, const void *p, size_t n)
 {
     if (n) {
@@ -19,6 +21,7 @@ static inline void fr_put(fr_buf_t *o, const void *p, size_t n)
     o->n += n;
 }
 
+/* Appends a BER TLV (X.690): tag, length in the form selected by fr_len_form, value. */
 static inline void fr_tlv(fr_buf_t *o, uint8_t tag, const void *v, size_t n)
 {
     uint8_t h[8] = { tag };
@@ -43,6 +46,7 @@ static inline void fr_tlv(fr_buf_t *o, uint8_t tag, const void *v, size_t n)
     fr_put(o, v, n);
 }
 
+/* INTEGER (0x02) with a single content byte; OCTET STRING (0x04). */
 static inline void fr_int(fr_buf_t *o, uint8_t v) { fr_tlv(o, 0x02, &v, 1); }
 
 static inline void fr_str(fr_buf_t *o, const void *s, size_t n) { fr_tlv(o, 0x04, s, n); }
@@ -66,6 +70,8 @@ static inline void fr_pdu(fr_buf_t *o, uint8_t pdu_tag)
     fr_tlv(o, pdu_tag, pdu.b, pdu.n);
 }
 
+/* Whole v1/v2c message (RFC 3416 / RFC 1901): SEQUENCE { version, community, GetRequest }.
+ * version is the wire value (0 = v1, 1 = v2c). */
 static inline void fr_v2c(fr_buf_t *out, uint8_t version, const char *community, size_t clen)
 {
     fr_buf_t m = { 0 };
@@ -76,6 +82,7 @@ static inline void fr_v2c(fr_buf_t *out, uint8_t version, const char *community,
     fr_tlv(out, 0x30, m.b, m.n);
 }
 
+/* Parameters of a v3 message; the USM and context fields are filled with 'A' bytes of the given lengths. */
 typedef struct {
     const char *eid;
     size_t eid_len;
@@ -86,6 +93,8 @@ typedef struct {
     int gd_extra;   /* added to msgGlobalData's declared length (decoy test) */
 } fr_v3_t;
 
+/* Whole v3 message (RFC 3412 section 6, USM parameters per RFC 3414 section 2.4), unencrypted
+ * scopedPDU carrying a GetRequest. */
 static inline void fr_v3(fr_buf_t *out, const fr_v3_t *a)
 {
     static char fill[2048];
