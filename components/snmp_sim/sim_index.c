@@ -1,5 +1,19 @@
 /* Dataset index: sorted OID keys with file offsets (full), or every Nth record of a sorted file
- * (sparse). Values stay in the file and are parsed on demand. */
+ * (sparse). Values stay in the file and are parsed on demand.
+ *
+ * Memory: entries and keys live in fixed-size PSRAM chunks (sim_store_t, see sim_internal.h);
+ * each entry is SIM_ENT_SIZE bytes: key offset, record offset, record length (24 bits) and key
+ * length (8 bits, so keys longer than 255 bytes are rejected).
+ *
+ * Threading: a build runs in one task (the background worker, or the caller for a save or a
+ * synchronous build) on private data, so it needs no lock; the finished index is read-only.
+ * Lookups and iteration only read the index; block reads go through the (locked) block cache,
+ * and the caller serializes use of the sim_io_t scratch buffers.
+ *
+ * Full mode: every record has an entry; an unsorted file is sorted in the index, and duplicate
+ * OIDs keep the later record. Sparse mode (chosen when the full index would exceed its budget):
+ * only every Nth record of a file sorted by OID; a lookup scans the file from the nearest
+ * checkpoint. */
 #include <inttypes.h>
 #include <stdarg.h>
 #include <stdlib.h>
@@ -7,10 +21,13 @@
 #include <sys/stat.h>
 #include "sim_internal.h"
 
+/* Reader window: the longest record plus room for the following lines. */
 #define RD_CAP (SNMP_SIM_RECORD_MAX + 4096)
 
 /* ---------------- messages ---------------- */
 
+/* Counts every message, but keeps the text of only the first SNMP_SIM_MSG_MAX (array allocated
+ * on first use). */
 void sim_msgs_add(sim_msgs_t *ms, bool error, uint32_t line, const char *fmt, ...)
 {
     if (error) ms->errors++;
@@ -37,16 +54,19 @@ void sim_msgs_free(sim_msgs_t *ms)
 
 /* ---------------- chunked storage ---------------- */
 
+/* Address of entry i (entry chunk i >> SIM_EC_SHIFT). */
 static inline uint8_t *st_ent(const sim_store_t *st, uint32_t i)
 {
     return st->ec[i >> SIM_EC_SHIFT] + (size_t)(i & (SIM_EC_N - 1)) * SIM_ENT_SIZE;
 }
 
+/* Address of the key at arena offset koff (chunk << SIM_AC_SHIFT | offset). */
 static inline const uint8_t *st_key(const sim_store_t *st, uint32_t koff)
 {
     return st->ac[koff >> SIM_AC_SHIFT] + (koff & (SIM_AC_SIZE - 1));
 }
 
+/* Grows a chunk pointer array (doubling) to hold at least `need` pointers. */
 static bool grow_ptrs(uint8_t ***arr, uint32_t *cap, uint32_t need)
 {
     if (need <= *cap) return true;
@@ -58,6 +78,8 @@ static bool grow_ptrs(uint8_t ***arr, uint32_t *cap, uint32_t need)
     return true;
 }
 
+/* Appends an entry: starts a new entry chunk every SIM_EC_N entries and a new arena chunk when
+ * the key does not fit in the current one (keys never span chunks). false = out of memory. */
 static bool st_push(sim_store_t *st, const uint8_t *key, size_t kl, uint32_t roff, uint32_t rlen)
 {
     if ((st->n & (SIM_EC_N - 1)) == 0) {
@@ -119,6 +141,7 @@ static size_t st_bytes(const sim_store_t *st)
 /* Estimate during the build (entries + keys), compared against the budget. */
 static size_t st_estimate(const sim_store_t *st) { return (size_t)st->n * SIM_ENT_SIZE + st->keys; }
 
+/* Unpacks entry i into key offset/length and record offset/length. */
 static inline void ent_read(const sim_store_t *st, uint32_t i, uint32_t *koff, uint32_t *klen,
                             uint32_t *roff, uint32_t *rlen)
 {
@@ -136,6 +159,7 @@ static inline void ent_get(const sim_index_t *ix, uint32_t i, uint32_t *koff, ui
     ent_read(&ix->st, i, koff, klen, roff, rlen);
 }
 
+/* Compares entry i's key with `key` (memcmp order = OID order). */
 static int ent_cmp_key(const sim_index_t *ix, uint32_t i, const uint8_t *key, size_t klen)
 {
     uint32_t ko, kl, ro, rl;
@@ -158,6 +182,7 @@ static uint32_t ix_bound(const sim_index_t *ix, const uint8_t *key, size_t klen,
 
 /* ---------------- build ---------------- */
 
+/* Reader source for the build: sequential reads of the open file, seeking only when needed. */
 typedef struct {
     FILE    *f;
     uint32_t fpos;
@@ -194,6 +219,7 @@ static void st_swap(sim_store_t *st, uint32_t i, uint32_t j)
     memcpy(st_ent(st, j), t, SIM_ENT_SIZE);
 }
 
+/* Heapsort sift-down of `root` within the first n entries. */
 static void sift(sim_store_t *st, uint32_t root, uint32_t n)
 {
     for (;;) {
@@ -235,8 +261,10 @@ static bool st_sparsify(sim_store_t *st, uint32_t step)
     return true;
 }
 
+/* Last index id handed out; see the atomic increment in sim_index_build(). */
 static uint32_t g_index_id;
 
+/* Per-build scratch, heap-allocated (PSRAM) rather than on the caller's task stack. */
 typedef struct {
     uint32_t oid[SNMP_SIM_OID_MAX];
     snmp_sim_value_t val;
@@ -245,6 +273,13 @@ typedef struct {
     char msg[SNMP_SIM_MSG_TEXT];
 } bscratch_t;
 
+/* Streams the file once through the record reader and builds the index:
+ * - every record is parsed (to validate it and get its OID); problems become messages;
+ * - while the estimate (entries + keys) exceeds the budget, o->reclaim may free other indexes;
+ *   if it is still too large, the index turns sparse (only possible for a sorted file);
+ * - a full index of an unsorted file is heapsorted afterwards, then deduplicated (later wins).
+ * The file is closed at the end; the block cache reopens it on demand. Returns NULL on fatal
+ * errors (cannot open, out of memory, cancelled, unsorted and too large). */
 sim_index_t *sim_index_build(const sim_build_opts_t *o, sim_msgs_t *msgs)
 {
     uint32_t t0 = ssp_now_ms();
@@ -286,6 +321,7 @@ sim_index_t *sim_index_build(const sim_build_opts_t *o, sim_msgs_t *msgs)
     uint32_t ordinal = 0, uniq = 0, symbolic = 0, dups = 0, skipped = 0, prev_line = 0;
     sim_rec_t rec;
     uint32_t polled = 0;
+    /* Sorted order and duplicates are checked against the previous record only. */
     while (sim_rd_next(&rd, &rec)) {
         if (o->cancel && (++polled & 255) == 0 && o->cancel(o->cancel_ctx)) {
             sim_msgs_add(msgs, true, 0, "indexing stopped: the file is being replaced");
@@ -353,7 +389,7 @@ sim_index_t *sim_index_build(const sim_build_opts_t *o, sim_msgs_t *msgs)
                 }
                 sparse = true;
             }
-        } else if (ordinal % step == 0) {
+        } else if (ordinal % step == 0) {   /* sparse: one checkpoint every `step` records */
             if (!st_push(&st, sc->key, kl, rec.off, rec.len)) {
                 sim_msgs_add(msgs, true, 0, "out of memory");
                 goto fail;
@@ -444,6 +480,8 @@ fail:
     return NULL;
 }
 
+/* Frees the index. One that was read through the block cache must be dropped from it first
+ * (sim_cache_drop; snmp_sim.c does both in idx_destroy). */
 void sim_index_free(sim_index_t *ix)
 {
     if (!ix) return;
@@ -456,6 +494,7 @@ void sim_index_free(sim_index_t *ix)
 
 /* ---------------- lookup ---------------- */
 
+/* Reader source for lookups and iteration: reads through the block cache. */
 typedef struct {
     sim_cache_t *cache;
     sim_index_t *ix;
@@ -477,6 +516,9 @@ static bool parse_hit(const sim_index_t *ix, const char *p, size_t n, sim_hit_t 
     return true;
 }
 
+/* GET (exact) or GETNEXT lookup. Every record read back is re-parsed and its key compared with
+ * the index entry: a mismatch, a short read or an unparseable record means the file changed
+ * since the build, reported as SIM_LK_STALE (the caller re-indexes). */
 sim_lk_t sim_index_lookup(sim_index_t *ix, sim_io_t *io, const uint8_t *key, size_t klen,
                           bool exact, sim_hit_t *hit)
 {
@@ -554,6 +596,10 @@ sim_lk_t sim_index_lookup(sim_index_t *ix, sim_io_t *io, const uint8_t *key, siz
 
 /* ---------------- iteration (save) ---------------- */
 
+/* Calls cb for every OID in order, once per OID (the later of duplicates). Full mode walks the
+ * entries; sparse mode scans the file from the first checkpoint, holding each record back until
+ * the next one shows it is not followed by a duplicate. Returns false on out of memory or when
+ * the file no longer matches the index; true also when cb stopped early. */
 bool sim_index_foreach(sim_index_t *ix, sim_cache_t *cache, sim_iter_cb cb, void *ctx)
 {
     uint8_t *buf = ssp_malloc(RD_CAP);

@@ -1,4 +1,5 @@
-/* POSIX port for host tests (pthreads, CLOCK_MONOTONIC plus a test offset). */
+/* POSIX port for host tests (pthreads, CLOCK_MONOTONIC plus a test offset). Compiled only off
+ * ESP-IDF; plain malloc stands in for PSRAM. */
 #ifndef ESP_PLATFORM
 #define _GNU_SOURCE
 #include "snmp_sim_port.h"
@@ -32,6 +33,7 @@ void ssp_mutex_destroy(ssp_mutex_t *m)
     free(m);
 }
 
+/* Absolute CLOCK_REALTIME deadline ms from now (pthread timed waits use CLOCK_REALTIME). */
 static void deadline(struct timespec *ts, uint32_t ms)
 {
     clock_gettime(CLOCK_REALTIME, ts);
@@ -50,6 +52,7 @@ bool ssp_mutex_lock(ssp_mutex_t *m, uint32_t timeout_ms)
 
 void ssp_mutex_unlock(ssp_mutex_t *m) { pthread_mutex_unlock(&m->m); }
 
+/* Binary event (auto-reset): a mutex, a condition variable and a flag. */
 struct ssp_event { pthread_mutex_t m; pthread_cond_t c; bool set; };
 
 ssp_event_t *ssp_event_create(void)
@@ -77,6 +80,7 @@ void ssp_event_signal(ssp_event_t *e)
     pthread_mutex_unlock(&e->m);
 }
 
+/* Waits up to timeout_ms for the flag and clears it; true if it was set. */
 bool ssp_event_wait(ssp_event_t *e, uint32_t timeout_ms)
 {
     struct timespec ts;
@@ -91,6 +95,7 @@ bool ssp_event_wait(ssp_event_t *e, uint32_t timeout_ms)
     return got;
 }
 
+/* Detached pthread; name, stack size and priority are ignored on the host. */
 struct task_start { ssp_task_fn fn; void *arg; };
 
 static void *task_tramp(void *p)
@@ -131,5 +136,6 @@ int ssp_fsync(FILE *f)
     return fsync(fileno(f));
 }
 
+/* POSIX rename() replaces dst atomically. */
 int ssp_replace(const char *tmp, const char *dst) { return rename(tmp, dst); }
 #endif

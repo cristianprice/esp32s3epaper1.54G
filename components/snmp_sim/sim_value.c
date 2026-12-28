@@ -1,4 +1,14 @@
-/* OID keys, record parsers (.snmprec and snmpwalk -On) and formatters. */
+/* OID keys, record parsers (.snmprec and snmpwalk -On) and formatters.
+ *
+ * Pure functions with no global state and no locking: safe to call from any task. They run on
+ * the SNMP receive task's stack too (lookups parse records on demand), so large buffers are
+ * avoided here; the caller supplies the snmp_sim_value_t and message buffers.
+ *
+ * Formats:
+ * - snmprec (snmpsim): "OID|tag|value", tag = decimal ASN.1 tag, optional 'x' suffix for a hex
+ *   value and optional ":module" (snmpsim variation module, served here as a static value).
+ * - walk: net-snmp `snmpwalk -On` output, "OID = TYPE: value", possibly multi-line (the record
+ *   reader joins the lines). */
 #include <inttypes.h>
 #include <stdarg.h>
 #include <stdlib.h>
@@ -11,6 +21,7 @@ static bool is_digit(char c) { return c >= '0' && c <= '9'; }
 static bool is_alpha(char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); }
 static bool is_ws(char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; }
 
+/* Value of a hex digit, -1 if c is not one. */
 static int hexval(char c)
 {
     if (c >= '0' && c <= '9') return c - '0';
@@ -19,6 +30,7 @@ static int hexval(char c)
     return -1;
 }
 
+/* Formats a parse message into msg (no-op when msg is NULL, as for lookups). */
 static void setmsg(char *msg, size_t msgn, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
 static void setmsg(char *msg, size_t msgn, const char *fmt, ...)
 {
@@ -35,6 +47,7 @@ static bool has_prefix(const char *s, size_t n, const char *p)
     return n >= l && memcmp(s, p, l) == 0;
 }
 
+/* ASCII case-insensitive has_prefix(). */
 static bool has_prefix_ci(const char *s, size_t n, const char *p)
 {
     size_t l = strlen(p);
@@ -48,7 +61,7 @@ static bool has_prefix_ci(const char *s, size_t n, const char *p)
     return true;
 }
 
-/* Unsigned decimal at s[*i]; advances *i. */
+/* Unsigned decimal at s[*i]; advances *i. false on no digit or a value above max. */
 static bool parse_u64(const char *s, size_t n, size_t *i, uint64_t max, uint64_t *out)
 {
     size_t j = *i;
@@ -65,6 +78,7 @@ static bool parse_u64(const char *s, size_t n, size_t *i, uint64_t max, uint64_t
     return true;
 }
 
+/* Signed 32-bit decimal with optional sign at s[*i]; advances *i. */
 static bool parse_i32(const char *s, size_t n, size_t *i, int32_t *out)
 {
     size_t j = *i;
@@ -77,6 +91,7 @@ static bool parse_i32(const char *s, size_t n, size_t *i, int32_t *out)
     return true;
 }
 
+/* Index of the first non-whitespace char at or after i. */
 static size_t skip_ws(const char *s, size_t n, size_t i)
 {
     while (i < n && is_ws(s[i])) i++;
@@ -112,6 +127,7 @@ static bool parse_hex(const char *s, size_t n, uint8_t *out, size_t cap, uint16_
     return parse_hex_t(s, n, out, cap, len, NULL);
 }
 
+/* Dotted quad "a.b.c.d" into 4 bytes (network order); trailing whitespace allowed. */
 static bool parse_ipv4(const char *s, size_t n, uint8_t *out)
 {
     size_t i = 0;
@@ -140,6 +156,8 @@ bool sim_is_printable(const uint8_t *p, size_t n)
 
 /* ---------------- OID keys ---------------- */
 
+/* Encodes an OID as a sortable key (scheme in sim_internal.h); key needs SIM_KEY_MAX bytes.
+ * Returns the key length. */
 size_t sim_key_encode(const uint32_t *oid, size_t n, uint8_t *key)
 {
     size_t k = 0;
@@ -170,6 +188,8 @@ size_t sim_key_encode(const uint32_t *oid, size_t n, uint8_t *key)
     return k;
 }
 
+/* Inverse of sim_key_encode(). Returns the number of sub-identifiers, 0 on a truncated key or
+ * more than `max` sub-identifiers. */
 size_t sim_key_decode(const uint8_t *key, size_t klen, uint32_t *oid, size_t max)
 {
     size_t n = 0;
@@ -190,6 +210,7 @@ size_t sim_key_decode(const uint8_t *key, size_t klen, uint32_t *oid, size_t max
     return n;
 }
 
+/* memcmp order, a shorter key first when it is a prefix: lexicographic OID order. */
 int sim_key_cmp(const uint8_t *a, size_t al, const uint8_t *b, size_t bl)
 {
     size_t m = al < bl ? al : bl;
@@ -200,6 +221,8 @@ int sim_key_cmp(const uint8_t *a, size_t al, const uint8_t *b, size_t bl)
 
 /* ---------------- OID text ---------------- */
 
+/* Stops at the first char that does not continue the OID (a '.' must be followed by a digit),
+ * so it also parses the OID at the start of a record. */
 bool sim_oid_parse_n(const char *s, size_t n, uint32_t *oid, size_t *len, size_t *used)
 {
     size_t i = 0, k = 0;
@@ -225,6 +248,8 @@ bool snmp_sim_oid_parse(const char *text, uint32_t *oid, size_t *oid_len)
     return only_ws(text, n, used);
 }
 
+/* Dotted decimal without a leading dot. On overflow the output stops at the last whole
+ * sub-identifier that fits; returns the length written. */
 size_t snmp_sim_oid_format(const uint32_t *oid, size_t oid_len, char *buf, size_t n)
 {
     size_t k = 0;
@@ -240,6 +265,7 @@ size_t snmp_sim_oid_format(const uint32_t *oid, size_t oid_len, char *buf, size_
 
 /* ---------------- typed value text ---------------- */
 
+/* The ASN.1 tags snmp_sim supports (snmp_sim_type_t). */
 static bool valid_type(unsigned t)
 {
     switch (t) {
@@ -339,6 +365,8 @@ static bool module_arg(const char *s, size_t n, const char *key, const char **v,
     return false;
 }
 
+/* One snmprec line "OID|tag[x][:module]|value". A symbolic OID is reported as
+ * SIM_REC_SYMBOLIC so the caller can give a specific hint. */
 static sim_rec_status_t parse_snmprec(const char *rec, size_t n, uint32_t *oid, size_t *oid_len,
                                       snmp_sim_value_t *val, char *msg, size_t msgn, bool *warn)
 {
@@ -404,6 +432,7 @@ static sim_rec_status_t parse_snmprec(const char *rec, size_t n, uint32_t *oid, 
 }
 
 /* BITS: hex bytes, then (without MIBs) the numbers of the set bits, or labels "name(n)".
+ * The value is stored as OCTET STRING (BITS is an OCTET STRING on the wire, RFC 2578 7.1.4).
  * Kept small: this runs on the SNMP task stack. */
 #define BITS_MAX_TOK 96
 #define BITS_MAX_BYTES 32
@@ -449,6 +478,8 @@ static bool parse_bits(const char *s, size_t n, snmp_sim_value_t *val)
     return false;
 }
 
+/* "Opaque: Float: x" / "Opaque: Double: x" back into net-snmp's Opaque-wrapped encoding:
+ * extension tag 0x9F 0x78 (float, 4 bytes) or 0x9F 0x79 (double, 8 bytes), big-endian IEEE 754. */
 static void encode_float_opaque(snmp_sim_value_t *val, const char *s, size_t n, bool dbl)
 {
     char tmp[64];
@@ -481,6 +512,11 @@ static bool num_then_text(const char *s, size_t n, size_t i, bool *trailing)
     return true;
 }
 
+/* One snmpwalk -On record "OID = TYPE: value" (continuation lines already joined). Handles the
+ * net-snmp output forms: quoted/unquoted STRING, Hex-STRING (wrapped rows), enum "label(n)",
+ * numbers followed by units (warning), Timeticks "(n) d:hh:mm:ss.cc", Opaque Float/Double,
+ * BITS, "Wrong Type (should be X): " prefixes, and skips "No Such Object/Instance" and
+ * "No more variables". Values over SNMP_SIM_VALUE_MAX are truncated with a warning. */
 static sim_rec_status_t parse_walk(const char *rec, size_t n, uint32_t *oid, size_t *oid_len,
                                    snmp_sim_value_t *val, char *msg, size_t msgn, bool *warn)
 {
@@ -528,6 +564,7 @@ static sim_rec_status_t parse_walk(const char *rec, size_t n, uint32_t *oid, siz
     uint64_t u;
     bool trailing = false;
 
+/* AFTER(p): index just past prefix p and one optional space. TRUNCATED(): set the warning. */
 #define AFTER(p) (j = strlen(p), j < vl && v[j] == ' ' ? j + 1 : j)
 #define TRUNCATED() (setmsg(msg, msgn, "value longer than %d bytes, truncated", SNMP_SIM_VALUE_MAX), *warn = true)
     if (vl == 2 && v[0] == '"' && v[1] == '"') {
@@ -693,6 +730,8 @@ static sim_rec_status_t parse_walk(const char *rec, size_t n, uint32_t *oid, siz
     return SIM_REC_ERR;
 }
 
+/* Dispatches on the file format. *warn is set (if not NULL) when an OK record carries a
+ * warning in msg. */
 sim_rec_status_t sim_parse_record(snmp_sim_format_t fmt, const char *rec, size_t n,
                                   uint32_t *oid, size_t *oid_len, snmp_sim_value_t *val,
                                   char *msg, size_t msgn, bool *warn)
@@ -706,6 +745,7 @@ sim_rec_status_t sim_parse_record(snmp_sim_format_t fmt, const char *rec, size_t
     return st;
 }
 
+/* Both formats start with the dotted OID, so `fmt` is unused. */
 bool sim_parse_record_oid(snmp_sim_format_t fmt, const char *rec, size_t n, uint32_t *oid,
                           size_t *oid_len)
 {
@@ -738,6 +778,8 @@ static bool streq_ci(const char *a, const char *b)
     return strlen(a) == strlen(b) && has_prefix_ci(a, strlen(a), b);
 }
 
+/* Type names are matched case-insensitively except single letters; see snmp_sim.h for the
+ * accepted spellings. The text then follows the snmprec value rules (parse_typed). */
 snmp_sim_err_t snmp_sim_value_from_text(const char *type, const char *text, snmp_sim_value_t *val)
 {
     if (!type || !text || !val) return SNMP_SIM_ERR_INVALID;
@@ -781,6 +823,8 @@ snmp_sim_err_t snmp_sim_value_from_text(const char *type, const char *text, snmp
 
 /* ---------------- formatting ---------------- */
 
+/* Bounded string builder: b[0..n), k bytes used, always NUL terminated; trunc is set (and
+ * further output dropped) once something did not fit. */
 typedef struct { char *b; size_t n, k; bool trunc; } sb_t;
 
 static void sb_printf(sb_t *s, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
@@ -802,6 +846,7 @@ static void sb_putc(sb_t *s, char c)
     s->b[s->k] = 0;
 }
 
+/* Appends an OID; dot = with a leading dot (walk style). */
 static void sb_oid(sb_t *s, const uint32_t *oid, size_t n, bool dot)
 {
     for (size_t i = 0; i < n; i++) sb_printf(s, (dot || i) ? ".%" PRIu32 : "%" PRIu32, oid[i]);
@@ -816,6 +861,7 @@ static void sb_hex_netsnmp(sb_t *s, const uint8_t *p, size_t n)
     }
 }
 
+/* Decodes a net-snmp Opaque Float/Double (see encode_float_opaque); false for other Opaques. */
 static bool opaque_float(const snmp_sim_value_t *v, double *d, bool *dbl)
 {
     const uint8_t *p = v->v.bytes;
@@ -837,6 +883,7 @@ static bool opaque_float(const snmp_sim_value_t *v, double *d, bool *dbl)
     return false;
 }
 
+/* net-snmp style: "Timeticks: (n) [d day(s), ]h:mm:ss.cc" (n in centiseconds). */
 static void sb_timeticks(sb_t *s, uint32_t t)
 {
     uint32_t cs = t % 100, x = t / 100;
@@ -849,6 +896,7 @@ static void sb_timeticks(sb_t *s, uint32_t t)
     sb_printf(s, "%" PRIu32 ":%02" PRIu32 ":%02" PRIu32 ".%02" PRIu32, h, m, sec, cs);
 }
 
+/* Returns the length, or 0 if the buffer was too small or the type unknown. */
 size_t snmp_sim_format_walk(const uint32_t *oid, size_t oid_len, const snmp_sim_value_t *val,
                             char *buf, size_t n)
 {
@@ -900,6 +948,8 @@ size_t snmp_sim_format_walk(const uint32_t *oid, size_t oid_len, const snmp_sim_
     return s.trunc ? 0 : s.k;
 }
 
+/* Printable octets as text, anything else (and every Opaque) as lowercase hex with the 'x' tag
+ * suffix. Returns the length, or 0 if the buffer was too small or the type unknown. */
 size_t snmp_sim_format_snmprec(const uint32_t *oid, size_t oid_len, const snmp_sim_value_t *val,
                                char *buf, size_t n)
 {
@@ -939,6 +989,7 @@ size_t snmp_sim_format_snmprec(const uint32_t *oid, size_t oid_len, const snmp_s
     return s.trunc ? 0 : s.k;
 }
 
+/* Output may be truncated (unlike the record formatters, the partial text is returned). */
 size_t snmp_sim_value_to_text(const snmp_sim_value_t *val, char *buf, size_t n)
 {
     if (!n) return 0;
@@ -974,6 +1025,7 @@ size_t snmp_sim_value_to_text(const snmp_sim_value_t *val, char *buf, size_t n)
     return s.k;
 }
 
+/* [A-Za-z0-9._-]{1,SNMP_SIM_NAME_MAX}, not "." or ".." (the name becomes a file name). */
 bool snmp_sim_valid_name(const char *name)
 {
     if (!name) return false;

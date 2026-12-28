@@ -1,4 +1,5 @@
-/* ESP-IDF port: PSRAM allocations, FreeRTOS mutex/semaphore/task, esp_timer clock, FATFS replace. */
+/* ESP-IDF port: PSRAM allocations, FreeRTOS mutex/semaphore/task, esp_timer clock, FATFS replace.
+ * Compiled only on ESP-IDF (ESP_PLATFORM); port_posix.c is the host-test counterpart. */
 #ifdef ESP_PLATFORM
 #include "snmp_sim_port.h"
 #include <stdlib.h>
@@ -10,16 +11,20 @@
 #include "freertos/task.h"
 #include "freertos/idf_additions.h"
 
+/* Allocations always from PSRAM (MALLOC_CAP_SPIRAM), never internal RAM; size 0 is rounded up
+ * to 1 so a successful call never returns NULL. */
 void *ssp_malloc(size_t n) { return heap_caps_malloc(n ? n : 1, MALLOC_CAP_SPIRAM); }
 void *ssp_calloc(size_t n, size_t sz) { return heap_caps_calloc(n ? n : 1, sz ? sz : 1, MALLOC_CAP_SPIRAM); }
 void *ssp_realloc(void *p, size_t n) { return heap_caps_realloc(p, n ? n : 1, MALLOC_CAP_SPIRAM); }
 void ssp_free(void *p) { heap_caps_free(p); }
 
+/* ms to ticks; UINT32_MAX = wait forever. */
 static TickType_t ticks(uint32_t ms)
 {
     return ms == UINT32_MAX ? portMAX_DELAY : pdMS_TO_TICKS(ms);
 }
 
+/* Mutex = FreeRTOS mutex semaphore (priority inheritance); event = binary semaphore. */
 ssp_mutex_t *ssp_mutex_create(void) { return (ssp_mutex_t *)xSemaphoreCreateMutex(); }
 void ssp_mutex_destroy(ssp_mutex_t *m) { if (m) vSemaphoreDelete((SemaphoreHandle_t)m); }
 bool ssp_mutex_lock(ssp_mutex_t *m, uint32_t timeout_ms)
@@ -47,9 +52,12 @@ bool ssp_task_start(ssp_task_fn fn, void *arg, const char *name, uint32_t stack_
 
 void ssp_task_exit(void) { vTaskDeleteWithCaps(NULL); }
 
+/* Monotonic ms since boot (wraps after about 49 days; callers compare with unsigned
+ * subtraction). ssp_sleep_ms sleeps at least one tick. */
 uint32_t ssp_now_ms(void) { return (uint32_t)(esp_timer_get_time() / 1000); }
 void ssp_sleep_ms(uint32_t ms) { vTaskDelay(pdMS_TO_TICKS(ms) ? pdMS_TO_TICKS(ms) : 1); }
 
+/* fflush (stdio buffer to the file) then fsync (file to the card). */
 int ssp_fsync(FILE *f)
 {
     if (fflush(f) != 0) return -1;
