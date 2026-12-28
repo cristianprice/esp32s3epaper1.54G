@@ -145,6 +145,7 @@ typedef bool (*snmp_sim_walk_cb)(void *ctx, const uint32_t *oid, size_t oid_len,
 void snmp_sim_default_config(snmp_sim_config_t *cfg);
 snmp_sim_err_t snmp_sim_init(const snmp_sim_config_t *cfg);  /* scans the directory */
 void snmp_sim_deinit(void);
+/* The board's own SNMP community: a dataset with this name is flagged and never served. */
 void snmp_sim_set_real_community(const char *community);
 /* SD card removed (false) / back (true): datasets become unavailable / are rescanned. */
 void snmp_sim_set_storage_available(bool available);
@@ -167,6 +168,8 @@ bool snmp_sim_exists(const char *name);
  * SNMP_SIM_OK = answer the request; any error = drop the packet (no response), as for an
  * unknown community. Call it once per packet before snmp_receive(). */
 snmp_sim_err_t snmp_sim_prepare(const char *name);
+/* GET / GETNEXT (oid_len 0 = from the start) with the overlay applied. They wait at most
+ * lock_timeout_ms for the dataset lock: SNMP_SIM_ERR_BUSY then means drop the packet. */
 snmp_sim_err_t snmp_sim_get(const char *name, const uint32_t *oid, size_t oid_len,
                             snmp_sim_value_t *val);
 snmp_sim_err_t snmp_sim_getnext(const char *name, const uint32_t *oid, size_t oid_len,
@@ -181,6 +184,8 @@ snmp_sim_err_t snmp_sim_set(const char *name, const uint32_t *oid, size_t oid_le
                             const snmp_sim_value_t *val);
 
 /* ---- management (REST/MCP/web) ---- */
+/* list/info/messages copy the state under the dataset lock (they may wait for it). list fills up
+ * to max entries of the datasets present; messages copies up to max index/parse messages. */
 size_t snmp_sim_list(snmp_sim_info_t *out, size_t max);
 snmp_sim_err_t snmp_sim_info(const char *name, snmp_sim_info_t *info);
 size_t snmp_sim_messages(const char *name, snmp_sim_msg_t *out, size_t max);
@@ -199,7 +204,9 @@ snmp_sim_err_t snmp_sim_save(const char *name);
  * goes on (snmp_sim_info(): saving, then last_save). SNMP_SIM_ERR_BUSY while one is queued or
  * running for this dataset. Without the background worker it saves in the caller. */
 snmp_sim_err_t snmp_sim_save_async(const char *name, uint32_t wait_ms, bool *pending);
+/* Drops all unsaved overlay edits; SNMP_SIM_ERR_BUSY while a build or save runs. */
 snmp_sim_err_t snmp_sim_discard(const char *name);
+/* Queues a re-index; wait = block until it finished (at most 120 s, then SNMP_SIM_ERR_BUSY). */
 snmp_sim_err_t snmp_sim_reindex(const char *name, bool wait);
 /* -1 = keep. Writes <name>.json. description NULL = keep. */
 snmp_sim_err_t snmp_sim_configure(const char *name, int enabled, int writable, int live_uptime,
