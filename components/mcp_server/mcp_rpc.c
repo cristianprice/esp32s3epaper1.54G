@@ -8,6 +8,7 @@
  * codes; tool failures are reported inside a successful result with
  * `isError: true`, as MCP requires, so the LLM can read and correct them.
  */
+#include "board.h"
 #include "mcp_internal.h"
 
 #include <string.h>
@@ -112,8 +113,8 @@ static cJSON *do_initialize(const cJSON *id, const cJSON *params)
     cJSON *tools = cJSON_AddObjectToObject(caps, "tools");
     cJSON_AddFalseToObject(tools, "listChanged");
     cJSON *info = cJSON_AddObjectToObject(res, "serverInfo");
-    cJSON_AddStringToObject(info, "name", "simstation-154g");
-    cJSON_AddStringToObject(info, "title", "SimStation-154G (Waveshare ESP32-S3-ePaper-1.54G)");
+    cJSON_AddStringToObject(info, "name", BOARD_HOSTNAME);
+    cJSON_AddStringToObject(info, "title", BOARD_DEVICE_NAME " (" BOARD_MODEL ")");
     cJSON_AddStringToObject(info, "version", esp_app_get_description()->version);
     const char *instr = mcp_registry_instructions();
     if (instr) {

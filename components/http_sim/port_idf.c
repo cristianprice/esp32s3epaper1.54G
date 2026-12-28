@@ -1,5 +1,6 @@
 // ESP-IDF port of the HTTP(S) simulator core: SD card through sd_service, PSRAM buffers,
 // FreeRTOS mutexes, NVS namespace "http_sim", esp_netif for the certificate SANs.
+#include "board.h"
 #include <stdio.h>
 #include <string.h>
 #include "esp_heap_caps.h"
@@ -233,7 +234,7 @@ void hs_net_hostname(char *out, size_t n)
 {
     const char *h = NULL;
     esp_netif_t *nif = netif_up();
-    if (!nif || esp_netif_get_hostname(nif, &h) != ESP_OK || !h || !*h) h = "simstation-154g";
+    if (!nif || esp_netif_get_hostname(nif, &h) != ESP_OK || !h || !*h) h = BOARD_HOSTNAME;
     snprintf(out, n, "%s", h);
 }
 

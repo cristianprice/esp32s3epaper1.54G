@@ -284,3 +284,14 @@ replaced the per-phase one (phase 13).
   close-path change (graceful close kept; no RST on close). Clean build, 0 warnings; not yet
   flashed: the verification steps are in
   [hardening/soak-notes.md](hardening/soak-notes.md).
+- **Phase 14.1: board profiles**: board support split into self-contained profiles
+  `boards/epaper154g/` and `boards/geek/` (`board.h` with pins, capabilities and budgets,
+  `sdkconfig.defaults`, `partitions.csv`, notes), one PlatformIO env per profile
+  (`-DSIMSTATION_BOARD=<profile>`, layered `SDKCONFIG_DEFAULTS`, by-id upload ports so an env
+  can only flash its own board), `board_api.h` with `board_caps()`. Display split into a
+  frame-format-neutral `gfx` (2bpp e-paper or RGB565) and two backends (`epd_1in54g`,
+  new `lcd_st7789`); `image_codec` writes RGB565 without dithering on LCD boards and encodes
+  RGB PNG previews; `audio_stub.c` for boards without audio; REST/MCP/web gating with one
+  "not available on this board" text; ENTITY-MIB rows per board; `ssAudioState`
+  `notAvailable(6)`. E-paper env: same sdkconfig (only the partition-file path changed),
+  0 warnings.

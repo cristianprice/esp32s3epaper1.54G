@@ -12,6 +12,7 @@
 //   wifi_forget, sensor_read, sensor_history, sensor_set_calibration (mcp_tools.c)
 #pragma once
 
+#include <stdbool.h>
 #include <stddef.h>
 #include "esp_err.h"
 #include "mcp_server.h"
@@ -22,6 +23,10 @@ extern "C" {
 
 // Registers `count` tools; returns the first error (the others are still registered).
 esp_err_t mcp_tools_register_array(const mcp_tool_t *tools, size_t count);
+// Same, for tools of optional hardware: when !available they are still listed under the same
+// names, with "NOT AVAILABLE ON THIS BOARD (<missing>)" in front of the description, and every
+// call answers a tool error "not available on this board" (BOARD_NOT_AVAILABLE).
+esp_err_t mcp_tools_register_array_if(const mcp_tool_t *tools, size_t count, bool available, const char *missing);
 
 // Instructions text and the core tools listed above.
 esp_err_t mcp_tools_register_core(void);

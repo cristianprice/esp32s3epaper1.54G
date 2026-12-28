@@ -215,10 +215,11 @@ ssDisplayRefreshes OBJECT-TYPE
 ssAudio OBJECT IDENTIFIER ::= { ssObjects 5 }
 
 ssAudioState OBJECT-TYPE
-    SYNTAX      INTEGER { unknown(1), idle(2), recording(3), playing(4), paused(5) }
+    SYNTAX      INTEGER { unknown(1), idle(2), recording(3), playing(4), paused(5), notAvailable(6) }
     MAX-ACCESS  read-only
     STATUS      current
-    DESCRIPTION "Recorder and player state; unknown until the audio service reports."
+    DESCRIPTION "Recorder and player state; unknown until the audio service reports;
+                 notAvailable on boards without audio hardware (ESP32-S3-GEEK)."
     ::= { ssAudio 1 }
 
 -- ---------------------------------------------------------------- memory

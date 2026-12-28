@@ -9,7 +9,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#if BOARD_DISPLAY_EPD
 #include "epd_1in54g.h"
+#endif
 #include "esp_heap_caps.h"
 #include "esp_jpeg_dec.h"
 #include "esp_log.h"
@@ -324,6 +326,7 @@ static inline int clamp255(int v)
     return v < 0 ? 0 : v > 255 ? 255 : v;
 }
 
+#if BOARD_DISPLAY_EPD
 static int nearest(int r, int g, int b)
 {
     int best = 0, bestd = INT32_MAX;
@@ -338,6 +341,7 @@ static int nearest(int r, int g, int b)
     }
     return best;
 }
+#endif
 
 // Samples the intermediate image for output pixel (X, Y) of the IMG_AREA_W x IMG_AREA_H area.
 static void sample(const sink_t *s, int X, int Y, int *rgb)
@@ -377,6 +381,25 @@ static void sample(const sink_t *s, int X, int Y, int *rgb)
     }
 }
 
+#if BOARD_DISPLAY_LCD
+// Resamples and rotates into RGB565 frame rows y0 ... (full colour, no dithering)
+static esp_err_t sink_finish(sink_t *s, uint8_t *fb, int y0, char *msg, size_t ml)
+{
+    (void)msg;
+    (void)ml;
+    sink_flush(s);
+    for (int Y = 0; Y < IMG_AREA_H; Y++) {
+        uint16_t *row = (uint16_t *)fb + (size_t)(y0 + Y) * BOARD_DISP_W;
+        for (int X = 0; X < IMG_AREA_W; X++) {
+            int px[3];
+            sample(s, X, Y, px);
+            const int r = clamp255(px[0]), g = clamp255(px[1]), b = clamp255(px[2]);
+            row[X] = (uint16_t)(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3));
+        }
+    }
+    return ESP_OK;
+}
+#else
 // Resamples, rotates, dithers and packs into fb rows y0 ...
 static esp_err_t sink_finish(sink_t *s, uint8_t *fb, int y0, char *msg, size_t ml)
 {
@@ -418,6 +441,7 @@ static esp_err_t sink_finish(sink_t *s, uint8_t *fb, int y0, char *msg, size_t m
     image_codec_free(err);
     return ESP_OK;
 }
+#endif
 
 // ---- JPEG ----
 
@@ -533,11 +557,16 @@ static esp_err_t decode_jpeg(const img_reader_t *in, const img_opts_t *o, sink_t
         goto done;
     }
 
-    // Let the decoder scale by 1/2, 1/4 or 1/8 while the used part stays >= 2x the target.
+    // Let the decoder scale by 1/2, 1/4 or 1/8 while the used part stays at least
+    // BOARD_IMG_JPEG_MIN_RATIO times the target (e-paper: 2x, room for the box filter; the GEEK
+    // with 2 MB of PSRAM: 1x, the smallest decode that still covers the target).
     geom_t g;
     geom_plan(&g, h.w, h.h, o);
     const double ratio = geom_ratio(&g);
-    int den = ratio >= 16 ? 8 : ratio >= 8 ? 4 : ratio >= 4 ? 2 : 1;
+    int den = 8;
+    while (den > 1 && ratio < (double)den * BOARD_IMG_JPEG_MIN_RATIO) {
+        den /= 2;
+    }
     int dw = h.w, dh = h.h;
     jpeg_dec_config_t cfg = DEFAULT_JPEG_DEC_CONFIG();
     cfg.output_type = JPEG_PIXEL_FORMAT_RGB888;
@@ -947,7 +976,7 @@ esp_err_t image_codec_render(const img_reader_t *in, const img_opts_t *opts, uin
     if (msg && ml) {
         msg[0] = '\0';
     }
-    if (!image_codec_valid_rotate(opts->rotate) || y0 < 0 || y0 + IMG_AREA_H > EPD_HEIGHT) {
+    if (!image_codec_valid_rotate(opts->rotate) || y0 < 0 || y0 + IMG_AREA_H > BOARD_DISP_H) {
         return fail(msg, ml, ESP_ERR_INVALID_ARG, "rotate must be 0, 90, 180 or 270");
     }
     const int64_t t0 = esp_timer_get_time();
@@ -996,6 +1025,7 @@ typedef struct {
     uint8_t *buf;
     size_t len, cap;
     bool oom;
+    uint8_t *row;       // LCD: one RGB888 row
 } membuf_t;
 
 static void png_write_fn(png_structp png, png_bytep data, size_t len)
@@ -1033,7 +1063,7 @@ esp_err_t image_codec_encode_png(const uint8_t *fb, int y0, int h, uint8_t **out
 {
     *out = NULL;
     *len = 0;
-    if (y0 < 0 || h <= 0 || y0 + h > EPD_HEIGHT) {
+    if (y0 < 0 || h <= 0 || y0 + h > BOARD_DISP_H) {
         return ESP_ERR_INVALID_ARG;
     }
     membuf_t *m = ps_calloc(1, sizeof *m);
@@ -1056,6 +1086,28 @@ esp_err_t image_codec_encode_png(const uint8_t *fb, int y0, int h, uint8_t **out
     // Small image: a small deflate window keeps zlib's state small.
     png_set_compression_window_bits(png, 13);
     png_set_compression_mem_level(png, 6);
+#if BOARD_DISPLAY_LCD
+    // RGB565 rows -> 8-bit RGB rows (each channel's top bits replicated into the low bits).
+    m->row = ps_alloc((size_t)BOARD_DISP_W * 3);
+    if (m->row == NULL) {
+        m->oom = true;
+        png_error(png, "out of memory");
+    }
+    png_set_IHDR(png, pi, BOARD_DISP_W, (png_uint_32)h, 8, PNG_COLOR_TYPE_RGB, PNG_INTERLACE_NONE,
+                 PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
+    png_write_info(png, pi);
+    for (int y = 0; y < h; y++) {
+        const uint16_t *src = (const uint16_t *)fb + (size_t)(y0 + y) * BOARD_DISP_W;
+        uint8_t *d = m->row;
+        for (int x = 0; x < BOARD_DISP_W; x++, d += 3) {
+            const unsigned c = src[x], r = c >> 11, g = (c >> 5) & 0x3F, b = c & 0x1F;
+            d[0] = (uint8_t)((r << 3) | (r >> 2));
+            d[1] = (uint8_t)((g << 2) | (g >> 4));
+            d[2] = (uint8_t)((b << 3) | (b >> 2));
+        }
+        png_write_row(png, m->row);
+    }
+#else
     png_set_IHDR(png, pi, EPD_WIDTH, (png_uint_32)h, 2, PNG_COLOR_TYPE_PALETTE, PNG_INTERLACE_NONE,
                  PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
     png_color pal[4];
@@ -1069,6 +1121,7 @@ esp_err_t image_codec_encode_png(const uint8_t *fb, int y0, int h, uint8_t **out
     for (int y = 0; y < h; y++) {
         png_write_row(png, fb + (size_t)(y0 + y) * EPD_ROW_LEN);
     }
+#endif
     png_write_end(png, NULL);
     err = ESP_OK;
 done:
@@ -1079,6 +1132,7 @@ done:
     } else {
         image_codec_free(m->buf);
     }
+    image_codec_free(m->row);
     image_codec_free(m);
     return err;
 }

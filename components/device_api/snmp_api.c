@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "audio_svc.h"
+#include "board.h"
 #include "display_svc.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -143,13 +144,17 @@ static bool hook_image_path(char *out, size_t len, void *ctx)
 // No audio service in this firmware yet: 0 = unknown (ssAudioState unknown(1)). The audio
 // integration replaces this with the audio service state (1 idle, 2 recording, 3 playing,
 // 4 paused).
-// ssAudioState: 1 idle, 2 recording, 3 playing, 4 paused (the agent adds 1 for the MIB enum).
+// ssAudioState: 1 idle, 2 recording, 3 playing, 4 paused, 5 not available on this board (the
+// agent adds 1 for the MIB enum).
 // Live listen without a recording (monitoring) writes no file, so it reports idle. Called by the
 // agent's poll: once from snmp_agent_start() (app_main, 4 KB stack), then only from the SNMP
 // task, so the calls never overlap. The 0.6 KB state copy lives in PSRAM, not on the stack.
 static int hook_audio_state(void *ctx)
 {
     (void)ctx;
+    if (!board_caps()->audio) {
+        return 5;   // notAvailable(6): no audio hardware on this board
+    }
     static audio_state_t *st;
     if (st == NULL) {
         st = heap_caps_malloc(sizeof(*st), MALLOC_CAP_SPIRAM);

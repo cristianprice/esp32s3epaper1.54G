@@ -7,6 +7,16 @@
 #include <string.h>
 #include "sa_internal.h"
 
+/* sysName default and sysDescr of the board the firmware is built for (build-wide
+ * SIMSTATION_BOARD_<NAME>; the host tests use the e-paper board) */
+#if defined(SIMSTATION_BOARD_GEEK)
+#define SA_DEFAULT_SYSNAME "simstation-geek"
+#define SA_BOARD_DESCR     "Waveshare ESP32-S3-GEEK"
+#else
+#define SA_DEFAULT_SYSNAME "simstation-154g"
+#define SA_BOARD_DESCR     "Waveshare ESP32-S3-ePaper-1.54G"
+#endif
+
 static sa_state_t *s_state;
 
 sa_state_t *sa_state(void)
@@ -305,8 +315,8 @@ void sa_config_defaults(sa_state_t *s, const sa_board_t *b)
     s->cfg.v3_enabled = true;
     copy(s->cfg.community, sizeof(s->cfg.community), "public");
     copy(s->cfg.enterprise_oid, sizeof(s->cfg.enterprise_oid), SNMP_AGENT_DEFAULT_ENTERPRISE);
-    copy(s->cfg.sys_name, sizeof(s->cfg.sys_name), b->hostname[0] ? b->hostname : "simstation-154g");
-    snprintf(s->sys_descr, sizeof(s->sys_descr), "Waveshare ESP32-S3-ePaper-1.54G, firmware %s, ESP-IDF %s",
+    copy(s->cfg.sys_name, sizeof(s->cfg.sys_name), b->hostname[0] ? b->hostname : SA_DEFAULT_SYSNAME);
+    snprintf(s->sys_descr, sizeof(s->sys_descr), SA_BOARD_DESCR ", firmware %s, ESP-IDF %s",
              b->fw_version, b->idf_version);
 }
 

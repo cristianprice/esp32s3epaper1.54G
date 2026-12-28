@@ -4,7 +4,15 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/time.h>
+#if BOARD_DISPLAY_EPD
 #include "epd_1in54g.h"
+#define panel_init() epd_bus_init()
+#define panel_show(fb) epd_show(fb)
+#else
+#include "lcd_st7789.h"
+#define panel_init() lcd_init()
+#define panel_show(fb) lcd_show(fb)
+#endif
 #include "esp_app_desc.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -21,13 +29,17 @@
 static const char *TAG = "display";
 
 #define TOOLBAR_H        DISPLAY_TOOLBAR_H
-#define AREA_BYTES       ((EPD_HEIGHT - TOOLBAR_H) * EPD_ROW_LEN)
+#define AREA_BYTES       ((GFX_H - TOOLBAR_H) * GFX_ROW_BYTES)
 #define BOOT_SETTLE_US   (15LL * 1000 * 1000)
 #define MIN_INTERVAL_US  (60LL * 1000 * 1000)
 #define BATT_CHECK_US    (5LL * 60 * 1000 * 1000)
 #define BATT_HYST        2      // percent
 #define IDLE_WAIT_MS     10000
+#if BOARD_DISPLAY_EPD
 #define COALESCE_MS      400
+#else
+#define COALESCE_MS      30     // LCD: an update costs a few ms; only merge a burst of requests
+#endif
 #define LOADING_POLL_MS  200
 #define BOOT_SD_WAIT_MS  15000  // at boot, wait this long for the card before "image missing"
 // The boot decode reads the card through sd_service's 16 KB internal DMA buffer; starting it
@@ -37,6 +49,7 @@ static const char *TAG = "display";
 #define IMG_TASK_STACK   16384  // PSRAM
 #define READ_BUF         (32 * 1024)
 #define NVS_NS           "display"
+#define EPD_COLOR_WHITE_IDX 1   // e-paper colour index of white (NVS default)
 
 typedef struct {
     display_screen_t screen;
@@ -74,7 +87,7 @@ typedef struct {
     bool dry_run;
     const display_op_t *ops;
     size_t n_ops;
-    epd_color_t color;
+    gfx_color_t color;
     display_result_t *res;
     esp_err_t err;
     SemaphoreHandle_t done;
@@ -208,9 +221,9 @@ esp_err_t display_svc_power_off_page(uint32_t timeout_ms)
 
 // ---- rendering ----
 
-static void text_centered(uint8_t *fb, int y, const char *s, const sFONT *f, epd_color_t fg)
+static void text_centered(uint8_t *fb, int y, const char *s, const sFONT *f, gfx_color_t fg)
 {
-    gfx_text(fb, (EPD_WIDTH - gfx_text_width(s, f)) / 2, y, s, f, fg, GFX_TRANSPARENT);
+    gfx_text(fb, (GFX_W - gfx_text_width(s, f)) / 2, y, s, f, fg, GFX_TRANSPARENT);
 }
 
 static const char *fw_version(void)
@@ -218,34 +231,35 @@ static const char *fw_version(void)
     return esp_app_get_description()->version;
 }
 
+#if BOARD_DISPLAY_EPD
 // Placeholder image area; with `missing` set, a note names the file that could not be shown.
 static void render_placeholder(uint8_t *fb, const char *missing)
 {
-    epd_buf_fill(fb, EPD_WHITE);
-    text_centered(fb, 36, "SimStation-154G", &Font16, EPD_BLACK);
-    gfx_fill_rect(fb, 30, 56, 140, 2, EPD_RED);
-    text_centered(fb, 66, "ESP32-S3-ePaper-1.54G", &Font12, EPD_BLACK);
+    gfx_fill(fb, GFX_WHITE);
+    text_centered(fb, 36, "SimStation-154G", &Font16, GFX_BLACK);
+    gfx_fill_rect(fb, 30, 56, 140, 2, GFX_RED);
+    text_centered(fb, 66, "ESP32-S3-ePaper-1.54G", &Font12, GFX_BLACK);
     char line[48];
     snprintf(line, sizeof line, "fw %.24s", fw_version());
-    text_centered(fb, 88, line, &Font12, EPD_BLACK);
+    text_centered(fb, 88, line, &Font12, GFX_BLACK);
     if (missing) {
-        gfx_fill_rect(fb, 20, 116, 160, 26, EPD_RED);
-        text_centered(fb, 123, "image missing", &Font12, EPD_WHITE);
+        gfx_fill_rect(fb, 20, 116, 160, 26, GFX_RED);
+        text_centered(fb, 123, "image missing", &Font12, GFX_WHITE);
         const char *base = strrchr(missing, '/');
         base = base ? base + 1 : missing;
         snprintf(line, sizeof line, "%.38s", base);
-        text_centered(fb, 148, line, &Font8, EPD_BLACK);
+        text_centered(fb, 148, line, &Font8, GFX_BLACK);
     } else {
-        gfx_fill_rect(fb, 20, 122, 160, 26, EPD_YELLOW);
-        text_centered(fb, 129, "no image set", &Font12, EPD_BLACK);
+        gfx_fill_rect(fb, 20, 122, 160, 26, GFX_YELLOW);
+        text_centered(fb, 129, "no image set", &Font12, GFX_BLACK);
     }
-    text_centered(fb, 182, "PWR: status screen", &Font8, EPD_BLACK);
+    text_centered(fb, 182, "PWR: status screen", &Font8, GFX_BLACK);
 }
 
 static void render_toolbar(uint8_t *fb, const model_t *m)
 {
-    epd_buf_fill_rect(fb, 0, 0, EPD_WIDTH, TOOLBAR_H, EPD_WHITE);
-    gfx_hline(fb, 0, TOOLBAR_H - 1, EPD_WIDTH, EPD_BLACK);
+    gfx_fill_rect(fb, 0, 0, GFX_W, TOOLBAR_H, GFX_WHITE);
+    gfx_hline(fb, 0, TOOLBAR_H - 1, GFX_W, GFX_BLACK);
 
     char left[24];
     switch (m->net.mode) {
@@ -259,8 +273,8 @@ static void render_toolbar(uint8_t *fb, const model_t *m)
         snprintf(left, sizeof left, "no wifi");
         break;
     }
-    gfx_glyph(fb, 1, 1, m->net.mode == DISPLAY_NET_NONE ? GFX_GLYPH_WIFI_OFF : GFX_GLYPH_WIFI_ON, EPD_BLACK);
-    gfx_text(fb, 11, 1, left, &Font8, EPD_BLACK, GFX_TRANSPARENT);
+    gfx_glyph(fb, 1, 1, m->net.mode == DISPLAY_NET_NONE ? GFX_GLYPH_WIFI_OFF : GFX_GLYPH_WIFI_ON, GFX_BLACK);
+    gfx_text(fb, 11, 1, left, &Font8, GFX_BLACK, GFX_TRANSPARENT);
 
     char right[8] = "";
     if (m->usb) {
@@ -270,28 +284,28 @@ static void render_toolbar(uint8_t *fb, const model_t *m)
     } else {
         return;
     }
-    const int tx = EPD_WIDTH - 1 - gfx_text_width(right, &Font8);
-    gfx_text(fb, tx, 1, right, &Font8, EPD_BLACK, GFX_TRANSPARENT);
+    const int tx = GFX_W - 1 - gfx_text_width(right, &Font8);
+    gfx_text(fb, tx, 1, right, &Font8, GFX_BLACK, GFX_TRANSPARENT);
     if (m->usb) {
-        gfx_glyph(fb, tx - 9, 1, GFX_GLYPH_PLUG, EPD_BLACK);
+        gfx_glyph(fb, tx - 9, 1, GFX_GLYPH_PLUG, GFX_BLACK);
     } else {
-        gfx_glyph_battery(fb, tx - 9, 1, (m->batt_pct + 12) / 25, EPD_BLACK);
+        gfx_glyph_battery(fb, tx - 9, 1, (m->batt_pct + 12) / 25, GFX_BLACK);
     }
 }
 
 // A value line: Font12 when it fits the width, otherwise Font8.
 static void value_line(uint8_t *fb, int y, const char *s)
 {
-    const sFONT *f = gfx_text_width(s, &Font12) <= EPD_WIDTH - 8 ? &Font12 : &Font8;
-    gfx_text(fb, 8, f == &Font12 ? y : y + 2, s, f, EPD_BLACK, GFX_TRANSPARENT);
+    const sFONT *f = gfx_text_width(s, &Font12) <= GFX_W - 8 ? &Font12 : &Font8;
+    gfx_text(fb, 8, f == &Font12 ? y : y + 2, s, f, GFX_BLACK, GFX_TRANSPARENT);
 }
 
 static void render_status(uint8_t *fb, const model_t *m)
 {
     char s[64];
-    epd_buf_fill(fb, EPD_WHITE);
-    gfx_fill_rect(fb, 0, 0, EPD_WIDTH, 22, EPD_BLACK);
-    text_centered(fb, 3, "SimStation-154G", &Font16, EPD_WHITE);
+    gfx_fill(fb, GFX_WHITE);
+    gfx_fill_rect(fb, 0, 0, GFX_W, 22, GFX_BLACK);
+    text_centered(fb, 3, "SimStation-154G", &Font16, GFX_WHITE);
 
     int y = 27;
     switch (m->net.mode) {
@@ -305,7 +319,7 @@ static void render_status(uint8_t *fb, const model_t *m)
         snprintf(s, sizeof s, "Wi-Fi: not connected");
         break;
     }
-    gfx_text(fb, 2, y, s, &Font12, EPD_BLACK, GFX_TRANSPARENT);
+    gfx_text(fb, 2, y, s, &Font12, GFX_BLACK, GFX_TRANSPARENT);
     y += 14;
 
     if (m->net.mode == DISPLAY_NET_NONE) {
@@ -314,34 +328,34 @@ static void render_status(uint8_t *fb, const model_t *m)
         value_line(fb, y + 14, "start once Wi-Fi is up.");
     } else {
         snprintf(s, sizeof s, "IP %s", m->net.ip);
-        gfx_text(fb, 2, y, s, &Font12, EPD_BLACK, GFX_TRANSPARENT);
+        gfx_text(fb, 2, y, s, &Font12, GFX_BLACK, GFX_TRANSPARENT);
         y += 16;
-        gfx_text(fb, 2, y, "Web", &Font12, EPD_RED, GFX_TRANSPARENT);
+        gfx_text(fb, 2, y, "Web", &Font12, GFX_RED, GFX_TRANSPARENT);
         y += 12;
         snprintf(s, sizeof s, "http://%s:8080/", m->net.ip);
         value_line(fb, y, s);
         y += 14;
-        gfx_text(fb, 2, y, "MCP", &Font12, EPD_RED, GFX_TRANSPARENT);
+        gfx_text(fb, 2, y, "MCP", &Font12, GFX_RED, GFX_TRANSPARENT);
         y += 12;
         snprintf(s, sizeof s, "http://%s:8080/mcp", m->net.ip);
         value_line(fb, y, s);
         y += 14;
         snprintf(s, sizeof s, "ftp://%s/", m->net.ip);
-        gfx_text(fb, 2, y, "FTP", &Font12, EPD_RED, GFX_TRANSPARENT);
-        gfx_text(fb, 34, y + 2, s, &Font8, EPD_BLACK, GFX_TRANSPARENT);
+        gfx_text(fb, 2, y, "FTP", &Font12, GFX_RED, GFX_TRANSPARENT);
+        gfx_text(fb, 34, y + 2, s, &Font8, GFX_BLACK, GFX_TRANSPARENT);
         y += 14;
         snprintf(s, sizeof s, "udp %s:161", m->net.ip);
-        gfx_text(fb, 2, y, "SNMP", &Font12, EPD_RED, GFX_TRANSPARENT);
-        gfx_text(fb, 34, y + 2, s, &Font8, EPD_BLACK, GFX_TRANSPARENT);
+        gfx_text(fb, 2, y, "SNMP", &Font12, GFX_RED, GFX_TRANSPARENT);
+        gfx_text(fb, 34, y + 2, s, &Font8, GFX_BLACK, GFX_TRANSPARENT);
         y += 14;
         if (m->net.host[0]) {
             snprintf(s, sizeof s, "%.32s.local", m->net.host);
-            gfx_text(fb, 2, y, "Host", &Font12, EPD_RED, GFX_TRANSPARENT);
-            gfx_text(fb, 34, y + 2, s, &Font8, EPD_BLACK, GFX_TRANSPARENT);
+            gfx_text(fb, 2, y, "Host", &Font12, GFX_RED, GFX_TRANSPARENT);
+            gfx_text(fb, 34, y + 2, s, &Font8, GFX_BLACK, GFX_TRANSPARENT);
             y += 14;
         }
         if (m->net.mode == DISPLAY_NET_AP) {
-            gfx_text(fb, 2, y, "Open network, no password", &Font8, EPD_BLACK, GFX_TRANSPARENT);
+            gfx_text(fb, 2, y, "Open network, no password", &Font8, GFX_BLACK, GFX_TRANSPARENT);
         }
     }
 
@@ -352,29 +366,188 @@ static void render_status(uint8_t *fb, const model_t *m)
     } else {
         snprintf(s, sizeof s, "Battery: ?");
     }
-    gfx_text(fb, 2, 162, s, &Font12, EPD_BLACK, GFX_TRANSPARENT);
+    gfx_text(fb, 2, 162, s, &Font12, GFX_BLACK, GFX_TRANSPARENT);
 
-    gfx_hline(fb, 0, 180, EPD_WIDTH, EPD_BLACK);
+    gfx_hline(fb, 0, 180, GFX_W, GFX_BLACK);
     snprintf(s, sizeof s, "fw %.30s", fw_version());
-    gfx_text(fb, 2, 183, s, &Font8, EPD_BLACK, GFX_TRANSPARENT);
-    gfx_text(fb, 2, 191, "PWR: back to image", &Font8, EPD_BLACK, GFX_TRANSPARENT);
+    gfx_text(fb, 2, 183, s, &Font8, GFX_BLACK, GFX_TRANSPARENT);
+    gfx_text(fb, 2, 191, "PWR: back to image", &Font8, GFX_BLACK, GFX_TRANSPARENT);
 }
 
 static void render_power_off(uint8_t *fb)
 {
-    epd_buf_fill(fb, EPD_WHITE);
-    gfx_fill_rect(fb, 0, 0, EPD_WIDTH, 22, EPD_BLACK);
-    text_centered(fb, 3, "SimStation-154G", &Font16, EPD_WHITE);
-    text_centered(fb, 62, "Powered off", &Font24, EPD_BLACK);
-    gfx_fill_rect(fb, 30, 92, 140, 3, EPD_RED);
-    gfx_fill_rect(fb, 14, 112, 172, 44, EPD_YELLOW);
-    text_centered(fb, 118, "Press PWR", &Font16, EPD_BLACK);
-    text_centered(fb, 137, "to turn on", &Font16, EPD_BLACK);
-    gfx_hline(fb, 0, 180, EPD_WIDTH, EPD_BLACK);
+    gfx_fill(fb, GFX_WHITE);
+    gfx_fill_rect(fb, 0, 0, GFX_W, 22, GFX_BLACK);
+    text_centered(fb, 3, "SimStation-154G", &Font16, GFX_WHITE);
+    text_centered(fb, 62, "Powered off", &Font24, GFX_BLACK);
+    gfx_fill_rect(fb, 30, 92, 140, 3, GFX_RED);
+    gfx_fill_rect(fb, 14, 112, 172, 44, GFX_YELLOW);
+    text_centered(fb, 118, "Press PWR", &Font16, GFX_BLACK);
+    text_centered(fb, 137, "to turn on", &Font16, GFX_BLACK);
+    gfx_hline(fb, 0, 180, GFX_W, GFX_BLACK);
     char s[48];
     snprintf(s, sizeof s, "fw %.30s", fw_version());
-    gfx_text(fb, 2, 186, s, &Font8, EPD_BLACK, GFX_TRANSPARENT);
+    gfx_text(fb, 2, 186, s, &Font8, GFX_BLACK, GFX_TRANSPARENT);
 }
+#else  // LCD layouts (240x135 RGB565; toolbar rows 0..15, image area 16..134)
+
+#define LCD_BG      GFX_BLACK
+#define LCD_LABEL   GFX_CYAN
+
+// Placeholder image area; with `missing` set, a note names the file that could not be shown.
+static void render_placeholder_note(uint8_t *fb, const char *note, gfx_color_t note_bg, const char *detail)
+{
+    gfx_fill(fb, GFX_DARK);
+    text_centered(fb, TOOLBAR_H + 6, BOARD_DEVICE_NAME, &Font16, GFX_WHITE);
+    gfx_fill_rect(fb, 40, TOOLBAR_H + 25, GFX_W - 80, 2, GFX_ORANGE);
+    text_centered(fb, TOOLBAR_H + 31, BOARD_MODEL, &Font12, GFX_WHITE);
+    char line[48];
+    snprintf(line, sizeof line, "fw %.28s", fw_version());
+    text_centered(fb, TOOLBAR_H + 45, line, &Font12, GFX_GREY);
+    gfx_fill_rect(fb, 30, TOOLBAR_H + 62, GFX_W - 60, 20, note_bg);
+    text_centered(fb, TOOLBAR_H + 66, note, &Font12, note_bg == GFX_YELLOW ? GFX_BLACK : GFX_WHITE);
+    if (detail) {
+        const char *base = strrchr(detail, '/');
+        base = base ? base + 1 : detail;
+        snprintf(line, sizeof line, "%.46s", base);
+        text_centered(fb, TOOLBAR_H + 86, line, &Font8, GFX_WHITE);
+    }
+    text_centered(fb, GFX_H - 14, BOARD_BTN_STATUS_NAME ": status screen", &Font12, GFX_GREY);
+}
+
+static void render_placeholder(uint8_t *fb, const char *missing)
+{
+    if (missing) {
+        render_placeholder_note(fb, "image missing", GFX_RED, missing);
+    } else {
+        render_placeholder_note(fb, "no image set", GFX_YELLOW, NULL);
+    }
+}
+
+// While the saved image is decoded at boot (the LCD shows the screen at once).
+static void render_loading(uint8_t *fb, const char *path)
+{
+    render_placeholder_note(fb, "loading image", GFX_BLUE, path);
+}
+
+static void render_toolbar(uint8_t *fb, const model_t *m)
+{
+    gfx_fill_rect(fb, 0, 0, GFX_W, TOOLBAR_H, GFX_DARK);
+    char left[24];
+    switch (m->net.mode) {
+    case DISPLAY_NET_STA:
+        snprintf(left, sizeof left, "%s", m->net.ip);
+        break;
+    case DISPLAY_NET_AP:
+        snprintf(left, sizeof left, "AP %s", m->net.ip);
+        break;
+    default:
+        snprintf(left, sizeof left, "no wifi");
+        break;
+    }
+    const bool up = m->net.mode != DISPLAY_NET_NONE;
+    gfx_glyph_scaled(fb, 2, 1, up ? GFX_GLYPH_WIFI_ON : GFX_GLYPH_WIFI_OFF, 2, up ? GFX_GREEN : GFX_RED);
+    gfx_text(fb, 20, 2, left, &Font12, GFX_WHITE, GFX_TRANSPARENT);
+
+    char right[8] = "";
+    if (m->usb) {
+        snprintf(right, sizeof right, "USB");
+    } else if (m->batt_pct >= 0) {
+        snprintf(right, sizeof right, "%d%%", m->batt_pct);
+    } else {
+        return;
+    }
+    const int tx = GFX_W - 3 - gfx_text_width(right, &Font12);
+    gfx_text(fb, tx, 2, right, &Font12, GFX_WHITE, GFX_TRANSPARENT);
+    if (m->usb) {
+        gfx_glyph_scaled(fb, tx - 17, 1, GFX_GLYPH_PLUG, 2, GFX_YELLOW);
+    } else {
+        gfx_glyph_battery(fb, tx - 9, 4, (m->batt_pct + 12) / 25, GFX_WHITE);
+    }
+}
+
+// "Label value": Font12 value when it fits the width, otherwise Font8.
+static void label_line(uint8_t *fb, int y, const char *label, const char *value)
+{
+    gfx_text(fb, 2, y, label, &Font12, LCD_LABEL, GFX_TRANSPARENT);
+    const int x = 38;
+    const sFONT *f = gfx_text_width(value, &Font12) <= GFX_W - x - 2 ? &Font12 : &Font8;
+    gfx_text(fb, x, f == &Font12 ? y : y + 2, value, f, GFX_WHITE, GFX_TRANSPARENT);
+}
+
+static void render_status(uint8_t *fb, const model_t *m)
+{
+    char s[64];
+    gfx_fill(fb, LCD_BG);
+    gfx_fill_rect(fb, 0, 0, GFX_W, 18, GFX_BLUE);
+    text_centered(fb, 1, BOARD_DEVICE_NAME, &Font16, GFX_WHITE);
+
+    int y = 21;
+    const int step = 13;
+    switch (m->net.mode) {
+    case DISPLAY_NET_STA:
+        label_line(fb, y, "WiFi", m->net.ssid);
+        break;
+    case DISPLAY_NET_AP:
+        label_line(fb, y, "AP", m->net.ssid);
+        break;
+    default:
+        label_line(fb, y, "WiFi", "not connected");
+        break;
+    }
+    y += step;
+    if (m->net.mode == DISPLAY_NET_NONE) {
+        gfx_text(fb, 2, y + 4, "Web, MCP, FTP and SNMP start", &Font12, GFX_WHITE, GFX_TRANSPARENT);
+        gfx_text(fb, 2, y + 4 + step, "once Wi-Fi is up.", &Font12, GFX_WHITE, GFX_TRANSPARENT);
+    } else {
+        label_line(fb, y, "IP", m->net.ip);
+        y += step;
+        snprintf(s, sizeof s, "http://%s:8080/", m->net.ip);
+        label_line(fb, y, "Web", s);
+        y += step;
+        snprintf(s, sizeof s, "http://%s:8080/mcp", m->net.ip);
+        label_line(fb, y, "MCP", s);
+        y += step;
+        snprintf(s, sizeof s, "ftp://%s/", m->net.ip);
+        label_line(fb, y, "FTP", s);
+        y += step;
+        if (m->net.mode == DISPLAY_NET_AP) {
+            gfx_text(fb, 2, y, "Open network, no password", &Font12, GFX_YELLOW, GFX_TRANSPARENT);
+        } else {
+            snprintf(s, sizeof s, "udp %s:161", m->net.ip);
+            label_line(fb, y, "SNMP", s);
+        }
+        y += step;
+        if (m->net.host[0]) {
+            snprintf(s, sizeof s, "%.32s.local", m->net.host);
+            label_line(fb, y, "Host", s);
+        }
+    }
+
+    gfx_hline(fb, 0, 116, GFX_W, GFX_GREY);
+    snprintf(s, sizeof s, "fw %.30s", fw_version());
+    gfx_text(fb, 2, 118, s, &Font8, GFX_GREY, GFX_TRANSPARENT);
+    snprintf(s, sizeof s, "%s: back to image", BOARD_BTN_STATUS_NAME);
+    gfx_text(fb, 2, 127, s, &Font8, GFX_GREY, GFX_TRANSPARENT);
+    if (m->usb) {
+        snprintf(s, sizeof s, "Power: USB");
+    } else if (m->batt_pct >= 0) {
+        snprintf(s, sizeof s, "Battery: %d%%", m->batt_pct);
+    } else {
+        snprintf(s, sizeof s, "Battery: ?");
+    }
+    gfx_text(fb, GFX_W - 2 - gfx_text_width(s, &Font8), 127, s, &Font8, GFX_GREY, GFX_TRANSPARENT);
+}
+
+static void render_power_off(uint8_t *fb)
+{
+    gfx_fill(fb, LCD_BG);
+    text_centered(fb, 40, "Powered off", &Font24, GFX_WHITE);
+    char s[48];
+    snprintf(s, sizeof s, "fw %.30s", fw_version());
+    text_centered(fb, 100, s, &Font8, GFX_GREY);
+}
+#endif
 
 // Composes the screen of model m with the image layer (rows TOOLBAR_H.. of `layer`).
 static void compose(uint8_t *fb, const model_t *m, const uint8_t *layer)
@@ -383,7 +556,7 @@ static void compose(uint8_t *fb, const model_t *m, const uint8_t *layer)
         render_status(fb, m);
         return;
     }
-    memcpy(fb + TOOLBAR_H * EPD_ROW_LEN, layer + TOOLBAR_H * EPD_ROW_LEN, AREA_BYTES);
+    memcpy(fb + TOOLBAR_H * GFX_ROW_BYTES, layer + TOOLBAR_H * GFX_ROW_BYTES, AREA_BYTES);
     render_toolbar(fb, m);
 }
 
@@ -418,11 +591,34 @@ static void load_shown(display_screen_t *screen)
     // refresh): the panel content is then unknown and gets redrawn.
     if (nvs_get_u8(h, "screen", &sc) == ESP_OK) {
         *screen = sc ? DISPLAY_SCREEN_STATUS : DISPLAY_SCREEN_IMAGE;
+#if BOARD_DISPLAY_EPD
         s_shown_known = nvs_get_u32(h, "hash", &s_shown_hash) == ESP_OK;
+#endif
     }
     nvs_close(h);
 }
 
+#if BOARD_DISPLAY_LCD
+// LCD: the panel forgets its picture at reset, so only the chosen screen is kept, and NVS is
+// written only when it changes (not on every update).
+static void save_screen(display_screen_t screen)
+{
+    static int saved = -1;
+    if (saved == (int)screen) {
+        return;
+    }
+    nvs_handle_t h;
+    if (nvs_open(NVS_NS, NVS_READWRITE, &h) != ESP_OK) {
+        return;
+    }
+    if (nvs_set_u8(h, "screen", screen == DISPLAY_SCREEN_STATUS) == ESP_OK && nvs_commit(h) == ESP_OK) {
+        saved = (int)screen;
+    }
+    nvs_close(h);
+}
+#endif
+
+#if BOARD_DISPLAY_EPD
 static void save_shown(display_screen_t screen)
 {
     nvs_handle_t h;
@@ -445,23 +641,28 @@ static void forget_shown(void)
     nvs_commit(h);
     nvs_close(h);
 }
+#endif
 
 static void load_image_cfg(display_image_t *img)
 {
     memset(img, 0, sizeof *img);
     img->opts = (img_opts_t)IMG_OPTS_DEFAULT;
-    img->color = EPD_WHITE;
+    img->color = GFX_WHITE;
     nvs_handle_t h;
     if (nvs_open(NVS_NS, NVS_READONLY, &h) != ESP_OK) {
         return;
     }
-    uint8_t kind = 0, fit = 0, dith = 0, color = EPD_WHITE;
+    uint8_t kind = 0, fit = 0, dith = 0, color = EPD_COLOR_WHITE_IDX;
     uint16_t rot = 0;
     size_t len = sizeof img->path;
     nvs_get_u8(h, "img_kind", &kind);
     nvs_get_u8(h, "img_fit", &fit);
     nvs_get_u8(h, "img_dith", &dith);
     nvs_get_u8(h, "img_color", &color);
+#if BOARD_DISPLAY_LCD
+    uint16_t color16 = GFX_WHITE;
+    nvs_get_u16(h, "img_col16", &color16);
+#endif
     nvs_get_u16(h, "img_rot", &rot);
     if (kind == DISPLAY_IMG_FILE && nvs_get_str(h, "img_path", img->path, &len) != ESP_OK) {
         kind = DISPLAY_IMG_NONE;
@@ -471,7 +672,12 @@ static void load_image_cfg(display_image_t *img)
     img->opts.rotate = image_codec_valid_rotate(rot) ? rot : 0;
     img->opts.fit = fit <= IMG_FIT_STRETCH ? (img_fit_t)fit : IMG_FIT_FIT;
     img->opts.dither = dith <= IMG_DITHER_NONE ? (img_dither_t)dith : IMG_DITHER_FS;
-    img->color = (epd_color_t)(color & 3);
+#if BOARD_DISPLAY_EPD
+    img->color = (gfx_color_t)(color & 3);
+#else
+    (void)color;
+    img->color = color16;
+#endif
 }
 
 static void save_image_cfg(const display_image_t *img)
@@ -485,7 +691,11 @@ static void save_image_cfg(const display_image_t *img)
     nvs_set_u16(h, "img_rot", img->opts.rotate);
     nvs_set_u8(h, "img_fit", (uint8_t)img->opts.fit);
     nvs_set_u8(h, "img_dith", (uint8_t)img->opts.dither);
+#if BOARD_DISPLAY_EPD
     nvs_set_u8(h, "img_color", (uint8_t)img->color);
+#else
+    nvs_set_u16(h, "img_col16", img->color);
+#endif
     nvs_commit(h);
     nvs_close(h);
     ESP_LOGI(TAG, "image saved: %s", img->kind == DISPLAY_IMG_FILE ? img->path :
@@ -535,9 +745,11 @@ static void display_task(void *arg)
             s_state.refreshing = true;
             portEXIT_CRITICAL(&s_mux);
             s_shown_known = false;
+#if BOARD_DISPLAY_EPD
             forget_shown();
+#endif
             render_power_off(s_frame);
-            const esp_err_t err = epd_show(s_frame);
+            const esp_err_t err = panel_show(s_frame);
             ESP_LOGW(TAG, "power-off page shown: %s", esp_err_to_name(err));
             portENTER_CRITICAL(&s_mux);
             s_state.refreshing = false;
@@ -566,7 +778,7 @@ static void display_task(void *arg)
         sys_info_battery(&b);
         if (b.valid) {
             usb = b.usb;
-            if (batt_pct < 0 || now >= next_batt) {
+            if (b.present && (batt_pct < 0 || now >= next_batt)) {
                 batt_pct = batt_step(batt_pct, b.percent);
                 next_batt = now + BATT_CHECK_US;
             }
@@ -582,7 +794,7 @@ static void display_task(void *arg)
         m = (model_t){ .screen = s_state.screen, .net = s_state.net, .batt_pct = batt_pct, .usb = usb };
         portEXIT_CRITICAL(&s_mux);
 
-        if (loading && m.screen == DISPLAY_SCREEN_IMAGE) {
+        if (BOARD_DISPLAY_EPD && loading && m.screen == DISPLAY_SCREEN_IMAGE) {
             // The image file is still being decoded at boot: nothing to compare yet.
             wait = pdMS_TO_TICKS(LOADING_POLL_MS);
             continue;
@@ -596,13 +808,13 @@ static void display_task(void *arg)
         img_lock();
         compose(s_frame, &m, s_image);
         img_unlock();
-        const uint32_t hash = fnv1a(s_frame, EPD_BUF_LEN);
+        const uint32_t hash = fnv1a(s_frame, GFX_FB_BYTES);
         wait = pdMS_TO_TICKS(IDLE_WAIT_MS);
         if (s_shown_known && hash == s_shown_hash && !force) {
             continue;
         }
 
-        if (!user && !force) {
+        if (BOARD_DISPLAY_EPD && !user && !force) {
             // Automatic change: wait for boot to settle and the minimum interval.
             int64_t ready = BOOT_SETTLE_US;
             if (last_refresh != 0 && last_refresh + MIN_INTERVAL_US > ready) {
@@ -629,15 +841,21 @@ static void display_task(void *arg)
         // Until this refresh completes the panel content is unknown (a reset or an error
         // mid-refresh must not leave a stale "already shown" hash behind).
         s_shown_known = false;
+#if BOARD_DISPLAY_EPD
         forget_shown();
+#endif
         const int64_t t0 = esp_timer_get_time();
-        const esp_err_t err = epd_show(s_frame);
+        const esp_err_t err = panel_show(s_frame);
         last_refresh = esp_timer_get_time();
         ESP_LOGI(TAG, "refresh done: %s in %lld ms", esp_err_to_name(err), (last_refresh - t0) / 1000);
         if (err == ESP_OK) {
             s_shown_hash = hash;
             s_shown_known = true;
+#if BOARD_DISPLAY_EPD
             save_shown(m.screen);
+#else
+            save_screen(m.screen);
+#endif
         }
         const time_t wall = time(NULL);
 
@@ -770,7 +988,7 @@ static esp_err_t write_file(const char *path, const uint8_t *data, size_t len, d
 }
 
 // Makes `layer` (rows TOOLBAR_H..) the shown image and switches to the image screen.
-static esp_err_t commit(display_img_kind_t kind, const char *path, const img_opts_t *opts, epd_color_t color,
+static esp_err_t commit(display_img_kind_t kind, const char *path, const img_opts_t *opts, gfx_color_t color,
                         const uint8_t *layer, const img_info_t *info, display_result_t *res)
 {
     char old[SD_VPATH_MAX] = "";
@@ -805,7 +1023,7 @@ static esp_err_t commit(display_img_kind_t kind, const char *path, const img_opt
     s_img.error[0] = '\0';
     const time_t now = time(NULL);
     s_img.set_time = now > 1700000000 ? now : 0;
-    memcpy(s_image + TOOLBAR_H * EPD_ROW_LEN, layer + TOOLBAR_H * EPD_ROW_LEN, AREA_BYTES);
+    memcpy(s_image + TOOLBAR_H * GFX_ROW_BYTES, layer + TOOLBAR_H * GFX_ROW_BYTES, AREA_BYTES);
     s_cfg_dirty = true;
     img_unlock();
     if (old[0] && !same) {
@@ -825,7 +1043,7 @@ static esp_err_t commit(display_img_kind_t kind, const char *path, const img_opt
 static esp_err_t preview_png(const model_t *m, const uint8_t *layer, display_result_t *res)
 {
     compose(s_pframe, m, layer);
-    const esp_err_t err = image_codec_encode_png(s_pframe, 0, EPD_HEIGHT, &res->png, &res->png_len);
+    const esp_err_t err = image_codec_encode_png(s_pframe, 0, GFX_H, &res->png, &res->png_len);
     if (err != ESP_OK) {
         snprintf(res->msg, sizeof res->msg, "PNG encode failed: %s", esp_err_to_name(err));
     }
@@ -850,7 +1068,7 @@ static void draw_ops(uint8_t *fb, const display_op_t *ops, size_t n)
         const display_op_t *o = &ops[i];
         switch (o->type) {
         case DISPLAY_OP_CLEAR:
-            epd_buf_fill_rect(fb, 0, oy, EPD_WIDTH, EPD_HEIGHT - oy, o->color);
+            gfx_fill_rect(fb, 0, oy, GFX_W, GFX_H - oy, o->color);
             break;
         case DISPLAY_OP_TEXT:
             if (o->text) {
@@ -905,7 +1123,7 @@ static esp_err_t run_job(img_job_t *j)
     switch (j->type) {
     case JOB_PREVIEW:
         img_lock();
-        memcpy(s_work, s_image, EPD_BUF_LEN);
+        memcpy(s_work, s_image, GFX_FB_BYTES);
         img_unlock();
         return preview_png(&m, s_work, res);
 
@@ -931,12 +1149,12 @@ static esp_err_t run_job(img_job_t *j)
                 return err;
             }
         }
-        return commit(DISPLAY_IMG_FILE, j->path, &j->opts, EPD_WHITE, s_work, &res->info, res);
+        return commit(DISPLAY_IMG_FILE, j->path, &j->opts, GFX_WHITE, s_work, &res->info, res);
     }
 
     case JOB_DRAW: {
         img_lock();
-        memcpy(s_work, s_image, EPD_BUF_LEN);
+        memcpy(s_work, s_image, GFX_FB_BYTES);
         img_unlock();
         draw_ops(s_work, j->ops, j->n_ops);
         if (j->dry_run) {
@@ -945,7 +1163,7 @@ static esp_err_t run_job(img_job_t *j)
         }
         uint8_t *png = NULL;
         size_t len = 0;
-        err = image_codec_encode_png(s_work, TOOLBAR_H, EPD_HEIGHT - TOOLBAR_H, &png, &len);
+        err = image_codec_encode_png(s_work, TOOLBAR_H, GFX_H - TOOLBAR_H, &png, &len);
         if (err != ESP_OK) {
             snprintf(res->msg, sizeof res->msg, "PNG encode failed: %s", esp_err_to_name(err));
             return err;
@@ -959,13 +1177,13 @@ static esp_err_t run_job(img_job_t *j)
         }
         // Shown 1:1 without dithering, so decoding the file at boot gives the same pixels.
         const img_opts_t o = { .rotate = 0, .fit = IMG_FIT_STRETCH, .dither = IMG_DITHER_NONE };
-        res->info = (img_info_t){ .format = IMG_FMT_PNG, .width = EPD_WIDTH, .height = EPD_HEIGHT - TOOLBAR_H,
-                                  .decoded_w = EPD_WIDTH, .decoded_h = EPD_HEIGHT - TOOLBAR_H, .scale_den = 1 };
-        return commit(DISPLAY_IMG_FILE, path, &o, EPD_WHITE, s_work, &res->info, res);
+        res->info = (img_info_t){ .format = IMG_FMT_PNG, .width = GFX_W, .height = GFX_H - TOOLBAR_H,
+                                  .decoded_w = GFX_W, .decoded_h = GFX_H - TOOLBAR_H, .scale_den = 1 };
+        return commit(DISPLAY_IMG_FILE, path, &o, GFX_WHITE, s_work, &res->info, res);
     }
 
     case JOB_CLEAR:
-        epd_buf_fill_rect(s_work, 0, TOOLBAR_H, EPD_WIDTH, EPD_HEIGHT - TOOLBAR_H, j->color);
+        gfx_fill_rect(s_work, 0, TOOLBAR_H, GFX_W, GFX_H - TOOLBAR_H, j->color);
         return commit(DISPLAY_IMG_COLOR, "", NULL, j->color, s_work, NULL, res);
     }
     return ESP_ERR_INVALID_ARG;
@@ -1025,7 +1243,7 @@ static void boot_load(void)
     img_unlock();
     if (cur.kind == DISPLAY_IMG_COLOR) {
         img_lock();
-        epd_buf_fill_rect(s_image, 0, TOOLBAR_H, EPD_WIDTH, EPD_HEIGHT - TOOLBAR_H, cur.color);
+        gfx_fill_rect(s_image, 0, TOOLBAR_H, GFX_W, GFX_H - TOOLBAR_H, cur.color);
         img_unlock();
         return;
     }
@@ -1072,7 +1290,7 @@ static void boot_load(void)
         ESP_LOGW(TAG, "%s: could not lock it", cur.path);
     }
     if (err == ESP_OK) {
-        memcpy(s_image + TOOLBAR_H * EPD_ROW_LEN, s_work + TOOLBAR_H * EPD_ROW_LEN, AREA_BYTES);
+        memcpy(s_image + TOOLBAR_H * GFX_ROW_BYTES, s_work + TOOLBAR_H * GFX_ROW_BYTES, AREA_BYTES);
         s_img.info = res->info;
     } else {
         render_placeholder(s_image, cur.path);
@@ -1155,7 +1373,7 @@ esp_err_t display_svc_draw(const display_op_t *ops, size_t n, bool dry_run, disp
     return submit(&j);
 }
 
-esp_err_t display_svc_clear(epd_color_t color, display_result_t *res)
+esp_err_t display_svc_clear(gfx_color_t color, display_result_t *res)
 {
     img_job_t j = { .type = JOB_CLEAR, .color = color, .res = res };
     return submit(&j);
@@ -1163,10 +1381,10 @@ esp_err_t display_svc_clear(epd_color_t color, display_result_t *res)
 
 esp_err_t display_svc_start(void)
 {
-    s_frame = heap_caps_malloc(EPD_BUF_LEN, MALLOC_CAP_SPIRAM);
-    s_image = heap_caps_malloc(EPD_BUF_LEN, MALLOC_CAP_SPIRAM);
-    s_work = heap_caps_malloc(EPD_BUF_LEN, MALLOC_CAP_SPIRAM);
-    s_pframe = heap_caps_malloc(EPD_BUF_LEN, MALLOC_CAP_SPIRAM);
+    s_frame = heap_caps_malloc(GFX_FB_BYTES, MALLOC_CAP_SPIRAM);
+    s_image = heap_caps_malloc(GFX_FB_BYTES, MALLOC_CAP_SPIRAM);
+    s_work = heap_caps_malloc(GFX_FB_BYTES, MALLOC_CAP_SPIRAM);
+    s_pframe = heap_caps_malloc(GFX_FB_BYTES, MALLOC_CAP_SPIRAM);
     s_wake = xQueueCreate(1, sizeof(uint8_t));
     s_jobs = xQueueCreate(4, sizeof(img_job_t *));
     s_power_off_done = xSemaphoreCreateBinary();
@@ -1179,13 +1397,21 @@ esp_err_t display_svc_start(void)
         s_jobs == NULL || s_power_off_done == NULL || s_img_mtx == NULL || s_job_gate == NULL) {
         return ESP_ERR_NO_MEM;
     }
-    esp_err_t err = epd_bus_init();
+    esp_err_t err = panel_init();
     if (err != ESP_OK) {
         return err;
     }
     load_image_cfg(&s_img);
-    render_placeholder(s_image, NULL);
     s_img.loading = s_img.kind == DISPLAY_IMG_FILE;
+#if BOARD_DISPLAY_LCD
+    if (s_img.loading) {
+        render_loading(s_image, s_img.path);
+    } else {
+        render_placeholder(s_image, NULL);
+    }
+#else
+    render_placeholder(s_image, NULL);
+#endif
 
     display_screen_t screen = DISPLAY_SCREEN_STATUS; // first boot shows the status screen
     load_shown(&screen);

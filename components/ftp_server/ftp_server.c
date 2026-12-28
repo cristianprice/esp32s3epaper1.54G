@@ -1,3 +1,4 @@
+#include "board.h"
 #include "ftp_server.h"
 
 #include <ctype.h>
@@ -1038,7 +1039,7 @@ static bool command(session_t *s)
             reply(s, 502, "STAT with a path is not supported; use LIST");
         } else {
             char out[256];
-            int n = snprintf(out, sizeof out, "211-SimStation-154G FTP\r\n Logged in as %s\r\n Directory %.100s\r\n211 End\r\n",
+            int n = snprintf(out, sizeof out, "211-" BOARD_DEVICE_NAME " FTP\r\n Logged in as %s\r\n Directory %.100s\r\n211 End\r\n",
                              s->user, s->cwd);
             send_all(s->ctrl, out, (size_t)n);
         }
@@ -1058,7 +1059,7 @@ static void run_session(session_t *s)
 {
     const uint32_t gen = s_generation;
     ESP_LOGI(TAG, "session %d from %s", s->slot, s->peer);
-    reply(s, 220, "SimStation-154G FTP ready (no authentication; SD card at /)");
+    reply(s, 220, BOARD_DEVICE_NAME " FTP ready (no authentication; SD card at /)");
     for (;;) {
         if (gen != s_generation) {
             reply(s, 421, "FTP server disabled; closing");

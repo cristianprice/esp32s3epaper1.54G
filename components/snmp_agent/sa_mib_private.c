@@ -37,7 +37,8 @@ static bool priv_get(const sa_mib_obj_t *o, uint32_t col, const uint32_t *idx, s
 
     case TAG(G_AUDIO, 1): {
         int a = g_sa.audio_state;
-        sa_val_int(v, (a >= 1 && a <= 4) ? a + 1 : 1);   /* unknown(1) idle(2) recording(3) playing(4) paused(5) */
+        /* unknown(1) idle(2) recording(3) playing(4) paused(5) notAvailable(6) */
+        sa_val_int(v, (a >= 1 && a <= 5) ? a + 1 : 1);
         break;
     }
 

@@ -22,6 +22,7 @@
 #include <sys/select.h>
 #include <sys/socket.h>
 #include "audio_api.h"
+#include "board.h"
 #include "device_api.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -797,7 +798,10 @@ static esp_err_t ws_live(httpd_req_t *req)
 
 esp_err_t device_api_register_audio_rest(void)
 {
-    if (s_live_q == NULL) {
+    // Without audio hardware every route answers "not available on this board" (live listen:
+    // a text frame and close, from the audio stub), and the live-listen task is not created.
+    const bool audio = board_caps()->audio;
+    if (audio && s_live_q == NULL) {
         s_live_q = xQueueCreate(2, sizeof(live_job_t));
         s_live_done = xSemaphoreCreateBinary();
         s_live_buf = heap_caps_malloc(LIVE_PER_MSG * AUDIO_LIVE_FRAME_SAMPLES * sizeof(int16_t), MALLOC_CAP_SPIRAM);
@@ -828,7 +832,7 @@ esp_err_t device_api_register_audio_rest(void)
     };
     esp_err_t first = ESP_OK;
     for (size_t i = 0; i < sizeof routes / sizeof routes[0]; i++) {
-        esp_err_t err = http_server_route(routes[i].uri, routes[i].method, routes[i].fn);
+        esp_err_t err = api_route(routes[i].uri, routes[i].method, routes[i].fn, audio);
         if (first == ESP_OK) {
             first = err;
         }

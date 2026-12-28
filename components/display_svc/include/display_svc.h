@@ -1,4 +1,9 @@
-// Display service: owns the e-paper panel.
+// Display service: owns the panel (e-paper or LCD, from the board profile).
+//
+// LCD boards (BOARD_DISPLAY_LCD): same screens and API, but the frame is RGB565 and pushed to
+// the panel as soon as it changes (an update takes a few ms): no boot settle time, no minimum
+// interval, no network hold, and only the chosen screen (not a frame hash) is kept in NVS.
+// The e-paper policy below applies to the e-paper board only.
 //
 // One task renders the desired screen (toolbar + 200x190 image area, or the full-screen
 // status page) into a PSRAM frame and refreshes the panel only when the rendered frame differs
@@ -28,8 +33,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <time.h>
-#include "epd_1in54g.h"
 #include "esp_err.h"
+#include "gfx.h"
 #include "image_codec.h"
 #include "sd_service.h"
 
@@ -37,7 +42,7 @@
 extern "C" {
 #endif
 
-#define DISPLAY_TOOLBAR_H 10      // the image area is rows 10..199
+#define DISPLAY_TOOLBAR_H BOARD_TOOLBAR_H   // image area: rows TOOLBAR_H..GFX_H-1 (e-paper 10..199)
 #define DISPLAY_IMAGES_DIR "/images"
 
 typedef enum {
@@ -80,7 +85,7 @@ typedef struct {
     display_img_kind_t kind;
     char path[SD_VPATH_MAX];  // FILE: card path, e.g. "/images/cat.jpg"
     img_opts_t opts;          // FILE
-    epd_color_t color;        // COLOR
+    gfx_color_t color;        // COLOR
     bool loading;             // FILE: being decoded at boot
     bool missing;             // FILE: could not be shown at boot (placeholder with a note)
     char error[96];           // why, when missing
@@ -97,8 +102,9 @@ typedef struct {
     char msg[160];            // error text
 } display_result_t;
 
-// Simple drawing operations for display_svc_draw(), in image-area coordinates (0..199 x
-// 0..189; anything outside is clipped).
+// Simple drawing operations for display_svc_draw(), in image-area coordinates (0..IMG_AREA_W-1 x
+// 0..IMG_AREA_H-1, e-paper 200x190, GEEK LCD 240x119; anything outside is clipped). Colours are
+// gfx_color_t (gfx_parse_color()).
 typedef enum {
     DISPLAY_OP_CLEAR,  // whole area in `color`
     DISPLAY_OP_TEXT,   // `text` at (x, y) = top-left, font `size` 8/12/16/20/24, `bg` or -1
@@ -109,7 +115,7 @@ typedef enum {
 typedef struct {
     display_op_type_t type;
     int x, y, w, h, x1, y1;
-    epd_color_t color;
+    gfx_color_t color;
     int bg;
     bool fill;
     int size;
@@ -138,7 +144,7 @@ esp_err_t display_svc_power_off_page(uint32_t timeout_ms);
 //   data == NULL: the file `path` on the SD card;
 //   data != NULL: the image in memory; unless dry_run it is first written to `path` (a new
 //                 file; the caller picks a free name), and only if it decodes.
-// dry_run: changes nothing and returns res->png, a 200x200 PNG of the screen as it would look
+// dry_run: changes nothing and returns res->png, a PNG of the whole screen as it would look
 // (toolbar + this image). Errors: ESP_ERR_NOT_FOUND (no such file), ESP_ERR_INVALID_STATE
 // (file busy), ESP_ERR_INVALID_RESPONSE (no SD card), and the image_codec errors; res->msg
 // says why.
@@ -150,7 +156,7 @@ esp_err_t display_svc_preview(display_result_t *res);
 // /images/draw-YYYYMMDD-HHMMSS.png and shown (res->path). dry_run: res->png only.
 esp_err_t display_svc_draw(const display_op_t *ops, size_t n, bool dry_run, display_result_t *res);
 // Fills the image area with one colour (saved in NVS; no file).
-esp_err_t display_svc_clear(epd_color_t color, display_result_t *res);
+esp_err_t display_svc_clear(gfx_color_t color, display_result_t *res);
 
 // Cost of the last image job (for tuning and the API).
 typedef struct {

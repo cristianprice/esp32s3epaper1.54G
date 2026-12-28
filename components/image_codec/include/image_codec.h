@@ -1,6 +1,7 @@
-// Image pipeline for the 4-colour e-paper: decode JPEG / PNG / BMP, rotate, scale, dither to
-// black/white/yellow/red and pack into the panel's 2bpp frame; and PNG encoding of 2bpp frames
-// (previews, generated images).
+// Image pipeline: decode JPEG / PNG / BMP, rotate, scale, and write the image area of the
+// board's frame buffer; and PNG encoding of frame buffer rows (previews, generated images).
+//   e-paper board: dithered (Floyd-Steinberg or nearest) to black/white/yellow/red, packed 2bpp;
+//   LCD board:     full colour, RGB565, no dithering (the dither option is accepted and ignored).
 //
 // Decoders:
 //   JPEG  espressif/esp_new_jpeg, baseline only (progressive gets ESP_ERR_NOT_SUPPORTED with a
@@ -13,7 +14,7 @@
 //
 // Pipeline (all buffers in PSRAM): source rows -> crop to the used rectangle -> integer box
 // filter (leaves 1..2x the target size) -> bilinear to the target size -> rotation ->
-// letterbox -> Floyd-Steinberg (or nearest colour) to the palette -> 2bpp.
+// letterbox -> Floyd-Steinberg (or nearest colour) to the palette -> 2bpp (e-paper) or RGB565 (LCD).
 //
 // Not thread-safe per call state is local, but the work needs up to a few MB of PSRAM: callers
 // run one image job at a time (display_svc does, in its image task).
@@ -22,23 +23,26 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "board.h"
 #include "esp_err.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-#define IMG_AREA_W 200
-#define IMG_AREA_H 190
+// Image area of the board (e-paper 200x190, GEEK LCD 240x119): the screen below the toolbar.
+#define IMG_AREA_W BOARD_DISP_W
+#define IMG_AREA_H (BOARD_DISP_H - BOARD_TOOLBAR_H)
 
-// Limits (inputs beyond them get ESP_ERR_INVALID_SIZE with a message).
-#define IMG_MAX_FILE_BYTES   (4u * 1024 * 1024)    // JPEG input is decoded from PSRAM whole
+// Limits (inputs beyond them get ESP_ERR_INVALID_SIZE with a message). The memory-bound ones
+// come from the board profile (boards/<profile>/board.h).
+#define IMG_MAX_FILE_BYTES   BOARD_IMG_MAX_FILE_BYTES   // JPEG input is decoded from PSRAM whole
 #define IMG_MAX_PIXELS       (50u * 1000 * 1000)   // width x height of a JPEG (decoded scaled down)
 #define IMG_MAX_PIXELS_ROWS  (16u * 1000 * 1000)   // PNG and BMP: every pixel is processed, about
                                                    // 0.85 us each (8 MP PNG: 6.9 s), so 16 MP is ~14 s
 #define IMG_MAX_DIM          20000
-#define IMG_MAX_DECODED      (2u * 1024 * 1024)    // RGB888 bytes of a JPEG after its scaling
-#define IMG_MAX_INTERLACED   (1000u * 1000)        // pixels of an interlaced PNG
+#define IMG_MAX_DECODED      BOARD_IMG_MAX_DECODED      // RGB888 bytes of a JPEG after its scaling
+#define IMG_MAX_INTERLACED   BOARD_IMG_MAX_INTERLACED   // pixels of an interlaced PNG
 
 // Palette of the panel as RGB, in epd_color_t order (black, white, yellow, red). Tunable:
 // these are the colours the dither aims at and the colours of the PNG previews.
@@ -93,8 +97,8 @@ bool image_codec_parse_fit(const char *s, img_fit_t *out);
 bool image_codec_parse_dither(const char *s, img_dither_t *out);   // "floyd-steinberg"/"fs", "none"/"nearest"
 bool image_codec_valid_rotate(int deg);
 
-// Decodes `in` and renders it into rows y0 .. y0+IMG_AREA_H-1 of the 200-pixel-wide 2bpp frame
-// `fb` (epd_1in54g layout). On error fb is untouched and msg says why:
+// Decodes `in` and renders it into rows y0 .. y0+IMG_AREA_H-1 of the board's frame buffer `fb`
+// (e-paper: 2bpp epd_1in54g layout; LCD: RGB565). On error fb is untouched and msg says why:
 //   ESP_ERR_NOT_SUPPORTED  format or variant not supported (progressive JPEG, RLE BMP, ...)
 //   ESP_ERR_INVALID_SIZE   too large (see the limits above)
 //   ESP_ERR_INVALID_ARG    corrupt or truncated data, bad options
@@ -102,7 +106,8 @@ bool image_codec_valid_rotate(int deg);
 esp_err_t image_codec_render(const img_reader_t *in, const img_opts_t *opts, uint8_t *fb, int y0,
                              img_info_t *info, char *msg, size_t msglen);
 
-// Encodes rows y0 .. y0+h-1 of a 2bpp frame as a 2-bit palette PNG with IMG_PALETTE.
+// Encodes rows y0 .. y0+h-1 of the frame buffer as a PNG: e-paper 2-bit palette (IMG_PALETTE),
+// LCD 8-bit RGB.
 // *out is PSRAM; free it with image_codec_free().
 esp_err_t image_codec_encode_png(const uint8_t *fb, int y0, int h, uint8_t **out, size_t *len);
 void image_codec_free(void *p);

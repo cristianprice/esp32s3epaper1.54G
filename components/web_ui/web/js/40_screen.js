@@ -1,4 +1,4 @@
-// Screen tab: what the e-paper shows, a new image (upload or from the SD card) with rotate /
+// Screen tab: what the e-paper or LCD shows, a new image (upload or from the SD card) with rotate /
 // fit / dither options and a live preview rendered by the device (dry run), apply, clear and
 // the status screen. Uploads are re-encoded in the browser first: drawn on a white canvas
 // (transparency over white, like the device), scaled to at most 800 px, saved as a baseline
@@ -57,23 +57,25 @@ App.tab({
   id: "screen", title: "Screen", order: 40,
   render(view) {
     // ---- current screen ----
-    const curImg = el("img", { class: "epd big", alt: "what the e-paper shows" });
+    const D = App.board.display, lcd = D.type === "lcd";
+    const curImg = el("img", { class: App.screenClass(true), alt: "what the screen shows" });
     const curInfo = el("div");
     const statusBtn = el("button", { type: "button" }, "Show status screen");
-    const clearSel = el("select", {}, ["white", "black", "yellow", "red"].map(c => el("option", { value: c }, c)));
+    const clearSel = el("select", {}, (lcd ? ["white", "black", "yellow", "red", "green", "blue", "cyan", "orange", "grey"]
+      : ["white", "black", "yellow", "red"]).map(c => el("option", { value: c }, c)));
     const clearBtn = el("button", { type: "button", class: "danger" }, "Clear");
     let curKey = "", screen = "image";
 
     statusBtn.addEventListener("click", async () => {
       try {
         await App.api("/api/display/status", { method: "POST", body: { on: screen !== "status" } });
-        App.toast("Refresh queued (~20 s)");
+        App.toast("Refresh queued" + App.refreshNote());
         refresh();
       } catch (e) { App.toast(e.message); }
     });
     clearBtn.addEventListener("click", async () => {
       if (!confirm(`Fill the image area with ${clearSel.value}?`)) return;
-      try { await App.api("/api/display/clear", { method: "POST", body: { color: clearSel.value } }); App.toast("Cleared; refresh ~20 s"); refresh(); }
+      try { await App.api("/api/display/clear", { method: "POST", body: { color: clearSel.value } }); App.toast("Cleared" + App.refreshNote()); refresh(); }
       catch (e) { App.toast(e.message); }
     });
 
@@ -112,7 +114,7 @@ App.tab({
     const dith = el("select", {},
       el("option", { value: "floyd-steinberg" }, "Floyd–Steinberg (photos)"),
       el("option", { value: "none" }, "none, nearest colour (graphics, text)"));
-    const prevImg = el("img", { class: "epd big", alt: "preview", hidden: true });
+    const prevImg = el("img", { class: App.screenClass(true), alt: "preview", hidden: true });
     const prevInfo = el("div", { class: "muted" });
     const applyBtn = el("button", { type: "button", class: "primary", disabled: true }, "Apply to the screen");
 
@@ -179,7 +181,7 @@ App.tab({
       applyBtn.disabled = true;
       try {
         const d = await screenPost(src, opts(), false);
-        App.toast(`Showing ${d.shown}; the panel refresh takes ~20 s`, 6000);
+        App.toast(`Showing ${d.shown}` + (lcd ? "" : "; the panel refresh takes ~20 s"), 6000);
         if (src.blob) src = { path: d.shown };   // saved on the card now: no second upload
         srcInfo.textContent = `${d.shown} (on the card)`;
         refresh();
@@ -190,14 +192,16 @@ App.tab({
     const newCard = el("section", { class: "card" }, el("h2", {}, "New image"),
       el("div", { class: "row" }, pickBtn, sdBtn), fileIn, sdList, srcInfo,
       el("form", { class: "form-grid", onsubmit: e => e.preventDefault() },
-        el("label", {}, "Rotate (clockwise)", rot), el("label", {}, "Fit to 200×190", fit), el("label", {}, "Dithering", dith)),
+        el("label", {}, "Rotate (clockwise)", rot), el("label", {}, `Fit to ${D.image_width}×${D.image_height}`, fit),
+        lcd ? null : el("label", {}, "Dithering", dith)),
       prevImg, prevInfo, el("div", { class: "row" }, applyBtn));
     newCard.addEventListener("dragover", e => { e.preventDefault(); newCard.classList.add("drop"); });
     newCard.addEventListener("dragleave", () => newCard.classList.remove("drop"));
     newCard.addEventListener("drop", e => { e.preventDefault(); newCard.classList.remove("drop"); useFile(e.dataTransfer.files[0]); });
 
     view.append(
-      el("section", { class: "card" }, el("h2", {}, "On the screen", el("small", {}, "200×200, 4 colours")),
+      el("section", { class: "card" }, el("h2", {}, "On the screen",
+        el("small", {}, lcd ? `${D.width}×${D.height} LCD, full colour` : `${D.width}×${D.height}, 4 colours`)),
         curImg, curInfo,
         el("div", { class: "row" }, statusBtn),
         el("div", { class: "row" }, el("span", { class: "muted" }, "Image area:"), clearSel, clearBtn)),

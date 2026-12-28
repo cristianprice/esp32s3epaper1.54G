@@ -14,6 +14,7 @@
 #include "au_core.h"
 #include "audio_svc.h"
 #include "board.h"
+#if BOARD_HAS_AUDIO
 #include "driver/i2s_std.h"
 #include "es8311_codec.h"
 #include "esp_codec_dev.h"
@@ -1817,3 +1818,4 @@ esp_err_t audio_svc_start(void)
              (unsigned long)s_alerts.enabled, s_rec_marker[0] ? ", repairing " : "", s_rec_marker);
     return ESP_OK;
 }
+#endif  // BOARD_HAS_AUDIO

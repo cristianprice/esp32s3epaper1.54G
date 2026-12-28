@@ -10,6 +10,7 @@
 //
 // HTTPS identity (profile tls/ pair or device certificate) is resolved in a one-shot task
 // with an internal stack (mbedTLS key generation, NVS write); it waits for a valid clock.
+#include "board.h"
 #include <stdatomic.h>
 #include <string.h>
 #include "esp_event.h"
@@ -36,7 +37,11 @@ static const char *TAG = "http_sim";
 #define HS_QUEUE          8
 // esp_http_server uses 3 sockets of its own (listener, control send, control receive).
 #define HS_HTTP_SOCKETS   3        // 3 + 3 = 6 sockets
+#if BOARD_PSRAM_SMALL
+#define HS_HTTPS_SOCKETS  1        // 2 MB PSRAM board: one TLS session (each costs ~40 KB of PSRAM)
+#else
 #define HS_HTTPS_SOCKETS  2        // 2 TLS sessions + 3 = 5 sockets (budget said 4; see INTEGRATION.md)
+#endif
 #define HS_HTTP_STACK     4096     // listener tasks (PSRAM): parsing only
 #define HS_HTTPS_STACK    10240    // TLS handshakes run in the listener task
 #define HS_TLS_TASK_STACK 8192     // internal: key generation + NVS

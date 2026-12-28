@@ -30,6 +30,7 @@
 #include "cJSON.h"
 #include "display_svc.h"
 #include "esp_err.h"
+#include "esp_http_server.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -38,6 +39,15 @@ extern "C" {
 #define API_APPLY_DELAY_MS 1000  // Wi-Fi changes and reboots wait so the reply leaves first
 
 esp_err_t device_api_register_rest(void);   // also registers the SD routes
+
+// ---- board profile (board_api.c) ----
+// "board" object of /api/status: id, name, model, display, sd_bus and the "features" map
+// (audio, sensors, rtc, battery, power_off, display, sd).
+cJSON *api_board_json(void);
+// REST answer for hardware the board lacks: 501 {"error": "not available on this board"}.
+esp_err_t api_not_available(httpd_req_t *req);
+// http_server_route() with fn, or with api_not_available when !available.
+esp_err_t api_route(const char *uri, httpd_method_t method, esp_err_t (*fn)(httpd_req_t *), bool available);
 esp_err_t device_api_register_sd_rest(void);
 esp_err_t device_api_register_ftp_rest(void);   // GET/POST /api/ftp
 esp_err_t device_api_register_mem_rest(void);   // GET /api/sys/memory
@@ -70,8 +80,8 @@ void api_display_status(int on);
 esp_err_t device_api_register_display_rest(void);
 // rotate, fit, dither from `in` (top level and/or an "options" object); defaults 0/fit/fs.
 esp_err_t api_display_opts(const cJSON *in, img_opts_t *out, char *msg, size_t len);
-bool api_display_parse_color(const char *s, epd_color_t *out);   // black, white, yellow, red
-const char *api_display_color_name(epd_color_t c);
+bool api_display_parse_color(const char *s, gfx_color_t *out);   // see gfx_parse_color()
+const char *api_display_color_name(gfx_color_t c, char *buf, size_t len);   // buf: >= 8 bytes
 const char *api_display_http_status(esp_err_t err);
 // A free name in /images for an upload: the base name of `name` (sanitised) or
 // upload-YYYYMMDD-HHMMSS, with the extension of the format; "-1", "-2", ... if taken.

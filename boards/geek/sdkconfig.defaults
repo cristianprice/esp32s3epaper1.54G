@@ -1,0 +1,21 @@
+# Board profile geek: Waveshare ESP32-S3-GEEK (ESP32-S3R2: 16 MB flash, 2 MB embedded quad PSRAM)
+# Loaded after the common sdkconfig.defaults (later files win).
+
+# Flash: 16 MB
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="boards/geek/partitions.csv"
+
+# PSRAM: 2 MB embedded, quad (AP_3v3), 80 MHz
+CONFIG_SPIRAM_MODE_QUAD=y
+CONFIG_SPIRAM_TYPE_AUTO=y
+
+# Open soft-AP for the first Wi-Fi setup: SimStation-GEEK-XXXX
+CONFIG_WIFI_MGR_AP_SSID="SimStation-GEEK"
+
+# Memory budgets for 2 MB of PSRAM (the e-paper board has 8 MB):
+# MCP: 512 KB per request (about 380 KB of base64 data), 768 KB for all bodies in flight
+CONFIG_MCP_MAX_BODY_KB=512
+CONFIG_MCP_MAX_INFLIGHT_KB=768
+# Wi-Fi dynamic buffers come from PSRAM: half the e-paper board's count
+CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=64
+CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM=32

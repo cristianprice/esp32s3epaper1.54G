@@ -1,6 +1,7 @@
 // REST routes of the status, Wi-Fi, sensor, display and system services (see device_api.h).
 #include <stdio.h>
 #include <string.h>
+#include "board.h"
 #include "device_api.h"
 #include "http_server.h"
 #include "power.h"
@@ -209,25 +210,28 @@ static esp_err_t post_power_off(httpd_req_t *req)
 
 esp_err_t device_api_register_rest(void)
 {
-    static const struct {
+    // `available` false: the route answers 501 "not available on this board" (api_route()).
+    const board_caps_t *b = board_caps();
+    const struct {
         const char *uri;
         httpd_method_t method;
         esp_err_t (*fn)(httpd_req_t *);
+        bool available;
     } routes[] = {
-        { "/api/status", HTTP_GET, get_status },
-        { "/api/time", HTTP_GET, get_time },
-        { "/api/time", HTTP_POST, post_time },
-        { "/api/wifi", HTTP_GET, get_wifi },
-        { "/api/wifi/scan", HTTP_GET, get_wifi_scan },
-        { "/api/wifi", HTTP_POST, post_wifi },
-        { "/api/wifi", HTTP_DELETE, delete_wifi },
-        { "/api/sensors", HTTP_GET, get_sensors },
-        { "/api/sensors/history", HTTP_GET, get_sensor_history },
-        { "/api/sensors/calibration", HTTP_POST, post_calibration },
-        { "/api/display", HTTP_GET, get_display },
-        { "/api/display/status", HTTP_POST, post_display_status },
-        { "/api/reboot", HTTP_POST, post_reboot },
-        { "/api/power/off", HTTP_POST, post_power_off },
+        { "/api/status", HTTP_GET, get_status, true },
+        { "/api/time", HTTP_GET, get_time, true },
+        { "/api/time", HTTP_POST, post_time, true },
+        { "/api/wifi", HTTP_GET, get_wifi, true },
+        { "/api/wifi/scan", HTTP_GET, get_wifi_scan, true },
+        { "/api/wifi", HTTP_POST, post_wifi, true },
+        { "/api/wifi", HTTP_DELETE, delete_wifi, true },
+        { "/api/sensors", HTTP_GET, get_sensors, b->sensors },
+        { "/api/sensors/history", HTTP_GET, get_sensor_history, b->sensors },
+        { "/api/sensors/calibration", HTTP_POST, post_calibration, b->sensors },
+        { "/api/display", HTTP_GET, get_display, true },
+        { "/api/display/status", HTTP_POST, post_display_status, true },
+        { "/api/reboot", HTTP_POST, post_reboot, true },
+        { "/api/power/off", HTTP_POST, post_power_off, b->power_off },
     };
     esp_err_t first = device_api_register_sd_rest();
     if (first == ESP_OK) {
@@ -243,7 +247,7 @@ esp_err_t device_api_register_rest(void)
         first = device_api_register_http_sim_rest();
     }
     for (size_t i = 0; i < sizeof routes / sizeof routes[0]; i++) {
-        esp_err_t err = http_server_route(routes[i].uri, routes[i].method, routes[i].fn);
+        esp_err_t err = api_route(routes[i].uri, routes[i].method, routes[i].fn, routes[i].available);
         if (first == ESP_OK) {
             first = err;
         }

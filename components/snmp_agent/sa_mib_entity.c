@@ -1,6 +1,11 @@
 /* ENTITY-MIB (RFC 6933): entPhysicalTable (PLAN 12, 18 rows; row 7 only while an SD card is
  * mounted), entAliasMappingTable, entPhysicalContainsTable, entLastChangeTime; and
- * ENTITY-SENSOR-MIB (RFC 3433): entPhySensorTable for rows 12, 13, 16, 17. */
+ * ENTITY-SENSOR-MIB (RFC 3433): entPhySensorTable for rows 12, 13, 16, 17.
+ *
+ * The table describes the real hardware of the board the firmware is built for (the build-wide
+ * SIMSTATION_BOARD_<NAME> define; the host tests build the e-paper table). Indexes are the same
+ * on every board; rows of hardware a board lacks have no name and do not exist (ESP32-S3-GEEK:
+ * no codec, microphone, speaker, SHTC3, RTC or battery, so rows 8-16 are absent). */
 #include <stdio.h>
 #include <string.h>
 #include "sa_internal.h"
@@ -8,6 +13,30 @@
 enum { CL_OTHER = 1, CL_CHASSIS = 3, CL_CONTAINER = 5, CL_SENSOR = 8, CL_MODULE = 9, CL_PORT = 10,
        CL_CPU = 12, CL_BATTERY = 14, CL_STORAGE = 15 };
 
+#if defined(SIMSTATION_BOARD_GEEK)
+const sa_ent_row_t sa_ent_rows[SNMP_AGENT_ENT_ROWS] = {
+    /*  1 */ { "Waveshare ESP32-S3-GEEK", CL_CHASSIS, 0, -1, "Waveshare", "ESP32-S3-GEEK",
+               "Waveshare ESP32-S3-GEEK development board (USB-A, 1.14 inch LCD, TF slot)", false },
+    /*  2 */ { "ESP32-S3R2", CL_MODULE, 1, 1, "Espressif", "ESP32-S3R2", NULL, false },
+    /*  3 */ { "CPU", CL_CPU, 2, 1, "Espressif", "ESP32-S3", "Xtensa LX7 dual-core 240 MHz", false },
+    /*  4 */ { "Wi-Fi radio", CL_PORT, 2, 2, "Espressif", "ESP32-S3", "IEEE 802.11 b/g/n 2.4 GHz radio", false },
+    /*  5 */ { "LCD 1.14in ST7789", CL_OTHER, 1, 2, "Waveshare", "1.14inch LCD (ST7789)",
+               "1.14 inch IPS LCD, 240x135, RGB565 colour, SPI", false },
+    /*  6 */ { "TF card slot", CL_CONTAINER, 1, 3, "Waveshare", "", "microSD (TF) card slot, SDMMC 1-bit", false },
+    /*  7 */ { "SD card", CL_STORAGE, 6, 1, "", "", NULL, true },
+    /*  8 */ { NULL, 0, 0, 0, NULL, NULL, NULL, false },   /* no audio codec */
+    /*  9 */ { NULL, 0, 0, 0, NULL, NULL, NULL, false },   /* no microphone */
+    /* 10 */ { NULL, 0, 0, 0, NULL, NULL, NULL, false },   /* no speaker */
+    /* 11 */ { NULL, 0, 0, 0, NULL, NULL, NULL, false },   /* no SHTC3 */
+    /* 12 */ { NULL, 0, 0, 0, NULL, NULL, NULL, false },
+    /* 13 */ { NULL, 0, 0, 0, NULL, NULL, NULL, false },
+    /* 14 */ { NULL, 0, 0, 0, NULL, NULL, NULL, false },   /* no RTC */
+    /* 15 */ { NULL, 0, 0, 0, NULL, NULL, NULL, false },   /* no battery */
+    /* 16 */ { NULL, 0, 0, 0, NULL, NULL, NULL, false },
+    /* 17 */ { "Wi-Fi RSSI", CL_SENSOR, 4, 1, "Espressif", "ESP32-S3", "Wi-Fi station signal strength", false },
+    /* 18 */ { "USB-A port", CL_PORT, 1, 4, "Waveshare", "", "USB-A plug (power, USB Serial/JTAG console)", false },
+};
+#else
 const sa_ent_row_t sa_ent_rows[SNMP_AGENT_ENT_ROWS] = {
     /*  1 */ { "Waveshare ESP32-S3-ePaper-1.54G", CL_CHASSIS, 0, -1, "Waveshare", "ESP32-S3-ePaper-1.54G",
                "Waveshare ESP32-S3-ePaper-1.54G e-paper board", false },
@@ -30,11 +59,15 @@ const sa_ent_row_t sa_ent_rows[SNMP_AGENT_ENT_ROWS] = {
     /* 17 */ { "Wi-Fi RSSI", CL_SENSOR, 4, 1, "Espressif", "ESP32-S3", "Wi-Fi station signal strength", false },
     /* 18 */ { "USB-C port", CL_PORT, 1, 8, "Waveshare", "", "USB-C port (power, USB Serial/JTAG console)", false },
 };
+#endif
 
 bool sa_ent_present(int idx)
 {
     if (idx < 1 || idx > SNMP_AGENT_ENT_ROWS) {
         return false;
+    }
+    if (sa_ent_rows[idx - 1].name == NULL) {
+        return false;   /* not on this board */
     }
     return idx != SA_ENT_SD || g_sa.sd.present;
 }
@@ -303,7 +336,9 @@ static size_t sensor_rows(uint32_t rows[][SA_IDX_MAX], size_t max)
     static const uint32_t idx[] = { SA_ENT_TEMP, SA_ENT_HUM, SA_ENT_BATT_V, SA_ENT_RSSI };
     size_t n = 0;
     for (size_t i = 0; i < SA_ARRAY_LEN(idx) && n < max; i++) {
-        rows[n++][0] = idx[i];
+        if (sa_ent_present((int)idx[i])) {
+            rows[n++][0] = idx[i];
+        }
     }
     return n;
 }
@@ -312,6 +347,9 @@ static bool sensor_table(const sa_mib_obj_t *o, uint32_t col, const uint32_t *id
 {
     (void)o;
     int i = (int)idx[0];
+    if (!sa_ent_present(i)) {
+        return false;
+    }
     int type, scale, prec;
     const char *units;
     uint32_t rate_ms = 10000;

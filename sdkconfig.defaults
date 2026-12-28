@@ -1,15 +1,16 @@
+# Common settings of every board profile. Board-specific ones (flash, PSRAM, partitions,
+# memory budgets, soft-AP name) are in boards/<profile>/sdkconfig.defaults, loaded after this
+# file (platformio.ini: SDKCONFIG_DEFAULTS). Defaults only seed options missing from
+# sdkconfig.<env>: delete that file after editing either.
 CONFIG_IDF_TARGET="esp32s3"
 
-# Flash: 8 MB embedded, QIO, 80 MHz
+# Flash: QIO, 80 MHz (size per board)
 CONFIG_ESPTOOLPY_FLASHMODE_QIO=y
 CONFIG_ESPTOOLPY_FLASHFREQ_80M=y
-CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y
 CONFIG_PARTITION_TABLE_CUSTOM=y
-CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
 
-# PSRAM: 8 MB embedded, octal, 80 MHz
+# PSRAM at 80 MHz, through malloc (mode and size per board)
 CONFIG_SPIRAM=y
-CONFIG_SPIRAM_MODE_OCT=y
 CONFIG_SPIRAM_SPEED_80M=y
 CONFIG_SPIRAM_USE_MALLOC=y
 # Wi-Fi/lwIP buffers and mbedTLS contexts in PSRAM: internal RAM is the tight resource

@@ -4,6 +4,7 @@
 #include <string.h>
 #include "audio_api.h"
 #include "audio_svc.h"
+#include "board.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "mcp_audio.h"
@@ -281,7 +282,8 @@ static const mcp_tool_t AUDIO_TOOLS[] = {
 
 esp_err_t mcp_tools_register_audio(void)
 {
-    esp_err_t err = mcp_tools_register_array(AUDIO_TOOLS, sizeof AUDIO_TOOLS / sizeof AUDIO_TOOLS[0]);
+    esp_err_t err = mcp_tools_register_array_if(AUDIO_TOOLS, sizeof AUDIO_TOOLS / sizeof AUDIO_TOOLS[0],
+                                                board_caps()->audio, "no audio codec, speaker or microphone");
     ESP_LOGI(TAG, "%u audio tools registered (%s)", (unsigned)(sizeof AUDIO_TOOLS / sizeof AUDIO_TOOLS[0]),
              esp_err_to_name(err));
     return err;

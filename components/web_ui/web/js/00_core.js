@@ -6,6 +6,15 @@ const App = {
   tabs: [],
   current: null,
   timers: [],
+  // Board profile from /api/status (board): name, model, display, features. Loaded before the
+  // first tab renders; tabs of hardware the board lacks show naCard() instead of controls.
+  board: { name: "SimStation", features: {}, display: { type: "epaper", width: 200, height: 200,
+           image_width: 200, image_height: 190, instant: false } },
+
+  has(feature) { return this.board.features[feature] !== false; },
+  // Display wording: the e-paper refresh takes ~20 s, the LCD updates at once.
+  refreshNote() { return this.board.display.instant ? "" : " (~20 s)"; },
+  screenClass(big) { return "epd" + (this.board.display.type === "lcd" ? " lcd" : "") + (big ? " big" : ""); },
 
   tab(def) {
     const i = this.tabs.findIndex(t => t.id === def.id);
@@ -55,7 +64,17 @@ const App = {
     tab.render(view);
   },
 
-  start() {
+  async loadBoard() {
+    try {
+      const s = await this.api("/api/status");
+      if (s.board) this.board = s.board;
+    } catch (e) { /* keep the defaults; the heartbeat shows the connection state */ }
+    document.title = this.board.name;
+    document.getElementById("brand-name").textContent = this.board.name;
+  },
+
+  async start() {
+    await this.loadBoard();
     const nav = document.getElementById("tabs");
     nav.innerHTML = "";
     for (const t of this.tabs) {
@@ -124,6 +143,12 @@ function fmtDuration(s) {
   if (h) return h + "h " + m + "m";
   if (m) return m + "m " + (s % 60) + "s";
   return s + "s";
+}
+
+// Card shown instead of a feature's controls on a board without that hardware.
+function naCard(title, what) {
+  return el("section", { class: "card wide" }, el("h2", {}, title),
+    el("div", { class: "later-box" }, `Not available on this board (${App.board.model || App.board.name}): ${what}.`));
 }
 
 // Placeholder tab for a feature that a later firmware phase adds.

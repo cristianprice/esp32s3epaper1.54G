@@ -165,6 +165,11 @@ class AuPlayer {
 App.tab({
   id: "audio", title: "Audio", order: 50,
   render(view) {
+    if (!App.has("audio")) {
+      view.append(naCard("Audio", "no audio codec, speaker or microphone (recording, playback, live listen, " +
+        "beeps and alerts are off; /api/audio answers 501 and the MCP audio_* tools an error)"));
+      return;
+    }
     // Cards flow in CSS columns (masonry, main[data-tab=audio] in app.css, set by the core);
     // the recordings list is a wide card spanning every column below them.
     let st = null, prevMode = "", live = null, alertsShown = false, volDragging = false, volTimer = 0;

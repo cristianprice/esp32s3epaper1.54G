@@ -475,6 +475,15 @@ static void bus_config(sdmmc_host_t *host_out, sdmmc_slot_config_t *slot_out)
     slot.d3 = GPIO_NUM_NC;
     slot.cd = SDMMC_SLOT_NO_CD;
     slot.wp = SDMMC_SLOT_NO_WP;
+#if BOARD_SD_HOLD_D3
+    slot.flags |= SDMMC_SLOT_FLAG_INTERNAL_PULLUP;
+    // 1-bit SD mode on a slot wired for SPI (ESP32-S3-GEEK): DAT3 is the SPI chip select line.
+    // Held high, the card stays in SD mode (low at CMD0 would select SPI mode).
+    const gpio_config_t d3 = { .pin_bit_mask = 1ULL << BOARD_SD_D3, .mode = GPIO_MODE_OUTPUT,
+                               .pull_up_en = GPIO_PULLUP_ENABLE };
+    gpio_config(&d3);
+    gpio_set_level(BOARD_SD_D3, 1);
+#endif
     *host_out = host;
     *slot_out = slot;
 }

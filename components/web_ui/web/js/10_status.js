@@ -84,7 +84,9 @@ App.tab({
       } catch (e) { App.toast(e.message); }
     });
 
-    const sens = el("section", { class: "card wide" },
+    const hasSensors = App.has("sensors");
+    const sens = !hasSensors ? naCard("Temperature and humidity", "no temperature/humidity sensor") :
+      el("section", { class: "card wide" },
       el("h2", {}, "Temperature and humidity", el("small", {}, "SHTC3")),
       sensBody,
       el("div", { class: "row" }, el("span", { class: "muted" }, "History"), seg),
@@ -96,11 +98,11 @@ App.tab({
       calForm);
 
     const devBody = el("div"), memBody = el("div"), pwrBody = el("div"), netBody = el("div"), dispBody = el("div");
-    const thumb = el("img", { class: "epd", alt: "what the e-paper shows", title: "Screen tab" });
+    const thumb = el("img", { class: App.screenClass(false), alt: "what the screen shows", title: "Screen tab" });
     let thumbKey = "";
     const dispBtn = el("button", { type: "button" }, "Toggle status screen");
     dispBtn.addEventListener("click", async () => {
-      try { await App.api("/api/display/status", { method: "POST", body: {} }); App.toast("Display: refresh queued (~20 s)"); refresh(); }
+      try { await App.api("/api/display/status", { method: "POST", body: {} }); App.toast("Display: refresh queued" + App.refreshNote()); refresh(); }
       catch (e) { App.toast(e.message); }
     });
     const rebootBtn = el("button", { type: "button", class: "danger" }, "Reboot");
@@ -120,7 +122,8 @@ App.tab({
     view.append(sens,
       card("Device", devBody),
       card("Network", netBody),
-      el("section", { class: "card" }, el("h2", {}, "Power"), pwrBody, el("div", { class: "row" }, offBtn)),
+      el("section", { class: "card" }, el("h2", {}, "Power"), pwrBody,
+        App.has("power_off") ? el("div", { class: "row" }, offBtn) : null),
       card("Memory", memBody),
       el("section", { class: "card" }, el("h2", {}, "Display"), el("a", { href: "#screen" }, thumb), dispBody,
         el("div", { class: "row" }, dispBtn, rebootBtn)));
@@ -130,6 +133,7 @@ App.tab({
       let s;
       try { s = await App.api("/api/status"); } catch (e) { return; }
       const se = s.sensors;
+      if (hasSensors && se.available !== false) {
       const age = se.age_s === null ? "" : `${se.age_s} s ago`;
       sensBody.replaceChildren(
         el("div", { class: "big" },
@@ -138,6 +142,7 @@ App.tab({
         el("div", { class: "muted" }, `Status ${se.status}, ${age}; offsets ${se.calibration.temp_offset_c} °C / ${se.calibration.rh_offset_pct} %RH`));
       if (!calFilled) {
         calT.value = se.calibration.temp_offset_c; calH.value = se.calibration.rh_offset_pct; calFilled = true;
+      }
       }
       const d = s.device, c = s.chip, t = s.time;
       devBody.replaceChildren(kv([
@@ -163,7 +168,8 @@ App.tab({
       const b = s.battery;
       pwrBody.replaceChildren(kv([
         ["Source", b.usb ? "USB" : "battery"],
-        ["Battery", b.valid ? `${b.percent} % (${(b.mv / 1000).toFixed(3)} V)` : null],
+        ["Battery", b.present === false ? "none on this board (USB powered)" :
+          b.valid ? `${b.percent} % (${(b.mv / 1000).toFixed(3)} V)` : null],
         ["Last reset", s.power ? `${s.power.reset_reason}${s.power.wake_cause !== "none" ? " (wake: " + s.power.wake_cause + ")" : ""}` : undefined],
       ]));
       const m = s.memory;
@@ -190,6 +196,6 @@ App.tab({
       } catch (e) { chartBox.replaceChildren(el("p", { class: "err" }, e.message)); }
     }
     App.every(5000, refresh);
-    App.every(60000, loadHistory);
+    if (hasSensors) App.every(60000, loadHistory);
   },
 });

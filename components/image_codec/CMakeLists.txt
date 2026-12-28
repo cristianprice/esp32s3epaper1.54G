@@ -3,6 +3,7 @@
 idf_component_register(SRCS "image_codec.c"
                        INCLUDE_DIRS "include"
                        LDFRAGMENTS "linker.lf"
+                       REQUIRES board
                        PRIV_REQUIRES epd_1in54g esp_timer heap log espressif__esp_new_jpeg espressif__libpng)
 
 # esp_new_jpeg's internal-RAM-first allocators -> PSRAM-first versions in image_codec.c

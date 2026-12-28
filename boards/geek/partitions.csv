@@ -1,0 +1,8 @@
+# Name,   Type, SubType, Offset,   Size
+# Waveshare ESP32-S3-GEEK, 16 MB flash. Same layout rules as the e-paper board:
+# the factory app stays at 0x10000 (pioarduino flashes firmware.bin there unless an ota_0
+# partition exists), 8 MB app, NVS is the last 192 KB of the flash.
+# 0x9000-0xEFFF and 0x7D0000-0xFCFFFF are unused.
+phy_init, data, phy,     0xF000,   0x1000,
+factory,  app,  factory, 0x10000,  0x7C0000,
+nvs,      data, nvs,     0xFD0000, 0x30000,

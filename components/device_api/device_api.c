@@ -19,6 +19,7 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include "board.h"
 #include "http_server.h"
 #include "net_services.h"
 #include "power.h"
@@ -115,6 +116,7 @@ static cJSON *battery_json(void)
     sys_battery_t b;
     sys_info_battery(&b);
     cJSON *o = cJSON_CreateObject();
+    cJSON_AddBoolToObject(o, "present", b.present);
     cJSON_AddBoolToObject(o, "valid", b.valid);
     cJSON_AddNumberToObject(o, "mv", b.mv);
     cJSON_AddNumberToObject(o, "percent", b.percent);
@@ -128,8 +130,8 @@ cJSON *api_status_json(void)
     const esp_app_desc_t *app = esp_app_get_description();
 
     cJSON *dev = cJSON_AddObjectToObject(o, "device");
-    cJSON_AddStringToObject(dev, "name", "SimStation-154G");
-    cJSON_AddStringToObject(dev, "board", "Waveshare ESP32-S3-ePaper-1.54G");
+    cJSON_AddStringToObject(dev, "name", BOARD_DEVICE_NAME);
+    cJSON_AddStringToObject(dev, "board", BOARD_MODEL);
     cJSON_AddStringToObject(dev, "hostname", net_services_hostname());
     cJSON_AddStringToObject(dev, "firmware", app->version);
     cJSON_AddStringToObject(dev, "idf", esp_get_idf_version());
@@ -155,6 +157,7 @@ cJSON *api_status_json(void)
     cJSON_AddNumberToObject(c, "psram_mb", esp_psram_get_size() >> 20);
     cJSON_AddStringToObject(c, "mac", macs);
 
+    cJSON_AddItemToObject(o, "board", api_board_json());
     cJSON_AddNumberToObject(o, "uptime_s", (double)(esp_timer_get_time() / 1000000));
     cJSON_AddItemToObject(o, "time", api_time_json());
     cJSON_AddItemToObject(o, "memory", memory_json());
@@ -330,7 +333,7 @@ esp_err_t api_wifi_connect(const char *ssid, const char *password, bool persist,
     cJSON_AddStringToObject(o, "expected_url", url);
     char text[256];
     snprintf(text, sizeof text,
-             "Joining '%s' in %d s. The new DHCP address is shown on the e-paper toolbar; the device "
+             "Joining '%s' in %d s. The new DHCP address is shown on the display toolbar; the device "
              "also answers at %s. Without an IP after %d s it falls back to the open soft-AP '%s' "
              "(http://192.168.4.1:%d/).",
              ssid, API_APPLY_DELAY_MS / 1000, url, CONFIG_WIFI_MGR_STA_TIMEOUT_S, st.ap_ssid, NET_HTTP_PORT);
@@ -387,11 +390,19 @@ static const char *sensor_status_name(sensors_status_t s)
 
 cJSON *api_sensors_json(void)
 {
+    if (!board_caps()->sensors) {
+        cJSON *n = cJSON_CreateObject();
+        cJSON_AddBoolToObject(n, "available", false);
+        cJSON_AddStringToObject(n, "status", "not available");
+        cJSON_AddStringToObject(n, "error", BOARD_NOT_AVAILABLE);
+        return n;
+    }
     sensors_reading_t r;
     sensors_get(&r);
     int32_t t_off, rh_off;
     sensors_get_calibration(&t_off, &rh_off);
     cJSON *o = cJSON_CreateObject();
+    cJSON_AddBoolToObject(o, "available", true);
     cJSON_AddStringToObject(o, "status", sensor_status_name(r.status));
     if (r.updated_us) {
         cJSON_AddNumberToObject(o, "temperature_c", c100(r.temp_c100));
@@ -496,6 +507,9 @@ esp_err_t api_power_off(const char *reason, uint32_t wake_after_s, char *msg, si
 {
     esp_err_t err = power_off_start(reason, wake_after_s);
     switch (err) {
+    case ESP_ERR_NOT_SUPPORTED:
+        snprintf(msg, len, "%s", BOARD_NOT_AVAILABLE);
+        break;
     case ESP_OK:
         snprintf(msg, len, "Powering off: the e-paper shows the power-off page (about 21 s), then the "
                  "battery latch is released. On USB power the device deep-sleeps instead%s.",

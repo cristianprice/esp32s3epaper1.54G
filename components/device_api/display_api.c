@@ -26,22 +26,14 @@ static const char *TAG = "display_api";
 
 #define MAX_OPS 64
 
-static const char *const COLOR_NAMES[4] = { "black", "white", "yellow", "red" };
-
-bool api_display_parse_color(const char *s, epd_color_t *out)
+bool api_display_parse_color(const char *s, gfx_color_t *out)
 {
-    for (int i = 0; s && i < 4; i++) {
-        if (strcasecmp(s, COLOR_NAMES[i]) == 0) {
-            *out = (epd_color_t)i;
-            return true;
-        }
-    }
-    return false;
+    return gfx_parse_color(s, out);
 }
 
-const char *api_display_color_name(epd_color_t c)
+const char *api_display_color_name(gfx_color_t c, char *buf, size_t len)
 {
-    return COLOR_NAMES[c & 3];
+    return gfx_color_name(c, buf, len);
 }
 
 const char *api_display_http_status(esp_err_t err)
@@ -126,7 +118,8 @@ cJSON *api_display_json(void)
         break;
     case DISPLAY_IMG_COLOR:
         cJSON_AddStringToObject(im, "kind", "color");
-        cJSON_AddStringToObject(im, "color", api_display_color_name(img->color));
+        char cbuf[8];
+        cJSON_AddStringToObject(im, "color", api_display_color_name(img->color, cbuf, sizeof cbuf));
         break;
     default:
         cJSON_AddStringToObject(im, "kind", "none");
@@ -345,14 +338,14 @@ esp_err_t api_display_parse_ops(const cJSON *arr, display_op_t **out, size_t *n,
         display_op_t *o = &ops[i];
         const char *op = cJSON_GetStringValue(cJSON_GetObjectItem(it, "op"));
         const char *col = cJSON_GetStringValue(cJSON_GetObjectItem(it, "color"));
-        o->color = EPD_BLACK;
+        o->color = GFX_BLACK;
         o->bg = -1;
         if (!cJSON_IsObject(it) || op == NULL) {
             snprintf(msg, len, "ops[%d]: an object with \"op\" (clear, text, rect, line) is required", i);
             goto bad;
         }
         if (col && !api_display_parse_color(col, &o->color)) {
-            snprintf(msg, len, "ops[%d]: color must be black, white, yellow or red", i);
+            snprintf(msg, len, "ops[%d]: color must be " GFX_COLORS_HELP, i);
             goto bad;
         }
         o->x = num(it, "x", 0);
@@ -360,14 +353,14 @@ esp_err_t api_display_parse_ops(const cJSON *arr, display_op_t **out, size_t *n,
         if (strcmp(op, "clear") == 0) {
             o->type = DISPLAY_OP_CLEAR;
             if (col == NULL) {
-                o->color = EPD_WHITE;
+                o->color = GFX_WHITE;
             }
         } else if (strcmp(op, "text") == 0) {
             o->type = DISPLAY_OP_TEXT;
             o->text = cJSON_GetStringValue(cJSON_GetObjectItem(it, "text"));
             o->size = num(it, "size", 12);
             const char *bg = cJSON_GetStringValue(cJSON_GetObjectItem(it, "bg"));
-            epd_color_t bgc;
+            gfx_color_t bgc;
             if (bg && api_display_parse_color(bg, &bgc)) {
                 o->bg = bgc;
             }
@@ -544,12 +537,12 @@ static esp_err_t post_clear(httpd_req_t *req)
     if (in == NULL) {
         return ESP_OK;
     }
-    epd_color_t c = EPD_WHITE;
+    gfx_color_t c = GFX_WHITE;
     const char *col = cJSON_GetStringValue(cJSON_GetObjectItem(in, "color"));
     const bool ok = col == NULL || api_display_parse_color(col, &c);
     cJSON_Delete(in);
     if (!ok) {
-        return http_send_error(req, "400 Bad Request", "color must be black, white, yellow or red");
+        return http_send_error(req, "400 Bad Request", "color must be " GFX_COLORS_HELP);
     }
     display_result_t *res = new_result(req);
     if (res == NULL) {

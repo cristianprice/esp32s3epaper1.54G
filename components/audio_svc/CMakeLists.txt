@@ -1,7 +1,8 @@
-# Audio service (PLAN section 9). port_posix.c is for the host tests in test/host/audio_svc
+# Audio service (PLAN section 9). audio_stub.c replaces audio_svc.c on boards without audio
+# (BOARD_HAS_AUDIO 0): each file compiles to nothing on the other boards. port_posix.c is for the host tests in test/host/audio_svc
 # and is not built here.
 idf_component_register(
-    SRCS "au_ring.c" "au_wav.c" "au_dsp.c" "au_mp3.c" "au_src.c" "port_idf.c" "audio_svc.c"
+    SRCS "au_ring.c" "au_wav.c" "au_dsp.c" "au_mp3.c" "au_src.c" "port_idf.c" "audio_svc.c" "audio_stub.c"
     INCLUDE_DIRS "include"
     PRIV_INCLUDE_DIRS "."
     PRIV_REQUIRES board sd_service nvs_flash esp_driver_i2s esp_timer heap freertos

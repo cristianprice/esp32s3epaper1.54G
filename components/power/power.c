@@ -19,8 +19,10 @@ static const char *TAG = "power";
 
 static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
 static bool s_running;
+#if BOARD_HAS_PWR_BUTTON
 static uint32_t s_wake_after_s;
 static char s_reason[40];
+#endif
 
 const char *power_reset_reason(void)
 {
@@ -53,9 +55,11 @@ const char *power_wake_cause(void)
 
 void power_boot_init(void)
 {
+#if BOARD_HAS_PWR_BUTTON
     if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT0) {
         rtc_gpio_deinit(BOARD_BTN_PWR);  // back to a digital pad for the button poller
     }
+#endif
     ESP_LOGI(TAG, "reset reason %s, wake cause %s", power_reset_reason(), power_wake_cause());
 }
 
@@ -67,6 +71,7 @@ bool power_off_in_progress(void)
     return r;
 }
 
+#if BOARD_HAS_PWR_BUTTON
 static void deep_sleep(uint32_t wake_after_s)
 {
     if (rtc_gpio_is_valid_gpio(BOARD_BTN_PWR)) {
@@ -122,8 +127,15 @@ static void power_task(void *arg)
     deep_sleep(s_wake_after_s);
 }
 
+#endif  // BOARD_HAS_PWR_BUTTON
+
 esp_err_t power_off_start(const char *reason, uint32_t wake_after_s)
 {
+#if !BOARD_HAS_PWR_BUTTON
+    (void)reason;
+    (void)wake_after_s;
+    return ESP_ERR_NOT_SUPPORTED;   // no battery latch, no PWR button to wake it again
+#else
     if (wake_after_s > POWER_WAKE_AFTER_MAX_S) {
         return ESP_ERR_INVALID_ARG;
     }
@@ -143,4 +155,5 @@ esp_err_t power_off_start(const char *reason, uint32_t wake_after_s)
         return ESP_ERR_NO_MEM;
     }
     return ESP_OK;
+#endif
 }

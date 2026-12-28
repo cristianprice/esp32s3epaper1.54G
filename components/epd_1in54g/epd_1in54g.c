@@ -2,6 +2,7 @@
 
 #include <string.h>
 #include "board.h"
+#if BOARD_DISPLAY_EPD
 #include "driver/spi_master.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -237,3 +238,4 @@ void epd_buf_fill_rect(uint8_t *buf, int x, int y, int w, int h, epd_color_t col
         }
     }
 }
+#endif  // BOARD_DISPLAY_EPD

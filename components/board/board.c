@@ -9,6 +9,29 @@
 
 static const char *TAG = "board";
 
+const board_caps_t *board_caps(void)
+{
+    static const board_caps_t caps = {
+        .id = BOARD_ID,
+        .device_name = BOARD_DEVICE_NAME,
+        .model = BOARD_MODEL,
+        .audio = BOARD_HAS_AUDIO,
+        .sensors = BOARD_HAS_SHTC3,
+        .rtc = BOARD_HAS_RTC,
+        .battery = BOARD_HAS_BATTERY,
+        .power_off = BOARD_HAS_PWR_BUTTON,
+        .display_type = BOARD_DISPLAY_EPD ? "epaper" : "lcd",
+        .display_w = BOARD_DISP_W,
+        .display_h = BOARD_DISP_H,
+        .toolbar_h = BOARD_TOOLBAR_H,
+        .display_colors = BOARD_DISPLAY_EPD ? "black,white,yellow,red" : "rgb565",
+        .display_desc = BOARD_DISPLAY_DESC,
+        .sd_bus = BOARD_SD_BUS_DESC,
+    };
+    return &caps;
+}
+
+#if BOARD_HAS_PWR_BUTTON
 void board_power_init(void)
 {
     // A deep sleep entered from power-off holds these pads (latch low, rails off).
@@ -45,6 +68,13 @@ void board_power_release(void)
     gpio_deep_sleep_hold_en();
     ESP_LOGW(TAG, "battery latch released (GPIO%d low)", BOARD_VBAT_HOLD);
 }
+#else
+void board_power_init(void)
+{
+    // No battery latch and no switched rails: only release pad holds of an earlier deep sleep.
+    gpio_deep_sleep_hold_dis();
+}
+#endif
 
 // ---- shutdown hooks ----
 
@@ -92,6 +122,7 @@ void board_shutdown_run(void)
     }
 }
 
+#if BOARD_HAS_BATTERY
 int board_battery_mv(void)
 {
     static adc_oneshot_unit_handle_t adc;
@@ -118,8 +149,15 @@ int board_battery_mv(void)
     }
     return mv * 2; // 200k/200k divider
 }
+#else
+int board_battery_mv(void)
+{
+    return -1;
+}
+#endif
 
 // ---- I2C ----
+#if BOARD_HAS_I2C
 
 static i2c_master_bus_handle_t s_i2c;
 
@@ -143,6 +181,17 @@ i2c_master_bus_handle_t board_i2c_bus(void)
 {
     return s_i2c;
 }
+#else
+esp_err_t board_i2c_init(void)
+{
+    return ESP_ERR_NOT_SUPPORTED;
+}
+
+i2c_master_bus_handle_t board_i2c_bus(void)
+{
+    return NULL;
+}
+#endif
 
 // ---- Buttons ----
 
@@ -158,7 +207,14 @@ typedef struct {
     int held_ms;
 } btn_state_t;
 
-static btn_state_t s_btn[2] = { { .pin = BOARD_BTN_BOOT }, { .pin = BOARD_BTN_PWR } };
+#if BOARD_HAS_PWR_BUTTON
+static btn_state_t s_btn[] = { { .pin = BOARD_BTN_BOOT }, { .pin = BOARD_BTN_PWR } };
+#define BTN_MASK ((1ULL << BOARD_BTN_BOOT) | (1ULL << BOARD_BTN_PWR))
+#else
+static btn_state_t s_btn[] = { { .pin = BOARD_BTN_BOOT } };
+#define BTN_MASK (1ULL << BOARD_BTN_BOOT)
+#endif
+#define BTN_COUNT ((int)(sizeof s_btn / sizeof s_btn[0]))
 static board_btn_cb_t s_btn_cb;
 
 bool board_button_held(gpio_num_t button)
@@ -169,7 +225,7 @@ bool board_button_held(gpio_num_t button)
 static void btn_poll(void *arg)
 {
     (void)arg;
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < BTN_COUNT; i++) {
         btn_state_t *b = &s_btn[i];
         const bool pressed = gpio_get_level(b->pin) == 0;
         if (!b->armed) {
@@ -203,7 +259,7 @@ esp_err_t board_buttons_start(board_btn_cb_t cb)
         return ESP_ERR_INVALID_STATE;
     }
     const gpio_config_t in = {
-        .pin_bit_mask = (1ULL << BOARD_BTN_BOOT) | (1ULL << BOARD_BTN_PWR),
+        .pin_bit_mask = BTN_MASK,
         .mode = GPIO_MODE_INPUT,
         .pull_up_en = GPIO_PULLUP_ENABLE,
     };

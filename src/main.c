@@ -88,20 +88,24 @@ static void on_wifi(const wifi_mgr_status_t *st, void *ctx)
     }
 }
 
+// Status screen toggle: PWR on the e-paper board, BOOT on boards without PWR (BOARD_BTN_STATUS).
+// Power off: PWR held 3 s, on boards that have it.
 static void on_button(gpio_num_t button, board_btn_event_t event)
 {
     if (power_off_in_progress()) {
         return;
     }
-    if (button == BOARD_BTN_PWR && event == BOARD_BTN_SHORT) {
-        ESP_LOGI(TAG, "PWR short press: toggle status screen");
+    const char *name = button == BOARD_BTN_BOOT ? "BOOT" : "PWR";
+    if (button == BOARD_BTN_STATUS && event == BOARD_BTN_SHORT) {
+        ESP_LOGI(TAG, "%s short press: toggle status screen", name);
         display_svc_toggle_status();
+#if BOARD_HAS_PWR_BUTTON
     } else if (button == BOARD_BTN_PWR && event == BOARD_BTN_LONG) {
         ESP_LOGW(TAG, "PWR held 3 s: power off");
         power_off_start("PWR long press", 0);
+#endif
     } else {
-        ESP_LOGI(TAG, "%s %s press (no action)", button == BOARD_BTN_PWR ? "PWR" : "BOOT",
-                 event == BOARD_BTN_SHORT ? "short" : "long");
+        ESP_LOGI(TAG, "%s %s press (no action)", name, event == BOARD_BTN_SHORT ? "short" : "long");
     }
 }
 
@@ -183,8 +187,8 @@ void app_main(void)
     esp_chip_info(&chip);
     uint32_t flash = 0;
     esp_flash_get_size(NULL, &flash);
-    ESP_LOGI(TAG, "ESP32-S3 rev %d, %d cores, flash %lu MB, PSRAM %u MB",
-             chip.revision, chip.cores, (unsigned long)(flash >> 20),
+    ESP_LOGI(TAG, "%s (board profile %s): ESP32-S3 rev %d, %d cores, flash %lu MB, PSRAM %u MB",
+             BOARD_MODEL, BOARD_ID, chip.revision, chip.cores, (unsigned long)(flash >> 20),
              (unsigned)(esp_psram_get_size() >> 20));
 
     ESP_ERROR_CHECK(sys_info_start());
@@ -192,13 +196,20 @@ void app_main(void)
     // One refresh per boot: wait for the final Wi-Fi state before the first automatic redraw.
     display_svc_hold_for_network(WIFI_SETTLE_MS);
 
-    esp_err_t err = board_i2c_init();
+    esp_err_t err = ESP_OK;
+#if BOARD_HAS_I2C
+    err = board_i2c_init();
+#endif
+#if BOARD_HAS_SHTC3
     if (err == ESP_OK) {
         err = sensors_start();
     }
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "sensors not started: %s", esp_err_to_name(err));
     }
+#else
+    ESP_LOGI(TAG, "%s: no SHTC3 sensor, RTC, audio codec or battery on this board", BOARD_MODEL);
+#endif
 
     err = sd_service_start();
     if (err != ESP_OK) {
@@ -206,6 +217,7 @@ void app_main(void)
     }
     // After the SD service: shutdown hooks run in reverse order, so the audio hook (finish the
     // recording) runs before the card is unmounted.
+#if BOARD_HAS_AUDIO
     err = audio_svc_start();
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "audio: %s", esp_err_to_name(err));
@@ -214,6 +226,11 @@ void app_main(void)
         ESP_LOGW(TAG, "audio: no SD listener slot left (no SD alert beeps)");
     }
     sys_info_on_battery_low(audio_on_battery_low);
+#else
+    audio_svc_start();   // the stub: logs that audio is not available, starts nothing
+    (void)audio_on_sd;
+    (void)audio_on_battery_low;
+#endif
     // Wi-Fi modem sleep only on battery: on USB, REST/MCP round trips skip the DTIM wait.
     sys_info_on_power_change(wifi_manager_set_usb_power);
     mcp_server_set_call_hook(audio_on_mcp_call);
@@ -257,8 +274,9 @@ void app_main(void)
     boot_reset_watch();
     http_sim_start_when_online();
 
-    ESP_LOGI(TAG, "started; internal free %u min %u, PSRAM free %u",
+    ESP_LOGI(TAG, "started; internal free %u min %u, PSRAM free %u min %u",
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
              (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
-             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+             (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_SPIRAM));
 }

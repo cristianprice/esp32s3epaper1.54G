@@ -2,8 +2,13 @@
 #include "mcp_tools.h"
 
 #include <string.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include "board.h"
 #include "device_api.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "sdkconfig.h"
 
 static const char *TAG = "mcp_tools";
 
@@ -14,6 +19,43 @@ esp_err_t mcp_tools_register_array(const mcp_tool_t *tools, size_t count)
     esp_err_t first = ESP_OK;
     for (size_t i = 0; i < count; i++) {
         esp_err_t err = mcp_server_register_tool(&tools[i]);
+        if (err != ESP_OK && first == ESP_OK) {
+            first = err;
+        }
+    }
+    return first;
+}
+
+// Handler of the tools of hardware the board lacks.
+static esp_err_t t_not_available(const cJSON *args, mcp_result_t *res)
+{
+    (void)args;
+    return mcp_result_error(res, "%s", BOARD_NOT_AVAILABLE);
+}
+
+esp_err_t mcp_tools_register_array_if(const mcp_tool_t *tools, size_t count, bool available, const char *missing)
+{
+    if (available) {
+        return mcp_tools_register_array(tools, count);
+    }
+    // The tools stay listed (same names on every board), described as unavailable, and answer
+    // a tool error. The copies live as long as the registry (PSRAM, allocated once at boot).
+    mcp_tool_t *copy = heap_caps_calloc(count, sizeof *copy, MALLOC_CAP_SPIRAM);
+    if (copy == NULL) {
+        return ESP_ERR_NO_MEM;
+    }
+    esp_err_t first = ESP_OK;
+    for (size_t i = 0; i < count; i++) {
+        const size_t n = strlen(tools[i].description) + strlen(missing) + 64;
+        char *d = heap_caps_malloc(n, MALLOC_CAP_SPIRAM);
+        if (d == NULL) {
+            first = first == ESP_OK ? ESP_ERR_NO_MEM : first;
+            continue;
+        }
+        snprintf(d, n, "NOT AVAILABLE ON THIS BOARD (%s): every call fails. %s", missing, tools[i].description);
+        copy[i] = (mcp_tool_t){ .name = tools[i].name, .description = d, .input_schema = tools[i].input_schema,
+                                .fn = t_not_available };
+        const esp_err_t err = mcp_server_register_tool(&copy[i]);
         if (err != ESP_OK && first == ESP_OK) {
             first = err;
         }
@@ -172,12 +214,7 @@ static esp_err_t t_sensor_set_calibration(const cJSON *args, mcp_result_t *res)
     return json_or_oom(res, api_sensors_json());
 }
 
-static const mcp_tool_t TOOLS[] = {
-    { "device_info",
-      "Device state: board, chip, firmware, uptime, UTC time, memory (internal/PSRAM), battery "
-      "(mV, %, USB), temperature and humidity, Wi-Fi and display.",
-      "{\"type\":\"object\",\"properties\":{}}", t_device_info },
-    { "reboot", "Reboots the device after 1 s.", "{\"type\":\"object\",\"properties\":{}}", t_reboot },
+static const mcp_tool_t POWER_TOOLS[] = {
     { "power_off",
       "Powers the device off like a 3 s PWR press: draws a 'Powered off' page (about 21 s), then releases "
       "the battery latch. On USB power it deep-sleeps instead, woken by PWR (or by `wake_after_s`, meant for "
@@ -187,6 +224,15 @@ static const mcp_tool_t TOOLS[] = {
       "\"description\":\"on USB only: also wake after this many seconds (0 = PWR only)\"}},"
       "\"required\":[\"confirm\"]}",
       t_power_off },
+};
+
+static const mcp_tool_t TOOLS[] = {
+    { "device_info",
+      "Device state: board (model, display, and `board.features`: which hardware this board has), chip, "
+      "firmware, uptime, UTC time, memory (internal/PSRAM), battery (mV, %, USB), temperature and humidity "
+      "(where the board has them), Wi-Fi and display.",
+      "{\"type\":\"object\",\"properties\":{}}", t_device_info },
+    { "reboot", "Reboots the device after 1 s.", "{\"type\":\"object\",\"properties\":{}}", t_reboot },
     { "time_configure",
       "Clock state: UTC and local time (with offset), POSIX time zone, source (sntp or rtc), last NTP "
       "sync and RTC drift. Pass `tz` (POSIX TZ string, saved) to change the zone; default Europe/Bucharest "
@@ -208,10 +254,13 @@ static const mcp_tool_t TOOLS[] = {
       "\"hostname\":{\"type\":\"string\",\"pattern\":\"^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$\"}}}",
       t_wifi_configure },
     { "wifi_forget",
-      "Forgets the saved network and switches to the open soft-AP SimStation-154G-XXXX (192.168.4.1). "
+      "Forgets the saved network and switches to the open soft-AP " CONFIG_WIFI_MGR_AP_SSID "-XXXX (192.168.4.1). "
       "Disconnects this client. Requires confirm=true.",
       "{\"type\":\"object\",\"properties\":{\"confirm\":{\"type\":\"boolean\"}},\"required\":[\"confirm\"]}",
       t_wifi_forget },
+};
+
+static const mcp_tool_t SENSOR_TOOLS[] = {
     { "sensor_read",
       "Current SHTC3 temperature (degC) and relative humidity (%), calibrated, with age in seconds.",
       "{\"type\":\"object\",\"properties\":{}}", t_sensor_read },
@@ -234,18 +283,38 @@ static const mcp_tool_t TOOLS[] = {
 esp_err_t mcp_tools_register_core(void)
 {
     mcp_server_set_instructions(
+#if BOARD_DISPLAY_EPD
         "You control SimStation-154G, a Waveshare ESP32-S3-ePaper-1.54G board with a 200x200 "
         "4-colour e-paper (black, white, yellow, red; a refresh takes about 20 s), an SHTC3 "
-        "temperature/humidity sensor, a battery and an SD card (sd_* tools; paths relative to the card "
+        "temperature/humidity sensor, a battery, a speaker and microphone (audio_* tools) and an SD card "
+        "(sd_* tools; paths relative to the card "
         "root). Call device_info first. The screen has a 10 px toolbar and a 200x190 image area: "
         "display_set_image (JPEG/PNG/BMP from the card or base64; dry_run=true returns a PNG preview), "
         "display_draw (text and shapes), display_get_image (PNG of the screen). Requests are limited "
-        "to 2 MB. The device also simulates an HTTP(S) device on ports 80/443 from "
+        "to 2 MB. The device also simulates"
+#else
+        "You control SimStation-GEEK, a Waveshare ESP32-S3-GEEK board with a 240x135 colour LCD (RGB565, "
+        "updates at once) and an SD card (sd_* tools; paths relative to the card root). It has no audio, "
+        "no temperature/humidity sensor, no RTC and no battery: those tools stay listed but answer "
+        "'not available on this board' (device_info -> board.features says what exists). Call device_info "
+        "first. The screen has a 16 px toolbar and a 240x119 image area: "
+        "display_set_image (JPEG/PNG/BMP from the card or base64, shown in full colour; dry_run=true "
+        "returns a PNG preview), display_draw (text and shapes, named colours or #rrggbb), "
+        "display_get_image (PNG of the screen). Requests are limited to 512 KB (2 MB of PSRAM). "
+        "The device also simulates"
+#endif
+        " an HTTP(S) device on ports 80/443 from "
         "/sdcard/http/<profile>/ (http_sim_* tools; large files go to the card with sd_write or FTP). "
         "Tool calls run one at "
         "a time. Wi-Fi changes apply 1 s after the reply and may move the device to a new "
-        "address; it stays reachable as <hostname>.local (default simstation-154g.local) on port 8080.");
+        "address; it stays reachable as <hostname>.local (default " BOARD_HOSTNAME ".local) on port 8080.");
+    const board_caps_t *b = board_caps();
     esp_err_t err = mcp_tools_register_array(TOOLS, sizeof TOOLS / sizeof TOOLS[0]);
+    esp_err_t e2 = mcp_tools_register_array_if(POWER_TOOLS, sizeof POWER_TOOLS / sizeof POWER_TOOLS[0],
+                                               b->power_off, "no battery latch or PWR button");
+    esp_err_t e3 = mcp_tools_register_array_if(SENSOR_TOOLS, sizeof SENSOR_TOOLS / sizeof SENSOR_TOOLS[0],
+                                               b->sensors, "no temperature/humidity sensor");
+    err = err != ESP_OK ? err : e2 != ESP_OK ? e2 : e3;
     ESP_LOGI(TAG, "%u core tools registered (%s)", (unsigned)(sizeof TOOLS / sizeof TOOLS[0]), esp_err_to_name(err));
     return err;
 }

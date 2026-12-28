@@ -7,6 +7,7 @@
 // then hourly; every sync is written back to the RTC and the RTC drift is logged.
 #pragma once
 
+#include "board.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -18,7 +19,7 @@
 extern "C" {
 #endif
 
-#define NET_DEFAULT_HOSTNAME "simstation-154g"
+#define NET_DEFAULT_HOSTNAME BOARD_HOSTNAME   // from the board profile (board.h)
 #define NET_HTTP_PORT        8080
 #define NET_DEFAULT_TZ       "EET-2EEST,M3.5.0/3,M10.5.0/4"   // Europe/Bucharest
 #define NET_TZ_MAX           63

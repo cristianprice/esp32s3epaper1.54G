@@ -331,7 +331,7 @@ esp_err_t net_services_start(void)
     if (err == ESP_OK) {
         s_mdns_up = true;
         mdns_hostname_set(s_host);
-        mdns_instance_name_set("SimStation-154G");
+        mdns_instance_name_set(BOARD_DEVICE_NAME);
         net_services_mdns_add("_http", "_tcp", NET_HTTP_PORT, "path", "/");
         net_services_mdns_add("_mcp", "_tcp", NET_HTTP_PORT, "path", "/mcp");
         ESP_LOGI(TAG, "mDNS: %s.local, _http._tcp and _mcp._tcp on %d", s_host, NET_HTTP_PORT);

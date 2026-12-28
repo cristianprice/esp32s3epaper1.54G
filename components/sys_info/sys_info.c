@@ -117,6 +117,30 @@ static void sys_task(void *arg)
 
     for (;;) {
         const int64_t now = esp_timer_get_time();
+#if !BOARD_HAS_BATTERY
+        // No battery on this board: always on USB power (valid, so the display and the Wi-Fi
+        // power policy see USB), level unknown.
+        (void)trend;
+        (void)trend_n;
+        (void)trend_head;
+        (void)next_trend;
+        const sys_battery_t nb = { .valid = true, .present = false, .mv = -1, .percent = -1, .usb = true,
+                                   .updated_us = now };
+        portENTER_CRITICAL(&s_mux);
+        s_batt = nb;
+        portEXIT_CRITICAL(&s_mux);
+        check_power(true);
+        if (now >= next_log) {
+            next_log = now + LOG_EVERY_MS * 1000LL;
+            ESP_LOGI(TAG, "USB power (no battery); internal free %u min %u, PSRAM free %u min %u",
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                     (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+                     (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_SPIRAM));
+        }
+        vTaskDelay(pdMS_TO_TICKS(PERIOD_MS));
+        continue;
+#endif
         const int mv = measure_mv();
         if (mv > 0) {
             if (now >= next_trend) {
@@ -134,6 +158,7 @@ static void sys_task(void *arg)
             const bool charging = mv > old + CHARGE_RISE_MV;
             sys_battery_t b = {
                 .valid = true,
+                .present = true,
                 .mv = mv,
                 .percent = sys_info_battery_percent(mv),
                 .usb = host || full || charging,

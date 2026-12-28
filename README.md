@@ -1,7 +1,8 @@
 # SimStation-154G
 
 Firmware that turns a [Waveshare ESP32-S3-ePaper-1.54G](https://docs.waveshare.com/ESP32-S3-ePaper-1.54G)
-board into a small lab device. It is a **network test station**: it answers SNMP v2c/v3 as a real
+board (and, from the same code, a [Waveshare ESP32-S3-GEEK](https://www.waveshare.com/wiki/ESP32-S3-GEEK);
+see [Boards](#boards)) into a small lab device. It is a **network test station**: it answers SNMP v2c/v3 as a real
 agent and can impersonate other SNMP agents and HTTP(S) devices from files on its SD card. It
 also has a 4-colour e-paper screen for images, a temperature and humidity sensor, a microphone
 and speaker, an FTP server for the card, and a web app, REST API and MCP server for remote control.
@@ -13,6 +14,7 @@ PlatformIO + ESP-IDF 5.5, C, one component per subsystem. Apache-2.0.
 
 ## Contents
 
+- [Boards](#boards)
 - [Features and status](#features-and-status)
 - [First boot](#first-boot)
 - [Ports and URLs](#ports-and-urls)
@@ -38,7 +40,48 @@ PlatformIO + ESP-IDF 5.5, C, one component per subsystem. Apache-2.0.
 - [Changes](#changes)
 - [License](#license)
 
+## Boards
+
+One codebase builds for two boards. Each board is a profile in `boards/<profile>/` (pins and
+capabilities in `board.h`, plus `sdkconfig.defaults`, `partitions.csv` and hardware notes), and
+`platformio.ini` has one env per profile. [boards/README.md](boards/README.md) explains the
+layout and how to add a board.
+
+| Profile | Env | Board | Soft-AP / hostname |
+|---|---|---|---|
+| [`epaper154g`](boards/epaper154g/README.md) | `esp32s3epaper154g` | Waveshare ESP32-S3-ePaper-1.54G: 8 MB flash, 8 MB octal PSRAM | `SimStation-154G-XXXX` / `simstation-154g` |
+| [`geek`](boards/geek/README.md) | `esp32s3geek` | Waveshare ESP32-S3-GEEK: 16 MB flash, 2 MB quad PSRAM | `SimStation-GEEK-XXXX` / `simstation-geek` |
+
+Both boards have the same REST, MCP, web and SNMP surface. Hardware a board lacks is reported,
+not hidden:
+- `/api/status` and MCP `device_info` carry a `board` object, whose `board.features` map says
+  what the board has.
+- Missing features answer `501 {"error":"not available on this board"}` (REST), or a tool error
+  with the same text (MCP; the tools stay listed, described as not available).
+- The web app shows a "not available on this board" card in their place.
+- ENTITY-MIB lists only the hardware that exists.
+
+| Feature | ESP32-S3-ePaper-1.54G | ESP32-S3-GEEK |
+|---|---|---|
+| Display | 1.54" e-paper 200x200, 4 colours, dithered; refresh about 20 s, rate-limited | 1.14" ST7789 LCD 240x135, full RGB565 colour, no dithering, instant updates |
+| Toolbar / status screen | Wi-Fi + IP, battery or USB; PWR toggles the status screen | Wi-Fi + IP, USB; BOOT (short press) toggles the status screen |
+| Image area | 200x190 | 240x119 |
+| TF card | SDMMC 1-bit (CLK 39, CMD 41, D0 40) | SDMMC 1-bit on the vendor's SPI lines (CLK 36, CMD 35, D0 37, D3 34 held high) |
+| FTP, HTTP(S) simulation, SNMP agent and simulation, web, REST, MCP | yes | yes (HTTPS: 1 session; MCP requests up to 512 KB) |
+| Audio (record, play, live listen, beeps) | yes | not available |
+| Temperature / humidity (SHTC3) | yes | not available |
+| RTC (PCF85063) | yes | not available: time from NTP only |
+| Battery, power off | yes | not available (USB powered) |
+| ENTITY-MIB rows | 18 (chassis ... battery, sensors) | chassis, ESP32-S3R2, CPU, Wi-Fi radio, LCD, TF slot, SD card, Wi-Fi RSSI sensor, USB-A port |
+| ssAudioState | idle / recording / playing / paused | notAvailable(6) |
+| PSRAM budgets | JPEG 4 MB in, 2 MB decoded; MCP 2 MB per request | JPEG 1 MB in, 640 KB decoded; MCP 512 KB per request |
+
+Build and flash one board: `pio run -e esp32s3geek -t upload` (or `-e esp32s3epaper154g`). Each
+env's upload port is that board's by-id USB serial path, so an env never flashes the other board.
+
 ## Features and status
+
+The table describes the e-paper board; [Boards](#boards) has what differs on the GEEK.
 
 Every feature is verified on the device: by a script or a measurement (see
 [Verification](#verification)), and the things only a person can judge (sound, panel colours,
@@ -706,11 +749,13 @@ removed):
 
 Needs PlatformIO (pioarduino platform with ESP-IDF 5.5).
 
-    pio run                      # build
-    pio run -t upload            # flash over USB
-    pio device monitor           # serial log, 115200
+    pio run -e esp32s3epaper154g             # build the e-paper board (esp32s3geek: the GEEK)
+    pio run -e esp32s3epaper154g -t upload   # flash over USB (the env's by-id port: only that board)
+    pio device monitor -e esp32s3epaper154g  # serial log, 115200
 
-- After editing `sdkconfig.defaults`, delete `sdkconfig.esp32s3epaper154g` so the defaults apply.
+- Board profiles live in `boards/<profile>/` ([boards/README.md](boards/README.md)). After
+  editing `sdkconfig.defaults` or `boards/<profile>/sdkconfig.defaults`, delete
+  `sdkconfig.<env>` so the defaults apply.
   A change that affects lwIP structures (`MIB2_STATS`, the `*_STATS` switches in the root
   `CMakeLists.txt`) needs a clean build.
 - After a partition-table change, run `pio run -t erase` once before uploading.
@@ -729,8 +774,9 @@ Needs PlatformIO (pioarduino platform with ESP-IDF 5.5).
 | Path | Contents |
 |---|---|
 | `src/main.c` | Start-up order: NVS, board, services, buttons |
-| `components/board` | Pin map, power rails, battery latch, shutdown hooks, battery ADC, I2C bus, buttons |
-| `components/epd_1in54g`, `gfx` | E-paper driver, drawing and fonts |
+| `boards/<profile>/` | Board profiles: `board.h` (pins, capabilities, budgets), sdkconfig defaults, partitions, notes |
+| `components/board` | Board API (`board_api.h`: capabilities, power rails, battery latch, shutdown hooks, battery ADC, I2C bus, buttons) |
+| `components/epd_1in54g`, `lcd_st7789`, `gfx` | E-paper driver, ST7789 LCD driver (GEEK), drawing on either frame format, fonts |
 | `components/display_svc`, `image_codec` | Display task, toolbar, image area, status screen, redraw policy; JPEG/PNG/BMP decode, scaling, dithering, PNG preview |
 | `components/sys_info`, `power` | Battery, heap log; power-off sequence, deep sleep, reset reason |
 | `components/sensors` | SHTC3, cache, history, calibration |
@@ -741,7 +787,7 @@ Needs PlatformIO (pioarduino platform with ESP-IDF 5.5).
 | `components/sd_service`, `ftp_server` | SD card, paths, file I/O, busy locks, events, write hooks; FTP |
 | `components/http_sim` | HTTP(S) simulator (portable core with host tests) |
 | `components/snmp_agent`, `snmp_sim` | SNMP agent on lwIP (v2c/v3, MIBs, traps, patched lwIP files); SNMP simulation core |
-| `components/audio_svc` | ES8311, I2S, WAV recorder, WAV/MP3 player, live frames, beeps |
+| `components/audio_svc` | ES8311, I2S, WAV recorder, WAV/MP3 player, live frames, beeps (`audio_stub.c` on boards without audio) |
 | `docs/EPAPER154G-MIB.txt` | The private MIB |
 | `docs/audio-checklist.md` | The listening checklist |
 | `docs/hardening/` | Audit, core fixes, soak notes |
@@ -785,6 +831,10 @@ The full history, one entry per feature, is in [docs/CHANGES.md](docs/CHANGES.md
   only on battery, trap jobs without internal allocations, unused lwIP statistics groups off,
   this README; all user checks passed (2026-12-22). TIME_WAIT shortened to 4 s
   (`CONFIG_LWIP_TCP_MSL=2000`): built, pending device verification (see Known limitations).
+- **14 (boards):** board profiles (`boards/epaper154g`, `boards/geek`) and a second board,
+  the Waveshare ESP32-S3-GEEK: ST7789 colour LCD backend, RGB565 image pipeline, SDMMC 1-bit
+  TF card on its SPI lines, "not available on this board" gating of audio, sensors and power off
+  in REST, MCP, web and SNMP, per-board PSRAM budgets.
 
 ## License
 

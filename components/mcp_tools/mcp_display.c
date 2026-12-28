@@ -10,6 +10,36 @@
 
 static const char *TAG = "mcp_display";
 
+// Board-specific wording (e-paper: 4 colours, ~20 s refresh; LCD: RGB565, instant updates).
+#if BOARD_DISPLAY_EPD
+#define D_PANEL        "E-paper"
+#define D_AREA         "200x190 image area below the 10 px toolbar"
+#define D_SCREEN       "200x200"
+#define D_AREA_SIZE    "200x190"
+#define D_COLOURS      "black, white, yellow, red"
+#define D_DITHERED     ", dithered to black/white/yellow/red"
+#define D_REFRESH      " (about 20 s)"
+#define D_DATA_MAX     "up to about 1.5 MB"
+#define D_STATUS_NOTE  "A refresh of the colour e-paper takes about 20 s."
+#define D_DITHER_DESC  "floyd-steinberg for photos; none (nearest colour) for flat graphics and text"
+#define D_COLOR_SCHEMA "{\"type\":\"string\",\"enum\":[\"black\",\"white\",\"yellow\",\"red\"]}"
+#define D_CLEAR_SCHEMA "{\"type\":\"string\",\"enum\":[\"white\",\"black\",\"yellow\",\"red\"],\"default\":\"white\"}"
+#else
+#define D_PANEL        "LCD"
+#define D_AREA         "240x119 image area below the 16 px toolbar, in full colour (RGB565, no dithering)"
+#define D_SCREEN       "240x135"
+#define D_AREA_SIZE    "240x119"
+#define D_COLOURS      "named (black, white, yellow, red, green, blue, cyan, orange, grey) or #rrggbb"
+#define D_DITHERED     ""
+#define D_REFRESH      " (instant)"
+#define D_DATA_MAX     "up to about 380 KB"
+#define D_STATUS_NOTE  "The LCD updates at once."
+#define D_DITHER_DESC  "accepted for compatibility and ignored: this board shows images in full colour"
+#define D_COLOR_SCHEMA "{\"type\":\"string\",\"description\":\"black, white, yellow, red, green, blue, cyan, orange, grey or #rrggbb\"}"
+#define D_CLEAR_SCHEMA "{\"type\":\"string\",\"default\":\"white\",\"description\":\"black, white, yellow, red, green, blue, cyan, orange, grey or #rrggbb\"}"
+#endif
+
+
 static display_result_t *new_result(void)
 {
     return heap_caps_calloc(1, sizeof(display_result_t), MALLOC_CAP_SPIRAM);
@@ -140,10 +170,10 @@ static esp_err_t t_display_draw(const cJSON *args, mcp_result_t *res)
 
 static esp_err_t t_display_clear(const cJSON *args, mcp_result_t *res)
 {
-    epd_color_t c = EPD_WHITE;
+    gfx_color_t c = GFX_WHITE;
     const char *col = mcp_arg_str(args, "color", "white");
     if (!api_display_parse_color(col, &c)) {
-        return mcp_result_error(res, "color must be black, white, yellow or red");
+        return mcp_result_error(res, "color must be " GFX_COLORS_HELP);
     }
     display_result_t *r = new_result();
     if (r == NULL) {
@@ -160,7 +190,7 @@ static esp_err_t t_display_show_status(const cJSON *args, mcp_result_t *res)
     if (o == NULL) {
         return mcp_result_error(res, "out of memory");
     }
-    cJSON_AddStringToObject(o, "note", "A refresh of the colour e-paper takes about 20 s.");
+    cJSON_AddStringToObject(o, "note", D_STATUS_NOTE);
     mcp_result_json(res, o);
     return ESP_OK;
 }
@@ -170,20 +200,20 @@ static esp_err_t t_display_show_status(const cJSON *args, mcp_result_t *res)
     "\"fit\":{\"type\":\"string\",\"enum\":[\"fit\",\"fill\",\"stretch\"],\"default\":\"fit\","                   \
     "\"description\":\"fit: whole image, white bars; fill: cover the area, crop the overflow; stretch: distort\"}," \
     "\"dither\":{\"type\":\"string\",\"enum\":[\"floyd-steinberg\",\"none\"],\"default\":\"floyd-steinberg\","     \
-    "\"description\":\"floyd-steinberg for photos; none (nearest colour) for flat graphics and text\"}"
+    "\"description\":\"" D_DITHER_DESC "\"}"
 
 static const mcp_tool_t TOOLS[] = {
     { "display_status",
-      "E-paper state: shown screen (image or status), current image (SD path, rotate/fit/dither, source format "
-      "and size, or a solid colour), whether a refresh (about 20 s) is running, last refresh time, toolbar "
-      "contents (network, IP, battery) and the cost of the last image job (ms, PSRAM).",
+      D_PANEL " state: shown screen (image or status), current image (SD path, rotate/fit/dither, source format "
+      "and size, or a solid colour), whether a refresh" D_REFRESH " is running, last refresh time, toolbar "
+      "contents (network, IP, battery or USB) and the cost of the last image job (ms, PSRAM).",
       "{\"type\":\"object\",\"properties\":{}}", t_display_status },
     { "display_set_image",
-      "Shows a JPEG (baseline; progressive is refused), PNG or BMP in the 200x190 image area below the 10 px "
-      "toolbar, dithered to black/white/yellow/red. Source: `path` of a file on the SD card, or `data` = base64 "
-      "of the file (up to about 1.5 MB; it is saved as /images/<name or upload-time>.<ext> first). "
+      "Shows a JPEG (baseline; progressive is refused), PNG or BMP in the " D_AREA D_DITHERED ". "
+      "Source: `path` of a file on the SD card, or `data` = base64 "
+      "of the file (" D_DATA_MAX "; it is saved as /images/<name or upload-time>.<ext> first). "
       "dry_run=true changes nothing and returns a PNG of how the whole screen would look: use it to check "
-      "rotation, fit and dithering before committing. Without dry_run the panel refreshes (about 20 s); the file "
+      "rotation, fit and dithering before committing. Without dry_run the panel refreshes" D_REFRESH "; the file "
       "on screen is locked against delete/rename until another image is chosen.",
       "{\"type\":\"object\",\"properties\":{"
       "\"path\":{\"type\":\"string\",\"description\":\"image on the SD card, e.g. /images/cat.jpg\"},"
@@ -193,12 +223,12 @@ static const mcp_tool_t TOOLS[] = {
       "\"dry_run\":{\"type\":\"boolean\",\"default\":false}}}",
       t_display_set_image },
     { "display_get_image",
-      "Returns a 200x200 PNG of the whole screen as it is now (or will be once the running refresh ends): "
-      "toolbar plus image area, or the status page, in the panel's 4 colours.",
+      "Returns a " D_SCREEN " PNG of the whole screen as it is now (or will be once the running refresh ends): "
+      "toolbar plus image area, or the status page, in the panel's colours.",
       "{\"type\":\"object\",\"properties\":{}}", t_display_get_image },
     { "display_draw",
-      "Draws text and shapes on the current image area (200x190, origin top-left below the toolbar; colours "
-      "black, white, yellow, red) and shows the result, saved as /images/draw-<time>.png so it survives a reboot. "
+      "Draws text and shapes on the current image area (" D_AREA_SIZE ", origin top-left below the toolbar; colours "
+      D_COLOURS ") and shows the result, saved as /images/draw-<time>.png so it survives a reboot. "
       "Ops run in order: {op:\"clear\",color}, {op:\"text\",x,y,text,size:8|12|16|20|24,color,bg?}, "
       "{op:\"rect\",x,y,w,h,color,fill?}, {op:\"line\",x,y,x1,y1,color}. Text is ASCII, no wrapping; size 12 is "
       "7 px per character, 16 is 11, 24 is 17. dry_run=true returns the PNG preview only.",
@@ -208,19 +238,18 @@ static const mcp_tool_t TOOLS[] = {
       "\"x\":{\"type\":\"integer\"},\"y\":{\"type\":\"integer\"},\"w\":{\"type\":\"integer\"},\"h\":{\"type\":\"integer\"},"
       "\"x1\":{\"type\":\"integer\"},\"y1\":{\"type\":\"integer\"},\"text\":{\"type\":\"string\"},"
       "\"size\":{\"type\":\"integer\",\"enum\":[8,12,16,20,24]},"
-      "\"color\":{\"type\":\"string\",\"enum\":[\"black\",\"white\",\"yellow\",\"red\"]},"
-      "\"bg\":{\"type\":\"string\",\"enum\":[\"black\",\"white\",\"yellow\",\"red\"]},"
+      "\"color\":" D_COLOR_SCHEMA ","
+      "\"bg\":" D_COLOR_SCHEMA ","
       "\"fill\":{\"type\":\"boolean\"}},\"required\":[\"op\"]}},"
       "\"dry_run\":{\"type\":\"boolean\",\"default\":false}},\"required\":[\"ops\"]}",
       t_display_draw },
     { "display_clear",
-      "Fills the image area with one colour (the toolbar stays) and refreshes the panel (about 20 s).",
-      "{\"type\":\"object\",\"properties\":{\"color\":{\"type\":\"string\","
-      "\"enum\":[\"white\",\"black\",\"yellow\",\"red\"],\"default\":\"white\"}}}",
+      "Fills the image area with one colour (the toolbar stays) and refreshes the panel" D_REFRESH ".",
+      "{\"type\":\"object\",\"properties\":{\"color\":" D_CLEAR_SCHEMA "}}",
       t_display_clear },
     { "display_show_status",
       "Shows (on=true, default) or leaves (on=false) the full-screen status page with SSID, IP, URLs and "
-      "hostname. Returns at once; the panel refresh takes about 20 s.",
+      "hostname. Returns at once; the panel refresh" D_REFRESH ".",
       "{\"type\":\"object\",\"properties\":{\"on\":{\"type\":\"boolean\",\"default\":true}}}",
       t_display_show_status },
 };

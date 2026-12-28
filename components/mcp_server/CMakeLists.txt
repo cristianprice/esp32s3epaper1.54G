@@ -9,5 +9,5 @@ idf_component_register(SRCS "mcp_http.c" "mcp_rpc.c" "mcp_registry.c" "mcp_mem.c
                        INCLUDE_DIRS "include"
                        PRIV_INCLUDE_DIRS "priv_include"
                        REQUIRES json
-                       PRIV_REQUIRES http_server esp_http_server esp_app_format esp_timer
+                       PRIV_REQUIRES board http_server esp_http_server esp_app_format esp_timer
                                      esp_hw_support heap log freertos mbedtls)

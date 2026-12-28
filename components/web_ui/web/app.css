@@ -183,6 +183,8 @@ table.ftable { width: 100%; border-collapse: collapse; font-size: 14px; table-la
 img.epd { display: block; width: 200px; height: 200px; image-rendering: pixelated; background: #fff;
           border: 1px solid var(--line); border-radius: 4px; max-width: 100%; }
 img.epd.big { width: 100%; max-width: 400px; height: auto; aspect-ratio: 1; }
+img.epd.lcd { width: 240px; height: 135px; image-rendering: auto; background: #000; }
+img.epd.lcd.big { width: 100%; max-width: 480px; height: auto; aspect-ratio: 240 / 135; }
 pre.resp { background: var(--bg); border: 1px solid var(--line); border-radius: var(--radius); padding: 8px; font-size: 12px;
            white-space: pre-wrap; overflow-wrap: anywhere; max-height: 320px; overflow-y: auto; margin: 0; }
 @media (max-width: 420px) {

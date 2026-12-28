@@ -1,0 +1,12 @@
+# Board profile epaper154g: Waveshare ESP32-S3-ePaper-1.54G (ESP32-S3-PICO-1-N8R8)
+# Loaded after the common sdkconfig.defaults (later files win).
+
+# Flash: 8 MB embedded
+CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="boards/epaper154g/partitions.csv"
+
+# PSRAM: 8 MB embedded, octal
+CONFIG_SPIRAM_MODE_OCT=y
+
+# Open soft-AP for the first Wi-Fi setup: SimStation-154G-XXXX
+CONFIG_WIFI_MGR_AP_SSID="SimStation-154G"

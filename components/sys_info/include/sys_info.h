@@ -12,6 +12,7 @@ extern "C" {
 
 typedef struct {
     bool valid;          // false until the first measurement
+    bool present;        // the board has a battery (false: USB powered only, mv/percent -1)
     int mv;              // VBAT, average of 16 samples
     int percent;         // 0..100 from the LiPo discharge table
     bool usb;            // external (USB) power assumed
