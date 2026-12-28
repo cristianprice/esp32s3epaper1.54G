@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""M1: stalled readers (HTTP and FTP) are dropped after ~30 s. usage: m1.py <ip>"""
+"""M1: stalled readers (HTTP and FTP) are dropped after ~30 s. usage: m1_stall.py <ip> (needs /m1big.bin on the card)"""
 import ftplib, socket, sys, time, urllib.request, json, threading
 ip = sys.argv[1]
 
 def stalled_http():
+    """Start a big SD download on a socket with a 4 KB receive buffer that is never read."""
     s = socket.socket()
     s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
     s.connect((ip, 8080))
@@ -11,6 +12,7 @@ def stalled_http():
     return s
 
 def code(url):
+    """GET url and read a little; returns the HTTP status or the error text."""
     try:
         r = urllib.request.urlopen(url, timeout=15)
         r.read(1000); return r.status
@@ -19,6 +21,8 @@ def code(url):
     except Exception as e:
         return str(e)
 
+# HTTP: two stalled downloads; a third one should be refused at first, then accepted again once
+# the device drops the stalled ones.
 t0 = time.time()
 a, b = stalled_http(), stalled_http()
 time.sleep(3)

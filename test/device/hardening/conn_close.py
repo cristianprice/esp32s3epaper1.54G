@@ -4,6 +4,9 @@ import socket, sys, time
 ip = sys.argv[1]
 
 def raw(path, conn_hdr, read_s=8):
+    """Send one GET with the given Connection header (None: none) on a raw socket and read until EOF
+    or read_s of silence. Returns (status line, Connection headers, EOF seen, seconds, bytes).
+    """
     s = socket.create_connection((ip, 8080), timeout=read_s)
     hdr = f"Connection: {conn_hdr}\r\n" if conn_hdr else ""
     s.sendall(f"GET {path} HTTP/1.1\r\nHost: x\r\n{hdr}\r\n".encode())
@@ -22,6 +25,8 @@ def raw(path, conn_hdr, read_s=8):
     conn = [l for l in head.split("\r\n") if l.lower().startswith("connection:")]
     return status, conn, eof, time.time() - t, len(data)
 
+# Each case prints whether the server closed (EOF) right after the response. Without a Connection
+# header HTTP/1.1 defaults to keep-alive (RFC 9112 section 9.3), so that case waits only 3 s.
 for path, h in (("/api/wifi", "close"), ("/api/wifi", "keep-alive, Close"), ("/api/wifi", None),
                 ("/", "close"), ("/nope", "close"), ("/api/sd/file?path=/sdcard.txt", "close")):
     st, conn, eof, dt, n = raw(path, h, 3 if h is None else 8)

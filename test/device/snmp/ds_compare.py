@@ -14,19 +14,28 @@ import sys
 
 UPTIME = "1.3.6.1.2.1.1.3.0"
 OID_MAX = 64   # lwIP SNMP_MAX_OBJ_ID_LEN: longer OIDs cannot be served, the agent skips them
+# Normalised value types that hold an integer (see same()).
 INTS = {"int", "c32", "g32", "tt", "c64"}
 
 
 def norm_oid(o):
+    """Strip blanks and the leading dot, so '.1.3.6' and '1.3.6' compare equal."""
     return o.strip().lstrip(".")
 
 
 def hexbytes(s):
+    """Hex digits in s (any separators ignored) as bytes; an odd trailing digit is dropped."""
     s = re.sub(r"[^0-9A-Fa-f]", "", s)
     return bytes.fromhex(s if len(s) % 2 == 0 else s[:-1])
 
 
 def parse_snmprec(path):
+    """Parse a snmpsim .snmprec file (OID|TAG|VALUE) into ({oid: (type, value)}, lines skipped).
+
+    TAG is the BER type number (2 INTEGER, 4 OCTET STRING, 5 NULL, 6 OID, 64 IpAddress,
+    65 Counter32, 66 Gauge32, 67 TimeTicks, 68 Opaque, 70 Counter64); a trailing 'x' means the value
+    is hex. Tags with a ':' (variation modules) and unknown tags are skipped.
+    """
     out, skipped = {}, 0
     for line in open(path, encoding="latin-1"):
         line = line.rstrip("\r\n")
@@ -77,6 +86,7 @@ def parse_snmprec(path):
     return out, skipped
 
 
+# net-snmp value text: 'TYPE: value'.
 TYPED = re.compile(r"^([A-Za-z0-9 -]+): ?(.*)$", re.S)
 
 
@@ -97,6 +107,7 @@ def walk_records(path):
 
 
 def parse_walk_value(raw):
+    """Turn one net-snmp value text into (type, value); None for 'No Such ...' / end-of-MIB markers."""
     raw = raw.strip()
     if raw.startswith("No Such") or raw.startswith("No more"):
         return None
@@ -146,6 +157,7 @@ def parse_walk_value(raw):
 
 
 def parse_walk(path):
+    """Parse a net-snmp -On walk file into ({oid: (type, value)}, records skipped)."""
     out, skipped = {}, 0
     for oid, raw in walk_records(path):
         try:
@@ -159,6 +171,7 @@ def parse_walk(path):
     return out, skipped
 
 
+# A MAC-style DISPLAY-HINT rendering such as 0:12:79:a:b:c.
 MAC = re.compile(rb"^[0-9a-fA-F]{1,2}(:[0-9a-fA-F]{1,2})+$")
 
 
@@ -174,6 +187,11 @@ def tolerated(a, b):
 
 
 def same(a, b):
+    """True when two (type, value) pairs match.
+
+    INTEGER and Gauge32 with the same number are accepted as equal (the two renderings can
+    differ for the same value); Opaque values are only checked for presence.
+    """
     if a[0] == "opaque" or b[0] == "opaque":     # float rendering differs: compare presence only
         return True
     if a[0] in INTS and b[0] in INTS:
@@ -182,6 +200,11 @@ def same(a, b):
 
 
 def main():
+    """Compare SOURCE with WALK, print a summary and the first 10 of each kind of mismatch.
+
+    Source OIDs longer than OID_MAX sub-ids are reported apart, not as missing. Exit 1 on any
+    missing, extra or different OID.
+    """
     src, walk = sys.argv[1], sys.argv[2]
     keep = "--keep-uptime" in sys.argv
     s, s_skip = parse_snmprec(src) if src.endswith(".snmprec") else parse_walk(src)

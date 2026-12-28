@@ -17,27 +17,33 @@ Needs Python 3.8+ and `websockets` (pip install --user websockets) for the live 
 """
 import argparse, array, asyncio, base64, json, math, os, socket, struct, sys, time, urllib.error, urllib.parse, urllib.request
 
+# A: parsed args; FAILS: messages of failed checks (the exit code is their count); DIR: SD folder
+# for uploaded fixtures.
 A = None
 FAILS = []
 DIR = "/test-audio"
 
 
 def log(kind, msg):
+    """Print a tagged line (PASS/FAIL/INFO/LISTEN); FAIL lines are also collected in FAILS."""
     print(f"{kind:6} {msg}", flush=True)
     if kind == "FAIL":
         FAILS.append(msg)
 
 
 def check(cond, msg):
+    """Log PASS or FAIL for cond and return cond."""
     log("PASS" if cond else "FAIL", msg)
     return cond
 
 
 def listen(msg):
+    """Print something only a person listening to the board can judge."""
     log("LISTEN", msg)
 
 
 def http(method, path, body=None, raw=None, timeout=30, ctype="application/json"):
+    """Send a request to the device's web server; returns (status, body bytes), also for HTTP errors."""
     url = f"http://{A.host}:{A.port}{path}"
     data = raw if raw is not None else (json.dumps(body).encode() if body is not None else None)
     req = urllib.request.Request(url, data=data, method=method)
@@ -51,6 +57,7 @@ def http(method, path, body=None, raw=None, timeout=30, ctype="application/json"
 
 
 def jget(path):
+    """GET a JSON endpoint; raises RuntimeError on a non-200 answer."""
     st, b = http("GET", path)
     if st != 200:
         raise RuntimeError(f"GET {path}: {st} {b[:200]!r}")
@@ -58,6 +65,7 @@ def jget(path):
 
 
 def jpost(path, body=None, expect=200):
+    """POST JSON; logs a FAIL when the status is not `expect` (None: any). Returns (status, dict)."""
     st, b = http("POST", path, body if body is not None else {})
     try:
         d = json.loads(b) if b else {}
@@ -69,10 +77,12 @@ def jpost(path, body=None, expect=200):
 
 
 def state():
+    """Current audio state (GET /api/audio)."""
     return jget("/api/audio")
 
 
 def wait_mode(modes, timeout):
+    """Poll the audio state every 0.2 s until its mode is in `modes` or timeout; returns the last state."""
     t = time.time()
     while time.time() - t < timeout:
         s = state()
@@ -83,6 +93,7 @@ def wait_mode(modes, timeout):
 
 
 def mcp(tool, args):
+    """Call an MCP tool; returns (result, joined text content), or (None, error text) on HTTP failure."""
     body = {"jsonrpc": "2.0", "id": int(time.time() * 1000) % 100000, "method": "tools/call",
             "params": {"name": tool, "arguments": args}}
     st, b = http("POST", "/mcp", body, timeout=60)
@@ -94,6 +105,7 @@ def mcp(tool, args):
 
 
 def download(path):
+    """Download a file from the SD card; raises RuntimeError on failure."""
     st, b = http("GET", "/api/sd/file?path=" + urllib.parse.quote(path), timeout=60)
     if st != 200:
         raise RuntimeError(f"download {path}: {st}")
@@ -101,6 +113,10 @@ def download(path):
 
 
 def parse_wav(b):
+    """Walk the RIFF chunks of a WAV file and return fmt fields, data offset/size and the RIFF size.
+
+    Returns None if it is not RIFF/WAVE. Chunks are padded to an even size, as RIFF requires.
+    """
     if len(b) < 44 or b[:4] != b"RIFF" or b[8:12] != b"WAVE":
         return None
     pos, info = 12, {}
@@ -118,6 +134,9 @@ def parse_wav(b):
 
 
 def check_recording(b, rate, min_s, max_s, what):
+    """Check a recorded WAV: PCM 16-bit mono at `rate`, consistent RIFF/data sizes, duration in
+    [min_s, max_s] and real microphone data (not digital silence). Returns the parsed header.
+    """
     w = parse_wav(b)
     if not check(w is not None and "data_off" in w, f"{what}: RIFF/WAVE header with fmt and data chunks"):
         return
@@ -145,6 +164,7 @@ def check_recording(b, rate, min_s, max_s, what):
 # ---------------------------------------------------------------- tests
 
 def t_status():
+    """GET /api/audio returns a valid mode and the alerts block."""
     s = state()
     check(s["mode"] in ("idle", "playing", "paused", "recording", "monitoring"), f"GET /api/audio mode={s['mode']}")
     check("alerts" in s and "events" in s["alerts"], "state includes alerts")
@@ -153,6 +173,9 @@ def t_status():
 
 
 def t_record():
+    """Record 5 s at 16 kHz (stopped by max_seconds) and ~3 s at 44.1 kHz (explicit stop); check the
+    files, last_recording and the recordings list.
+    """
     st, d = jpost("/api/audio/record", {"rate": 16000, "max_seconds": 5})
     if st != 200:
         return
@@ -187,12 +210,16 @@ def t_record():
 
 
 def upload(local, remote):
+    """Upload a local file to the SD card; True on success."""
     st, _ = http("PUT", "/api/sd/file?path=" + urllib.parse.quote(remote), raw=open(local, "rb").read(), timeout=120,
                  ctype="application/octet-stream")
     return st in (200, 201)
 
 
 def t_fixtures():
+    """Play every generated fixture (WAV/MP3 at several rates and channel counts) and check duration,
+    playback speed against the wall clock, underruns and errors.
+    """
     files = sorted(f for f in os.listdir(A.fixtures) if f.endswith((".wav", ".mp3")) and not f.startswith(("mcp_", "long_")))
     if not check(bool(files), f"fixtures in {A.fixtures} (run gen_fixtures.sh)"):
         return
@@ -227,6 +254,9 @@ def t_fixtures():
 
 
 def t_mcp():
+    """MCP audio tools: audio_play with base64 data (small and ~MB sized), save_as, status, recordings
+    list, beep, bad data rejected, record start/stop.
+    """
     f = os.path.join(A.fixtures, "mcp_16k_mono.wav")
     if not check(os.path.exists(f), "fixture mcp_16k_mono.wav"):
         return
@@ -275,6 +305,7 @@ def t_mcp():
 
 
 def t_beep():
+    """Beep patterns and custom tones; a bad pattern gives 400; the codec powers down ~5 s after."""
     for p in ("single", "double", "rising", "falling"):
         st, _ = jpost("/api/audio/beep", {"pattern": p})
         check(st == 200, f"beep {p}")
@@ -291,6 +322,9 @@ def t_beep():
 
 
 async def live_session(seconds, force=False):
+    """Listen to /api/audio/live for `seconds` and collect stats: messages, samples, gaps, text
+    frames, non-zero frames and the lag of received audio behind the wall clock (16 kHz s16 mono).
+    """
     import websockets
     uri = f"ws://{A.host}:{A.port}/api/audio/live" + ("?force=1" if force else "")
     res = {"msgs": 0, "samples": 0, "gaps": 0, "max_gap_ms": 0, "text": [], "nonzero": 0, "lag": []}
@@ -324,6 +358,9 @@ async def live_session(seconds, force=False):
 
 
 def t_live():
+    """Live listening: sample rate, gaps, device-side drops, latency growth, end of monitoring when
+    the socket closes, and listening during a 44.1 kHz recording.
+    """
     jpost("/api/audio/stop", {}, expect=None)
     before = state()
     secs = A.live_seconds
@@ -397,6 +434,9 @@ def t_stall():
 
 
 def t_busy():
+    """Exclusion rules: record/play/beep/live during playback or recording give 409 or busy, unless
+    force is given (which stops or finalises the other operation).
+    """
     long = os.path.join(A.fixtures, "long_60s.mp3")
     http("POST", "/api/sd/mkdir", {"path": DIR})
     if not check(os.path.exists(long) and upload(long, f"{DIR}/long_60s.mp3"), "upload long_60s.mp3"):
@@ -431,6 +471,7 @@ def t_busy():
 
 
 def t_pause():
+    """Pause holds the position, resume continues, volume steps are applied; stop returns to idle."""
     vol0 = state()["volume"]
     http("POST", "/api/sd/mkdir", {"path": DIR})
     upload(os.path.join(A.fixtures, "long_60s.mp3"), f"{DIR}/long_60s.mp3")
@@ -456,6 +497,7 @@ def t_pause():
 
 
 def wait_back(timeout=60):
+    """Wait for the device to answer /api/audio again after a reboot; returns its state or None."""
     t = time.time()
     time.sleep(3)
     while time.time() - t < timeout:
@@ -467,6 +509,7 @@ def wait_back(timeout=60):
 
 
 def t_reboot():
+    """Reboot during a recording; after boot the WAV header must have been repaired."""
     st, d = jpost("/api/audio/record", {"rate": 16000})
     if st != 200:
         return
@@ -482,6 +525,7 @@ def t_reboot():
 
 
 def t_poweroff():
+    """Power off (timer wake) during a recording; the shutdown hook must have finalised the file."""
     st, d = jpost("/api/audio/record", {"rate": 16000})
     if st != 200:
         return
@@ -495,11 +539,13 @@ def t_poweroff():
            "serial log shows the header finalised or repaired and the file plays to the cut point")
 
 
+# Test name (command line) -> function.
 TESTS = {"status": t_status, "record": t_record, "fixtures": t_fixtures, "mcp": t_mcp, "beep": t_beep,
          "live": t_live, "stall": t_stall, "busy": t_busy, "pause": t_pause, "reboot": t_reboot, "poweroff": t_poweroff}
 
 
 def main():
+    """Run the selected tests, then restore volume and alert settings; exit code = failure count."""
     global A
     p = argparse.ArgumentParser()
     p.add_argument("--host", default="192.168.1.222")

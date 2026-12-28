@@ -15,6 +15,7 @@ ctmo = float(sys.argv[4]) if len(sys.argv) > 4 else 150
 
 
 def conn():
+    """Connect to port 8080 from the fixed local port `lport`; returns (socket, connect seconds)."""
     s = socket.socket()
     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     s.bind(("", lport))
@@ -25,6 +26,7 @@ def conn():
 
 
 def get(s):
+    """Send GET /api/time with Connection: close, read until the device closes; returns bytes read."""
     s.sendall(f"GET /api/time HTTP/1.1\r\nHost: {ip}\r\nConnection: close\r\n\r\n".encode())
     n = 0
     while True:

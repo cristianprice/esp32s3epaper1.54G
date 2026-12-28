@@ -4,6 +4,8 @@ import ftplib, socket, sys, time
 ip = sys.argv[1]
 path = sys.argv[2] if len(sys.argv) > 2 else "/m1big.bin"
 ftp = ftplib.FTP(ip, timeout=120); ftp.login(); ftp.voidcmd("TYPE I")
+# Open the PASV data connection here so SO_RCVBUF is set before connect (the window is
+# negotiated at connect time); the data socket is then never read.
 host, port = ftp.makepasv()
 ds = socket.socket(); ds.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096); ds.connect((host, port))
 t1 = time.time()

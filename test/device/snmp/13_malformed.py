@@ -24,6 +24,7 @@ passn = failn = 0
 
 
 def ok(cond, what):
+    """Count and print one PASS/FAIL result."""
     global passn, failn
     if cond:
         passn += 1
@@ -34,6 +35,7 @@ def ok(cond, what):
 
 
 def info(what):
+    """Print an INFO line."""
     print("INFO", what)
 
 
@@ -49,17 +51,22 @@ def length(n, form=0):
 
 
 def tlv(tag, val, form=0):
+    """BER tag-length-value (X.690) with the given length form."""
     return bytes([tag]) + length(len(val), form) + val
 
 
 def integer(v):
+    """BER INTEGER of a single-octet value (0..127)."""
     return tlv(0x02, bytes([v]))
 
 
 def octets(s):
+    """BER OCTET STRING from bytes or str."""
     return tlv(0x04, s if isinstance(s, bytes) else s.encode())
 
 
+# BER-encoded OID contents (first octet 0x2B = 1.3): sysDescr.0, sysUpTime.0, sysName.0,
+# usmUserTable entry.
 SYSDESCR = bytes([0x2B, 6, 1, 2, 1, 1, 1, 0])
 SYSUPTIME = bytes([0x2B, 6, 1, 2, 1, 1, 3, 0])
 SYSNAME = bytes([0x2B, 6, 1, 2, 1, 1, 5, 0])
@@ -67,17 +74,23 @@ USMUSERTABLE = bytes([0x2B, 6, 1, 6, 3, 15, 1, 2, 2])
 
 
 def pdu(tag, oid, value=None, reqid=0x1234, form=0):
+    """SNMP PDU (tag 0xA0 GetRequest, 0xA3 SetRequest, ...) with one varbind (value NULL by default)."""
     vb = tlv(0x30, tlv(0x06, oid, form) + (value if value is not None else b"\x05\x00"), form)
     body = tlv(0x02, struct.pack(">I", reqid)[1:]) + integer(0) + integer(0) + tlv(0x30, vb, form)
     return tlv(tag, body, form)
 
 
 def v2c(community, oid=SYSDESCR, tag=0xA0, value=None, form=0, outer_form=None, version=1):
+    """Community-based message (version 1 = v2c, 0 = v1) around one PDU."""
     msg = integer(version) + octets(community) + pdu(tag, oid, value, form=form)
     return tlv(0x30, msg, form if outer_form is None else outer_form)
 
 
 def v3(eid=b"", user=b"", auth=b"", priv=b"", flags=0x04, gd_extra=0, ctx_name=b"", oid=SYSDESCR, form=0):
+    """SNMPv3 message (RFC 3412 msgGlobalData, RFC 3414 USM security parameters) with a GetRequest.
+
+    flags 0x04 = reportable, noAuthNoPriv; auth/priv are put in as given (no real HMAC).
+    """
     gd = integer(42) + tlv(0x02, b"\x05\xdc") + tlv(0x04, bytes([flags])) + integer(3)
     gdt = tlv(0x30, gd, form)
     if gd_extra:   # declared length longer than the four fields (decoy-USM-block trick)
@@ -88,6 +101,7 @@ def v3(eid=b"", user=b"", auth=b"", priv=b"", flags=0x04, gd_extra=0, ctx_name=b
 
 
 def read_tl(b, i):
+    """Read a BER tag and length at offset i; returns (tag, length, offset of the value)."""
     tag = b[i]
     n = b[i + 1]
     i += 2
@@ -157,6 +171,7 @@ def send(frame, wait=1.0):
 
 
 def drain():
+    """Discard late replies still queued on the socket."""
     sock.settimeout(0.2)
     try:
         while True:
@@ -166,11 +181,13 @@ def drain():
 
 
 def rest():
+    """GET /api/snmp from the device's REST API."""
     with urllib.request.urlopen("http://%s:8080/api/snmp" % D, timeout=10) as r:
         return json.loads(r.read().decode())
 
 
 def uptime():
+    """sysUpTime.0 in TimeTicks over v2c (3 tries), or None."""
     for _ in range(3):
         r = send(v2c(COMM, SYSUPTIME), 2.0)
         vb = first_vb(r) if r else None
@@ -179,10 +196,12 @@ def uptime():
     return None
 
 
+# Baseline engine boots, engine ID, sysUpTime and agent counters, updated by healthy().
 state = {}
 
 
 def baseline():
+    """Record the starting engine state; False if the agent does not answer v2c."""
     j = rest()
     state["boots"] = j["engine"]["boots"]
     state["eid"] = bytes.fromhex(j["engine"]["engine_id"])
@@ -193,6 +212,7 @@ def baseline():
 
 
 def healthy(what):
+    """PASS when the agent still answers and has not rebooted (same engine boots, sysUpTime grew)."""
     drain()
     up = uptime()
     try:
@@ -206,6 +226,7 @@ def healthy(what):
 
 
 def no_reply(frame, what):
+    """Send a frame that must be dropped silently; PASS when nothing comes back within 1.5 s."""
     r = send(frame, 1.5)
     ok(r is None, "%s: no reply%s" % (what, "" if r is None else " (got %r)" % (response(r),)))
 

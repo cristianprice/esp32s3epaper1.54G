@@ -24,6 +24,9 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+# Global mock state. A holds the parsed command-line args; T_BOOT is the (possibly reset) boot
+# time; FILES is the in-memory SD card (path -> bytes), guarded by LOCK; AUDIO and DISPLAY hold the
+# fake recorder/player and e-paper state.
 A = None
 T_BOOT = time.monotonic()
 REBOOTED = False
@@ -34,6 +37,7 @@ DISPLAY = {"image": {"kind": "none"}, "refresh_count": 0, "refresh_until": 0}
 
 
 def uptime():
+    """Return seconds since the (simulated) boot; resets once after --reboot-at seconds."""
     global T_BOOT, REBOOTED
     if A.reboot_at and not REBOOTED and time.monotonic() - T_START > A.reboot_at:
         REBOOTED = True
@@ -42,6 +46,7 @@ def uptime():
 
 
 def memory():
+    """Build a fake /api/sys/memory body: internal heap shrinks by --leak-bph with random noise."""
     up = uptime()
     leak = A.leak_bph * up / 3600
     free = int(160000 - leak + random.randint(-4000, 4000) - (16384 if random.random() < 0.2 else 0))
@@ -59,17 +64,23 @@ def memory():
 
 
 def status():
+    """Fake /api/status body; reset_reason turns to 'panic' after the simulated reboot."""
     return {"device": {"firmware": "mock", "idf": "mock"}, "uptime_s": int(uptime()),
             "power": {"reset_reason": "panic" if REBOOTED else "poweron"}}
 
 
 def wav(seconds, rate=16000):
+    """Return a silent 16-bit mono PCM WAV file of the given length."""
     data = bytes(int(seconds * rate * 2))
     return (b"RIFF" + struct.pack("<I", 36 + len(data)) + b"WAVEfmt " +
             struct.pack("<IHHIIHH", 16, 1, 1, rate, rate * 2, 2, 16) + b"data" + struct.pack("<I", len(data)) + data)
 
 
 def audio_state():
+    """Advance the fake audio state machine and return the /api/audio body.
+
+    A finished recording is stored as a silent WAV in FILES, like the device writing it to the card.
+    """
     if AUDIO["mode"] != "idle" and time.monotonic() > AUDIO["until"]:
         if AUDIO["mode"] == "recording":
             with LOCK:
@@ -79,23 +90,27 @@ def audio_state():
 
 
 def display_state():
+    """Return the /api/display body; 'refreshing' is true for 5 s after an image/clear request."""
     d = dict(DISPLAY)
     d["refreshing"] = time.monotonic() < DISPLAY["refresh_until"]
     d["last_error"] = "ESP_OK"
     return d
 
 
+# MCP tool names advertised by tools/list; tools/call accepts only these.
 TOOLS = ["device_info", "sensor_read", "display_status", "sd_list", "sd_read", "sd_write", "wifi_status",
          "ftp_status", "audio_status", "http_sim_status", "time_configure", "reboot"]
 
 
 class H(BaseHTTPRequestHandler):
+    """Request handler for both servers: the REST/MCP port and the simulated HTTP site port."""
     protocol_version = "HTTP/1.1"
 
     def log_message(self, *a):
         pass
 
     def send(self, code, obj=None, raw=None, ctype="application/json"):
+        """Send a JSON object (or raw bytes) and close the connection."""
         body = raw if raw is not None else (json.dumps(obj).encode() if obj is not None else b"")
         self.send_response(code)
         self.send_header("Content-Type", ctype)
@@ -106,15 +121,18 @@ class H(BaseHTTPRequestHandler):
         self.close_connection = True
 
     def body(self):
+        """Read the request body by Content-Length."""
         n = int(self.headers.get("Content-Length", 0))
         return self.rfile.read(n) if n else b""
 
     def q(self):
+        """Split the request target into (path, dict of first query values)."""
         u = urllib.parse.urlparse(self.path)
         return u.path, {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}
 
     # ---- simulated HTTP site on --sim-port
     def sim(self):
+        """Serve a file of the simulated site from the card's /http/default/www tree."""
         path, _ = self.q()
         with LOCK:
             data = FILES.get("/http/default/www" + path)
@@ -123,6 +141,7 @@ class H(BaseHTTPRequestHandler):
         return self.send(200, raw=data, ctype="application/octet-stream")
 
     def do_GET(self):
+        """Dispatch GET: simulated site on --sim-port, else the REST endpoints soak.py reads."""
         if self.server.server_port == A.sim_port:
             return self.sim()
         path, q = self.q()
@@ -157,6 +176,7 @@ class H(BaseHTTPRequestHandler):
         return self.send(200, {})
 
     def do_PUT(self):
+        """SD file upload; answers 503 for a --busy-rate fraction of uploads, like a busy card."""
         path, q = self.q()
         if path == "/api/sd/file":
             data = self.body()
@@ -168,6 +188,7 @@ class H(BaseHTTPRequestHandler):
         return self.send(404, {"error": "no"})
 
     def do_DELETE(self):
+        """SD file delete; any other DELETE just succeeds."""
         path, q = self.q()
         if path == "/api/sd/file":
             with LOCK:
@@ -176,6 +197,10 @@ class H(BaseHTTPRequestHandler):
         return self.send(200, {"ok": True})
 
     def do_POST(self):
+        """Dispatch POST: MCP JSON-RPC, mkdir, display refresh and audio control.
+
+        Display and audio answer 409 while a previous operation is still running, as the device does.
+        """
         path, _ = self.q()
         try:
             b = json.loads(self.body() or b"{}")
@@ -216,6 +241,7 @@ class H(BaseHTTPRequestHandler):
         return self.send(200, {"ok": True})
 
     def mcp(self, b):
+        """Answer an MCP JSON-RPC request (tools/list, tools/call); unknown tools get error -32602."""
         m = b.get("method")
         if m == "tools/list":
             r = {"tools": [{"name": n, "inputSchema": {"type": "object"}} for n in TOOLS]}
@@ -230,6 +256,12 @@ class H(BaseHTTPRequestHandler):
         return self.send(200, {"jsonrpc": "2.0", "id": b.get("id"), "result": r})
 
     def live(self):
+        """Fake /api/audio/live WebSocket (RFC 6455).
+
+        Completes the upgrade handshake, then streams zeroed binary PCM frames every 40 ms until the
+        client sends a close frame or disconnects. While playback is running it sends a busy text message
+        and a close frame instead, as the device does.
+        """
         key = self.headers.get("Sec-WebSocket-Key", "")
         acc = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest())
         if audio_state()["mode"] == "playing":
@@ -251,6 +283,7 @@ class H(BaseHTTPRequestHandler):
         frame = bytes(1280)                      # 2 x 20 ms at 16 kHz, s16le
         hdr = bytes([0x82, 126]) + struct.pack(">H", len(frame))
         s.settimeout(0.001)
+        # Poll briefly for a client frame (close / disconnect) between sends.
         nxt = time.monotonic()
         try:
             while True:
@@ -271,6 +304,7 @@ class H(BaseHTTPRequestHandler):
 
 
 def main():
+    """Parse args and start the REST server and the simulated-site server."""
     global A, T_START
     p = argparse.ArgumentParser()
     p.add_argument("--port", type=int, default=18080)
