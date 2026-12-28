@@ -1,3 +1,8 @@
+// SHTC3 driver and sampler (API in sensors.h). The "sensors" task (internal stack, priority 3)
+// measures every SENSORS_PERIOD_MS, updates the s_raw cache under the s_mux spinlock, and pushes
+// one averaged point per minute into the PSRAM history ring (guarded by s_hist_lock). The cache
+// and history hold uncalibrated values; the offsets are added when they are read.
+// Only started when BOARD_HAS_SHTC3 (not on the ESP32-S3-GEEK).
 #include "sensors.h"
 
 #include <string.h>
@@ -44,6 +49,7 @@ static size_t s_hist_head, s_hist_count;
 
 // ---- SHTC3 ----
 
+// Sensirion CRC-8: polynomial 0x31, init 0xFF, over each 16-bit data word.
 static uint8_t crc8(const uint8_t *d, int n)
 {
     uint8_t crc = 0xFF;
@@ -69,6 +75,7 @@ static esp_err_t wakeup(void)
     return err;
 }
 
+// Reads `words` 16-bit words, each followed by its CRC byte (3 bytes per word).
 static esp_err_t read_words(uint8_t *buf, int words)
 {
     esp_err_t err = i2c_master_receive(s_dev, buf, words * 3, I2C_TIMEOUT_MS);
@@ -100,6 +107,8 @@ static esp_err_t read_id(uint16_t *id)
     return err;
 }
 
+// One measurement: wake up, start (normal mode, no clock stretching), wait, read T and RH, then
+// put the sensor back to sleep (it draws less between samples).
 static esp_err_t measure(int32_t *t_c100, int32_t *rh_c100)
 {
     uint8_t b[6];
@@ -183,6 +192,7 @@ uint16_t sensors_shtc3_id(void)
     return s_id;
 }
 
+// Ring order: the oldest point is at (head - count), the newest at (head - 1).
 size_t sensors_history(sensors_point_t *out, size_t max, uint32_t minutes)
 {
     if (s_hist == NULL) {
@@ -225,6 +235,8 @@ static void hist_push(uint32_t minute, int32_t t, int32_t rh)
     xSemaphoreGive(s_hist_lock);
 }
 
+// Sampling loop. Samples of one clock minute are averaged; the average is stored when the first
+// sample of the next minute arrives, stamped with the end of its window (acc_min + 1).
 static void sensors_task(void *arg)
 {
     (void)arg;
@@ -312,6 +324,7 @@ esp_err_t sensors_start(void)
     if (bus == NULL) {
         return ESP_ERR_INVALID_STATE;
     }
+    // Logs which devices answer on the shared bus (diagnostics only).
     static const struct { uint8_t addr; const char *name; } probe[] = {
         { 0x70, "SHTC3" }, { 0x51, "PCF85063" }, { 0x18, "ES8311" },
     };
