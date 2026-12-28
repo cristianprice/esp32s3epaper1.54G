@@ -1,6 +1,8 @@
 // Host (Linux) port for the unit tests. Not compiled for the device.
 // A folder stands in for the SD card, the monotonic clock is fake (tests advance it), the
 // key/value store is in memory, and rename() refuses to replace a file, as on FAT.
+// Test state below is plain globals set by the test through hs_port_posix.h; only the core's
+// mutexes are real (pthread), so multi-threaded tests exercise the core's own locking.
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
@@ -15,6 +17,7 @@
 #include "hs_core.h"
 #include "hs_port_posix.h"
 
+// Test-controlled state (see hs_port_posix.h for the setters).
 static char s_root[512] = "/tmp";
 static int64_t s_now_ms = 1000;
 static time_t s_wall = 0;           // 0 = real time
@@ -24,6 +27,7 @@ static uint8_t s_ip[4] = {192, 168, 1, 222};
 static bool s_has_ip = true;
 static bool s_kv_guard;
 
+// In-memory key/value store standing in for NVS: up to KV_MAX keys, linear search.
 #define KV_MAX 16
 static struct { char key[16]; void *val; size_t len; } s_kv[KV_MAX];
 
@@ -39,6 +43,7 @@ void hs_posix_kv_clear(void)
     for (int i = 0; i < KV_MAX; i++) { free(s_kv[i].val); memset(&s_kv[i], 0, sizeof(s_kv[i])); }
 }
 
+// Virtual card path -> host path under s_root.
 static void abs_path(const char *vpath, char *out, size_t n)
 {
     snprintf(out, n, "%s%s%s", s_root, vpath[0] == '/' ? "" : "/", vpath);
@@ -59,6 +64,8 @@ hs_mutex_t *hs_mutex_create(void)
 void hs_mutex_lock(hs_mutex_t *m) { pthread_mutex_lock(&m->m); }
 void hs_mutex_unlock(hs_mutex_t *m) { pthread_mutex_unlock(&m->m); }
 
+// Fake monotonic clock (hs_posix_advance_ms) so throttling tests need no sleeps; wall time is
+// real unless a test pins it with hs_posix_set_wall().
 int64_t hs_now_ms(void) { return s_now_ms; }
 time_t hs_wall_time(void) { return s_wall ? s_wall : time(NULL); }
 
@@ -73,6 +80,7 @@ void hs_random(void *buf, size_t n)
     }
 }
 
+// errno -> HS_ERR_* (missing file or folder -> NOT_FOUND, anything else -> IO).
 static int map_errno(int e)
 {
     return e == ENOENT || e == ENOTDIR ? HS_ERR_NOT_FOUND : HS_ERR_IO;
@@ -93,6 +101,7 @@ int hs_fs_stat(const char *vpath, hs_stat_t *st)
 
 struct hs_file { FILE *f; };
 
+// Opening a folder is NOT_FOUND, as on the device.
 int hs_fs_open(const char *vpath, hs_file_t **out, uint64_t *size)
 {
     if (!s_card) return HS_ERR_NO_CARD;
@@ -152,6 +161,8 @@ int hs_fs_remove(const char *vpath)
     return unlink(p) == 0 ? HS_OK : map_errno(errno);
 }
 
+// Refuses to replace an existing target, mimicking FAT, so the save path (write .tmp, remove,
+// rename) and its recovery are tested as on the card.
 int hs_fs_rename(const char *from, const char *to)
 {
     if (!s_card) return HS_ERR_NO_CARD;
@@ -162,6 +173,7 @@ int hs_fs_rename(const char *from, const char *to)
     return rename(a, b) == 0 ? HS_OK : map_errno(errno);
 }
 
+// Skips "." and ".."; entries that vanish while listing are skipped.
 int hs_fs_list(const char *vpath, hs_list_cb_t cb, void *arg)
 {
     if (!s_card) return HS_ERR_NO_CARD;
@@ -182,6 +194,7 @@ int hs_fs_list(const char *vpath, hs_list_cb_t cb, void *arg)
     return HS_OK;
 }
 
+// Always grants the full size on the host.
 void *hs_buf_alloc(size_t want, size_t *got)
 {
     void *p = malloc(want);
@@ -191,6 +204,8 @@ void *hs_buf_alloc(size_t want, size_t *got)
 
 void hs_buf_free(void *buf) { free(buf); }
 
+// With the guard on, any access aborts: tests use it to prove the request path never touches
+// NVS. Buffer too small: HS_ERR_INVALID.
 int hs_kv_get(const char *key, void *buf, size_t *len)
 {
     if (s_kv_guard) { fprintf(stderr, "kv_get(%s) on the request path\n", key); abort(); }
@@ -205,6 +220,7 @@ int hs_kv_get(const char *key, void *buf, size_t *len)
     return HS_ERR_NOT_FOUND;
 }
 
+// Replaces an existing key or takes the first free slot; full store: HS_ERR_NO_MEM.
 int hs_kv_set(const char *key, const void *buf, size_t len)
 {
     if (s_kv_guard) { fprintf(stderr, "kv_set(%s) on the request path\n", key); abort(); }
@@ -232,6 +248,7 @@ bool hs_net_ipv4(uint8_t ip[4])
     return s_has_ip;
 }
 
+// Silent unless hs_posix_set_verbose(true); writes "[http_sim E|W|I] message" to stderr.
 void hs_log(int level, const char *fmt, ...)
 {
     if (s_quiet) return;

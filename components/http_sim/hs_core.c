@@ -1,11 +1,29 @@
 // Simulator state: active profile, current route snapshot (swapped atomically), change
 // detection on routes.json, live edits with save/discard/conflict, configuration, counters.
+//
+// Locking model:
+//   - S.lock protects every field of S except the counters and card_ok. It is taken by the
+//     request path (hs_acquire: poll + take a snapshot reference) and by the management API
+//     (REST/MCP/web tasks). Card stats and the routes.json load run while it is held, so a
+//     reload briefly delays new requests; in-flight responses are not affected because they
+//     hold their own snapshot reference.
+//   - S.cfg_lock serialises http_sim_configure(): it is held across the device layer's
+//     apply_config() (listener restarts) without holding S.lock.
+//   - Device ops callbacks (listener_status, profile_changed, ...) are called without S.lock.
+//   - Counters are C11 atomics; card_ok is a plain bool read without the lock (a stale value
+//     only affects one request's 503 decision).
+// Snapshot model: S.snap is immutable once built; edits build a new snapshot from a validated
+// copy of S.work and swap it in (set_snapshot), the old one is freed when its last in-flight
+// user drops it. S.work is the cJSON route array that save writes back.
+// Memory: S itself sits in PSRAM (HS_EXT_BSS); snapshots, S.work and file text via hs_malloc
+// / cJSON hooks (PSRAM on the device).
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "hs_core.h"
 
+// At most this many load-time warnings (missing body files) are kept for status.
 #define WARN_MAX 8
 
 // PSRAM (HS_EXT_BSS): task context only. The C11 atomics below are safe there because
@@ -36,6 +54,7 @@ HS_EXT_BSS static struct {
     _Atomic uint64_t bytes;
 } S;
 
+// Formats the message into err (if given) and returns code.
 static int fail(char *err, size_t n, int code, const char *fmt, ...) __attribute__((format(printf, 4, 5)));
 static int fail(char *err, size_t n, int code, const char *fmt, ...)
 {
@@ -48,6 +67,7 @@ static int fail(char *err, size_t n, int code, const char *fmt, ...)
     return code;
 }
 
+// "/http/<profile>/routes.json" + suffix ("" or ".tmp").
 static void routes_vpath(const char *profile, const char *suffix, char *out, size_t n)
 {
     snprintf(out, n, HS_HTTP_ROOT "/%s/routes.json%s", profile, suffix);
@@ -55,6 +75,8 @@ static void routes_vpath(const char *profile, const char *suffix, char *out, siz
 
 // ---- configuration (key/value "cfg": "http,https,http_port,https_port") ----
 
+// Reads the saved listener configuration; defaults (both enabled, 80/443) when absent or
+// malformed. Called once from hs_core_init(), never on the request path.
 static void config_load(void)
 {
     S.cfg = (http_sim_config_t){true, true, HTTP_SIM_DEFAULT_HTTP_PORT, HTTP_SIM_DEFAULT_HTTPS_PORT};
@@ -70,6 +92,8 @@ static void config_load(void)
 
 // ---- loading ----
 
+// Reads a whole file (at most HS_ROUTES_FILE_MAX) into a NUL-terminated hs_malloc buffer.
+// Returns HS_OK or HS_ERR_*; a short read is HS_ERR_IO.
 static int read_all(const char *vpath, char **out, size_t *len, char *err, size_t n)
 {
     hs_file_t *f;
@@ -98,6 +122,8 @@ static int read_all(const char *vpath, char **out, size_t *len, char *err, size_
     return HS_OK;
 }
 
+// Makes s current (the state takes over the caller's reference) and drops the state's
+// reference to the previous one. Caller holds S.lock.
 static void set_snapshot(hs_snapshot_t *s)
 {
     hs_snapshot_t *old = S.snap;
@@ -105,6 +131,7 @@ static void set_snapshot(hs_snapshot_t *s)
     hs_snapshot_unref(old);
 }
 
+// Lists routes whose body_file is missing now (they will answer 500). Card stats; S.lock held.
 static void collect_warnings(const hs_snapshot_t *s)
 {
     S.warning_count = 0;
@@ -139,6 +166,8 @@ static int load_locked(const char *profile_arg, char *err, size_t n)
     }
     cJSON *doc = NULL, *routes = NULL;
     bool top_array = false, exists = e == HS_OK && !st.is_dir;
+    // Parse errors are written after a "routes.json: " prefix in err (when it fits), so the
+    // message names the file. On success err is cleared again.
     if (exists) {
         char *text;
         size_t len;
@@ -160,6 +189,7 @@ static int load_locked(const char *profile_arg, char *err, size_t n)
         routes = cJSON_CreateArray();
     }
     if (!routes) return fail(err, n, HS_ERR_NO_MEM, "out of memory");
+    // Hit counters carry over only when reloading the same profile.
     hs_snapshot_t *s = hs_snapshot_build(routes, profile, strcmp(S.profile, profile) ? NULL : S.snap);
     if (!s) { cJSON_Delete(routes); return fail(err, n, HS_ERR_NO_MEM, "out of memory building the route table"); }
     set_snapshot(s);
@@ -176,6 +206,7 @@ static int load_locked(const char *profile_arg, char *err, size_t n)
     return HS_OK;
 }
 
+// hs_fs_list callback: keeps the alphabetically first valid profile folder name in arg.
 static bool pick_first(const char *name, bool is_dir, void *arg)
 {
     char *best = arg;
@@ -185,6 +216,7 @@ static bool pick_first(const char *name, bool is_dir, void *arg)
     return true;
 }
 
+// A valid profile name with a folder under /http.
 static bool profile_exists(const char *name)
 {
     char vp[HS_VPATH_MAX];
@@ -225,6 +257,13 @@ static void choose_profile_locked(void)
     }
 }
 
+// routes.json change detection (S.lock held), at most once per HS_POLL_INTERVAL_MS unless
+// force. With no profile yet, waits for /http to appear (card inserted later). Otherwise
+// compares the file's existence, size and mtime with the baseline from the last load/save
+// (FAT mtime has 2 s resolution: a same-size rewrite within 2 s goes unnoticed, see
+// INTEGRATION.md 9.3). A card that came back counts as a change. Clean profile: reload;
+// unsaved edits: set conflict instead; invalid file: keep the old table (stale), and move
+// the baseline so it is not re-parsed on every poll.
 static void poll_locked(bool force)
 {
     int64_t now = hs_now_ms();
@@ -269,6 +308,10 @@ static void poll_locked(bool force)
 
 // ---- public core functions ----
 
+// Reads NVS (config and saved profile) once, so the request path never touches it; then
+// picks and loads the profile. On the device it runs in the one-shot hs_init task (internal
+// stack). Idempotent. Returns HS_ERR_NO_MEM only if the mutexes or the empty snapshot
+// cannot be created; a missing card or bad routes.json is reported through status instead.
 int hs_core_init(const http_sim_init_t *init)
 {
     if (S.inited) return HS_OK;
@@ -293,6 +336,7 @@ int hs_core_init(const http_sim_init_t *init)
     return S.snap ? HS_OK : HS_ERR_NO_MEM;
 }
 
+// Host tests only: drops all state so the next hs_core_init() starts clean.
 void hs_core_deinit(void)
 {
     if (!S.inited) return;
@@ -311,6 +355,8 @@ void hs_core_set_device_ops(const hs_device_ops_t *ops)
     else memset(&S.ops, 0, sizeof(S.ops));
 }
 
+// Request path: poll (throttled) and return a new reference to the current snapshot. The
+// caller releases it with hs_snapshot_unref() (hs_response_free() does it).
 hs_snapshot_t *hs_acquire(void)
 {
     hs_mutex_lock(S.lock);
@@ -328,6 +374,7 @@ void hs_poll(bool force)
     hs_mutex_unlock(S.lock);
 }
 
+// Result of the last stat; read without the lock (see the locking notes above).
 bool hs_card_ok(void)
 {
     return S.card_ok;
@@ -341,6 +388,9 @@ const char *hs_active_profile(char *out, size_t n)
     return out;
 }
 
+// Called once per response from the request workers. status / 100 - 1 indexes the 1xx..5xx
+// counters. The route's hit counter lives in the (shared, otherwise immutable) snapshot,
+// hence the const cast; it is atomic.
 void hs_count_response(const hs_response_t *r, int status, uint64_t bytes)
 {
     atomic_fetch_add(&S.requests, 1);
@@ -355,6 +405,7 @@ void hs_count_tls(bool ok)
     atomic_fetch_add(ok ? &S.tls_ok : &S.tls_err, 1);
 }
 
+// Published by the TLS identity task; read by status and http_sim_tls_info().
 void hs_tls_set_info(const hs_tls_info_t *info)
 {
     hs_mutex_lock(S.lock);
@@ -377,6 +428,7 @@ int http_sim_err_status(int err)
     }
 }
 
+// status "state", in priority order. S.lock held.
 static const char *state_name(void)
 {
     if (!S.card_ok) return "no_card";
@@ -397,6 +449,8 @@ static cJSON *config_json(const http_sim_config_t *c)
     return o;
 }
 
+// Profile and table state under S.lock; listener state from the device layer and the
+// counters are added after unlocking.
 cJSON *http_sim_status(void)
 {
     cJSON *o = cJSON_CreateObject();
@@ -427,10 +481,12 @@ cJSON *http_sim_status(void)
     return o;
 }
 
+// hs_fs_list context for http_sim_list_profiles().
 typedef struct {
     cJSON *arr;
 } list_ctx_t;
 
+// Adds {name, routes_json, www, tls} for each valid profile folder (a few stats each).
 static bool add_profile(const char *name, bool is_dir, void *arg)
 {
     list_ctx_t *ctx = arg;
@@ -463,6 +519,10 @@ cJSON *http_sim_list_profiles(void)
     return ctx.arr;
 }
 
+// Writes NVS ("profile"): call from a task with an internal stack (INTEGRATION.md 3). If the
+// new profile's routes.json is invalid, choose_profile_locked() still selects it (www/ only,
+// error in status) and HS_OK is returned; HS_ERR_IO only if a different profile ended up active.
+// profile_changed (HTTPS restart, identity may differ) runs after unlocking.
 int http_sim_select_profile(const char *name, bool force, char *err, size_t n)
 {
     if (!hs_profile_name_ok(name)) {
@@ -492,6 +552,7 @@ int http_sim_select_profile(const char *name, bool force, char *err, size_t n)
     return e;
 }
 
+// The working route array (with unsaved edits) plus index and live hit count per route.
 cJSON *http_sim_list_routes(void)
 {
     cJSON *o = cJSON_CreateObject();
@@ -538,6 +599,7 @@ static int commit_locked(cJSON *candidate, char *err, size_t n)
     return HS_OK;
 }
 
+// Edits need an active profile and the card present (save/discard touch the card).
 static int edit_ready_locked(char *err, size_t n)
 {
     poll_locked(false);
@@ -546,6 +608,8 @@ static int edit_ready_locked(char *err, size_t n)
     return HS_OK;
 }
 
+// The route is validated with its future index (for messages), then applied to a copy of
+// S.work; commit_locked() re-validates the whole array (duplicates, count) before swapping.
 int http_sim_set_route(const cJSON *route, int index, bool insert, char *err, size_t n)
 {
     hs_mutex_lock(S.lock);
@@ -590,6 +654,8 @@ int http_sim_set_route(const cJSON *route, int index, bool insert, char *err, si
     return e == HS_OK ? at : e;
 }
 
+// By method + path: a throw-away route object is validated so the path is normalised the
+// same way as in hs_route_same().
 int http_sim_remove_route(int index, const char *method, const char *path, char *err, size_t n)
 {
     hs_mutex_lock(S.lock);
@@ -627,6 +693,11 @@ int http_sim_remove_route(int index, const char *method, const char *path, char 
     return e == HS_OK ? index : e;
 }
 
+// Forces a poll first so a change made on the card just now is seen. Refuses (HS_ERR_CONFLICT)
+// without force when the card file changed since load, or when it is invalid (stale) and
+// would be overwritten while the user may be fixing it. Keeps the file's form (bare array
+// or {"routes": [...]}). After writing, the new size/mtime become the baseline so the save
+// does not trigger its own reload.
 int http_sim_save(bool force, char *err, size_t n)
 {
     hs_mutex_lock(S.lock);
@@ -652,6 +723,7 @@ int http_sim_save(bool force, char *err, size_t n)
     }
     char *text = NULL;
     if (e == HS_OK) {
+        // The wrapper object only references S.work, so deleting it leaves S.work intact.
         cJSON *doc = S.top_array ? S.work : cJSON_CreateObject();
         if (!S.top_array && doc) cJSON_AddItemReferenceToObject(doc, "routes", S.work);
         text = doc ? cJSON_Print(doc) : NULL;
@@ -683,6 +755,7 @@ int http_sim_save(bool force, char *err, size_t n)
     return e;
 }
 
+// Reloads routes.json from the card, dropping unsaved edits and clearing conflict.
 int http_sim_discard(char *err, size_t n)
 {
     hs_mutex_lock(S.lock);
@@ -699,6 +772,9 @@ void http_sim_get_config(http_sim_config_t *out)
     hs_mutex_unlock(S.lock);
 }
 
+// Validates (ports non-zero, distinct when both are enabled, not reserved), lets the device
+// layer apply it (start/stop/restart listeners), then stores it in S and in NVS as
+// "http,https,http_port,https_port". Writes NVS: internal-stack task only.
 int http_sim_configure(const http_sim_config_t *c, char *err, size_t n)
 {
     if (!c->http_port || !c->https_port) return fail(err, n, HS_ERR_INVALID, "ports must be 1 to 65535");
@@ -726,6 +802,7 @@ int http_sim_configure(const http_sim_config_t *c, char *err, size_t n)
     return e;
 }
 
+// Copy of the published identity info; never includes the private key.
 cJSON *http_sim_tls_info(void)
 {
     hs_mutex_lock(S.lock);
@@ -745,6 +822,7 @@ cJSON *http_sim_tls_info(void)
     return o;
 }
 
+// Device: delegated to hs_server_idf.c (asynchronous, restarts HTTPS).
 int http_sim_tls_regenerate(char *err, size_t n)
 {
     if (S.ops.tls_regenerate) return S.ops.tls_regenerate(err, n);

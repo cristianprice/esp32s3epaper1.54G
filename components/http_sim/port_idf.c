@@ -1,5 +1,8 @@
 // ESP-IDF port of the HTTP(S) simulator core: SD card through sd_service, PSRAM buffers,
 // FreeRTOS mutexes, NVS namespace "http_sim", esp_netif for the certificate SANs.
+// Implements hs_port.h. File access goes through sd_service (virtual paths, "/" = card root),
+// which does its own locking, so these functions may be called from any task. hs_kv_* (NVS)
+// must only be called from tasks with an internal-RAM stack.
 #include <stdio.h>
 #include <string.h>
 #include "esp_heap_caps.h"
@@ -17,6 +20,8 @@
 static const char *TAG = "http_sim";
 #define NVS_NS "http_sim"
 
+// Allocators: PSRAM first, internal heap as a fallback. Zero-size requests are rounded up to 1
+// byte so a successful call never returns NULL.
 void *hs_malloc(size_t n)
 {
     void *p = heap_caps_malloc(n ? n : 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -40,6 +45,7 @@ void hs_free(void *p)
     free(p);   // heap_caps memory is freed with free()
 }
 
+// hs_mutex_t is an opaque alias of a FreeRTOS mutex (not recursive; lock waits forever).
 hs_mutex_t *hs_mutex_create(void)
 {
     return (hs_mutex_t *)xSemaphoreCreateMutex();
@@ -55,21 +61,26 @@ void hs_mutex_unlock(hs_mutex_t *m)
     xSemaphoreGive((SemaphoreHandle_t)m);
 }
 
+// Monotonic time since boot.
 int64_t hs_now_ms(void)
 {
     return esp_timer_get_time() / 1000;
 }
 
+// System time (set by NTP or the RTC); hs_time_valid() decides whether it is usable.
 time_t hs_wall_time(void)
 {
     return time(NULL);
 }
 
+// Hardware RNG (esp_fill_random); used for key generation and certificate serials.
 void hs_random(void *buf, size_t n)
 {
     esp_fill_random(buf, n);
 }
 
+// sd_service esp_err_t -> HS_ERR_*. ESP_ERR_INVALID_RESPONSE is treated as the card being
+// unavailable.
 static int map_err(esp_err_t e)
 {
     switch (e) {
@@ -82,6 +93,7 @@ static int map_err(esp_err_t e)
     }
 }
 
+// The card root "/" is reported as a folder without asking sd_service.
 int hs_fs_stat(const char *vpath, hs_stat_t *st)
 {
     if (!sd_is_mounted()) return HS_ERR_NO_CARD;
@@ -100,6 +112,7 @@ int hs_fs_stat(const char *vpath, hs_stat_t *st)
     return HS_OK;
 }
 
+// Wrapper around an sd_service file handle (small, internal heap).
 struct hs_file {
     sd_file_t *f;
 };
@@ -145,6 +158,7 @@ void hs_fs_close(hs_file_t *f)
     free(f);
 }
 
+// Create/truncate, write, fsync and close; the first error wins (used for routes.json.tmp).
 int hs_fs_write(const char *vpath, const void *data, size_t len)
 {
     sd_file_t *f;
@@ -168,6 +182,7 @@ int hs_fs_rename(const char *from, const char *to)
     return map_err(sd_rename(from, to));
 }
 
+// Adapts sd_list's callback (sd_entry_t) to the port's hs_list_cb_t.
 typedef struct {
     hs_list_cb_t cb;
     void *arg;
@@ -185,6 +200,7 @@ int hs_fs_list(const char *vpath, hs_list_cb_t cb, void *arg)
     return map_err(sd_list(vpath, list_cb, &c));
 }
 
+// Body transfer buffers come from sd_service (PSRAM, sized for its DMA path).
 void *hs_buf_alloc(size_t want, size_t *got)
 {
     return sd_buf_alloc(want, got);
@@ -216,6 +232,8 @@ int hs_kv_set(const char *key, const void *buf, size_t len)
     return err == ESP_OK ? HS_OK : HS_ERR_IO;
 }
 
+// The interface whose hostname/IP go into the device certificate: the station if it is up
+// with an address, else the soft-AP if up, else the station handle (may have no IP yet).
 static esp_netif_t *netif_up(void)
 {
     static const char *const keys[] = {"WIFI_STA_DEF", "WIFI_AP_DEF"};
@@ -246,6 +264,7 @@ bool hs_net_ipv4(uint8_t ip[4])
     return true;
 }
 
+// Port logging: level 0 -> error, 1 -> warning, 2+ -> info. Messages cut at 255 characters.
 void hs_log(int level, const char *fmt, ...)
 {
     char buf[256];

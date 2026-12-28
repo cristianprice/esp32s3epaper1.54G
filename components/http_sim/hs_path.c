@@ -1,4 +1,12 @@
 // Path rules, MIME types and Accept-Encoding negotiation.
+// Portable (device and host) helpers used by the route validator and the request path:
+//   - method name <-> HS_M_* bit and the "Allow" list (RFC 9110 section 10.2.1);
+//   - request-target splitting and path normalisation (RFC 3986 percent-decoding, with the
+//     traversal and FAT-alias rules from INTEGRATION.md);
+//   - relative card path and profile name checks;
+//   - extension -> MIME type table;
+//   - Accept-Encoding parsing for gzip (RFC 9110 section 12.5.3).
+// Pure functions with no shared state: safe from any task, no locking, no allocation.
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -6,8 +14,10 @@
 #include <strings.h>
 #include "hs_core.h"
 
+// Index i of this table is the bit position of the method in the HS_M_* mask (hs_core.h).
 static const char *const s_method_names[] = {"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"};
 
+// Case-sensitive (RFC 9110 section 9.1: method names are case-sensitive).
 unsigned hs_method_bit(const char *name)
 {
     for (unsigned i = 0; name && i < sizeof(s_method_names) / sizeof(*s_method_names); i++) {
@@ -16,6 +26,7 @@ unsigned hs_method_bit(const char *name)
     return 0;
 }
 
+// Builds "GET, HEAD, ..." in table order; stops (keeping what fits) when out is too small.
 void hs_allow_string(unsigned mask, char *out, size_t n)
 {
     size_t len = 0;
@@ -28,11 +39,13 @@ void hs_allow_string(unsigned mask, char *out, size_t n)
     }
 }
 
+// The path ends at the first '?' (query) or '#' (fragment), RFC 3986 section 3.
 size_t hs_split_target(const char *uri)
 {
     return strcspn(uri, "?#");
 }
 
+// Value of one hex digit, -1 if c is not one.
 static int unhex(unsigned char c)
 {
     if (c >= '0' && c <= '9') return c - '0';
@@ -41,6 +54,10 @@ static int unhex(unsigned char c)
     return -1;
 }
 
+// Single pass over in[0..len): each character (after %XX decoding) is appended to out, and at
+// every '/' (or the end) the segment just written is examined: empty segments are skipped,
+// "." is removed, ".." rejects the whole path. Because the check runs on decoded bytes,
+// "%2e%2e" is caught as well. Decoding happens exactly once, so "%252e" stays a literal "%2e".
 int hs_path_normalize(const char *in, size_t len, char *out, size_t out_n, bool *trailing_slash)
 {
     if (trailing_slash) *trailing_slash = false;
@@ -86,6 +103,7 @@ int hs_path_normalize(const char *in, size_t len, char *out, size_t out_n, bool 
     return HS_OK;
 }
 
+// FAT silently strips a trailing '.' or ' ', so "x." would alias "x": such names are refused.
 bool hs_fat_segment_ok(const char *seg, size_t len)
 {
     if (!len || len > 255) return false;
@@ -96,6 +114,8 @@ bool hs_fat_segment_ok(const char *seg, size_t len)
     return seg[len - 1] != '.' && seg[len - 1] != ' ';
 }
 
+// why (optional) receives a static English reason, used in the route validator's messages.
+// tls/ is refused (any case, since FAT is case-insensitive) so a route cannot serve the key.
 int hs_relpath_check(const char *rel, const char **why)
 {
     const char *dummy;
@@ -131,6 +151,7 @@ int hs_relpath_check(const char *rel, const char **why)
     return HS_OK;
 }
 
+// 1..HS_PROFILE_MAX characters of [A-Za-z0-9._-], not starting with '.' (INTEGRATION.md 7.9).
 bool hs_profile_name_ok(const char *name)
 {
     size_t len = name ? strlen(name) : 0;
@@ -142,6 +163,8 @@ bool hs_profile_name_ok(const char *name)
     return true;
 }
 
+// Extension (without the dot, compared case-insensitively) -> Content-Type. Text types carry
+// "; charset=utf-8". Linear search: the table is small and only used per response.
 static const struct { const char *ext, *type; } s_mime[] = {
     {"html", "text/html; charset=utf-8"}, {"htm", "text/html; charset=utf-8"},
     {"css", "text/css; charset=utf-8"}, {"js", "text/javascript; charset=utf-8"},
@@ -159,6 +182,7 @@ static const struct { const char *ext, *type; } s_mime[] = {
     {"xhtml", "application/xhtml+xml"}, {"bin", "application/octet-stream"},
 };
 
+// Only the extension of the last path segment counts ("a.b/c" has none).
 const char *hs_mime_type(const char *name)
 {
     const char *slash = strrchr(name, '/');
@@ -171,6 +195,9 @@ const char *hs_mime_type(const char *name)
     return "application/octet-stream";
 }
 
+// Parses an Accept-Encoding list (RFC 9110 section 12.5.3): "gzip" or "x-gzip" with its q
+// value decides; without it, "*" decides; with neither, gzip is not acceptable. q=0 means
+// "not acceptable". Other parameters are skipped. A malformed q counts as 0.
 bool hs_accepts_gzip(const char *ae)
 {
     if (!ae) return false;

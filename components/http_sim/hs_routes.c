@@ -1,4 +1,12 @@
 // routes.json: parser, validator (messages carry the JSON path) and snapshot compiler.
+//
+// Validation runs on the cJSON tree and stops at the first problem, writing a message that
+// names its place ("routes[3].headers[\"X-A\"]: ..."). A validated array is then compiled into
+// an immutable hs_snapshot_t: every string is copied with hs_malloc (PSRAM on the device), so
+// the snapshot does not depend on the cJSON document and can be shared by request workers.
+// Snapshots are reference counted with C11 atomics: no mutex is needed to hold or release one;
+// the last hs_snapshot_unref() frees it. hs_core.c owns the "current snapshot" pointer.
+// Nothing here touches the card or NVS; safe from any task.
 #include <ctype.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -6,14 +14,17 @@
 #include <strings.h>
 #include "hs_core.h"
 
+// Every field a route object may have; anything else is an error, so a save never drops data.
 static const char *const s_fields[] = {
     "name", "method", "path", "status", "headers", "body", "body_file", "content_type", "delay_ms",
 };
 // Framing headers the simulator writes itself.
+// RFC 9112 section 6 and RFC 9110 section 7.6.1 (hop-by-hop / connection-specific fields).
 static const char *const s_managed[] = {
     "Content-Length", "Transfer-Encoding", "Connection", "Keep-Alive", "Upgrade", "Trailer", "TE",
 };
 
+// Formats the error message into err (if given) and returns HS_ERR_INVALID.
 static int fail(char *err, size_t n, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
 static int fail(char *err, size_t n, const char *fmt, ...)
 {
@@ -26,6 +37,7 @@ static int fail(char *err, size_t n, const char *fmt, ...)
     return HS_ERR_INVALID;
 }
 
+// A JSON number that is an integer in [min, max] (cJSON stores numbers as double).
 static bool is_int(const cJSON *v, long min, long max)
 {
     if (!cJSON_IsNumber(v)) return false;
@@ -33,6 +45,7 @@ static bool is_int(const cJSON *v, long min, long max)
     return d >= (double)min && d <= (double)max && d == (double)(long)d;
 }
 
+// Control characters other than TAB (RFC 9110 section 5.5 allows HTAB in field values).
 static bool has_ctl(const char *s)
 {
     for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
@@ -41,6 +54,7 @@ static bool has_ctl(const char *s)
     return false;
 }
 
+// tchar of RFC 9110 section 5.6.2: a header name must be a token.
 static bool token_char(unsigned char c)
 {
     return isalnum(c) || (c && strchr("!#$%&'*+-.^_`|~", c));
@@ -58,6 +72,10 @@ static int route_path(const char *s, char *out, size_t n, bool *prefix)
     return HS_OK;
 }
 
+// Order of checks: field names (unknown / duplicate; cJSON keeps duplicates as separate
+// children), then each field. The duplicate scans are O(n^2) but n is tiny (9 fields,
+// 16 headers). The header size estimate counts "name: value\r\n" so all headers of a route
+// fit the response head buffer.
 int hs_route_validate(const cJSON *r, int idx, char *err, size_t n)
 {
     char where[24];
@@ -159,6 +177,7 @@ int hs_route_validate(const cJSON *r, int idx, char *err, size_t n)
     return HS_OK;
 }
 
+// Both routes must already be validated (fields are dereferenced without checks).
 bool hs_route_same(const cJSON *a, const cJSON *b)
 {
     const char *ma = cJSON_GetObjectItemCaseSensitive(a, "method")->valuestring;
@@ -171,6 +190,7 @@ bool hs_route_same(const cJSON *a, const cJSON *b)
     return xa == xb && !strcmp(pa, pb);
 }
 
+// Also rejects duplicate (method, normalised path) pairs: O(n^2) over at most HS_MAX_ROUTES.
 const cJSON *hs_routes_validate(const cJSON *doc, char *err, size_t n)
 {
     const cJSON *routes = doc;
@@ -229,6 +249,10 @@ static int json_depth(const char *t, size_t len, int *line, int *col)
     return max;
 }
 
+// json_depth() runs first so a deeply nested file is refused before cJSON's recursive parser
+// could overflow a small task stack. Line/column of a syntax error come from cJSON's error
+// position (return_parse_end). require_null_terminated is false because text is length bound,
+// so trailing data is checked here by hand.
 cJSON *hs_routes_parse(const char *text, size_t len, char *err, size_t n)
 {
     int dl, dc;
@@ -268,6 +292,7 @@ cJSON *hs_routes_parse(const char *text, size_t len, char *err, size_t n)
 
 // ---- snapshots ----
 
+// strdup into hs_malloc memory (PSRAM on the device). NULL in, NULL out.
 static char *dup_str(const char *s)
 {
     if (!s) return NULL;
@@ -277,6 +302,7 @@ static char *dup_str(const char *s)
     return d;
 }
 
+// Frees a route's strings (not the route itself, which lives in the snapshot's array).
 static void route_free(hs_route_t *r)
 {
     hs_free(r->name);
@@ -293,6 +319,7 @@ static void route_free(hs_route_t *r)
     hs_free(r->body_file);
 }
 
+// Also used for half-built snapshots: route_free() tolerates NULL fields.
 static void snapshot_free(hs_snapshot_t *s)
 {
     for (int i = 0; s->routes && i < s->count; i++) route_free(&s->routes[i]);
@@ -300,12 +327,17 @@ static void snapshot_free(hs_snapshot_t *s)
     hs_free(s);
 }
 
+// The string value of r[key], or NULL if absent or not a string.
 static const char *str_of(const cJSON *r, const char *key)
 {
     const cJSON *v = cJSON_GetObjectItemCaseSensitive(r, key);
     return cJSON_IsString(v) ? v->valuestring : NULL;
 }
 
+// Copies one validated route object into o. body_file is made absolute: base + "/" + rel
+// ("/http/<profile>/data/x.bin"). Returns false on out of memory; the caller frees the
+// partially filled route with snapshot_free(). The final expression checks that each optional
+// string was copied when present (dup_str returns NULL on failure too).
 static bool route_compile(hs_route_t *o, const cJSON *r, const char *base)
 {
     o->name = dup_str(str_of(r, "name"));
@@ -349,6 +381,7 @@ static bool route_compile(hs_route_t *o, const cJSON *r, const char *base)
     return o->path && (!o->content_type) == !str_of(r, "content_type") && (!o->name) == !str_of(r, "name");
 }
 
+// prev (may be NULL) is only read, to carry hit counters over; the caller keeps its reference.
 hs_snapshot_t *hs_snapshot_build(const cJSON *routes, const char *profile, const hs_snapshot_t *prev)
 {
     hs_snapshot_t *s = hs_calloc(1, sizeof(*s));
@@ -384,6 +417,7 @@ void hs_snapshot_ref(hs_snapshot_t *s)
     if (s) atomic_fetch_add(&s->refs, 1);
 }
 
+// Thread safe; whoever drops the count from 1 to 0 frees the snapshot.
 void hs_snapshot_unref(hs_snapshot_t *s)
 {
     if (s && atomic_fetch_sub(&s->refs, 1) == 1) snapshot_free(s);

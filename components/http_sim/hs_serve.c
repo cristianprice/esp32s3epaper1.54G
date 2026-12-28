@@ -1,11 +1,22 @@
 // Request handling: route matching, www/ document root, response head, body streaming.
 // Everything here is portable; the device layer only supplies a send/sleep sink.
+//
+// Flow of one request (hs_serve): hs_acquire() takes a reference on the current routes
+// snapshot (and polls routes.json for changes, throttled), hs_decide() picks the response
+// (route, www/ file, or a generated error), the sink sleeps delay_ms, then send_response()
+// writes the head and streams the body in HS_CHUNK pieces from a hs_buf_alloc() buffer.
+// The snapshot reference is held for the whole response, so a reload during a long download
+// does not free the route it is serving. Runs in the request workers (device) or the test
+// thread (host); several requests may run concurrently: no shared mutable state here other
+// than the atomic counters behind hs_count_response() and the snapshot refcounts.
+// Request handling rules are listed in INTEGRATION.md, "Request handling rules".
 #include <inttypes.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
 #include "hs_core.h"
 
+// Reason phrases (RFC 9110 section 15); unknown codes get a generic phrase per class.
 static const struct { int code; const char *text; } s_reasons[] = {
     {200, "OK"}, {201, "Created"}, {202, "Accepted"}, {203, "Non-Authoritative Information"},
     {204, "No Content"}, {205, "Reset Content"}, {206, "Partial Content"}, {207, "Multi-Status"},
@@ -37,6 +48,8 @@ const char *hs_reason(int status)
     return "OK";
 }
 
+// RFC 9110 sections 15.3.5 and 15.4.5: 204 and 304 never carry content (and no
+// Content-Length is sent for them). 205 with a body is refused by the route validator.
 static bool no_body_status(int s)
 {
     return s == 204 || s == 304;
@@ -65,6 +78,10 @@ static void set_text(hs_response_t *r, int status)
     }
 }
 
+// Exact route: same normalised path. Prefix route (written with a final "/" + "*", e.g. for
+// /api stored as "/api"): the path
+// itself or anything below it, matching whole segments only ("/apix" does not match).
+// An empty prefix (the all-paths route) matches everything.
 static bool path_matches(const hs_route_t *rt, const char *p)
 {
     if (!rt->prefix) return !strcmp(rt->path, p);
@@ -72,6 +89,7 @@ static bool path_matches(const hs_route_t *rt, const char *p)
     return !strncmp(p, rt->path, rt->path_len) && (p[rt->path_len] == 0 || p[rt->path_len] == '/');
 }
 
+// True for an existing regular file; *size (optional) gets its length.
 static bool is_file(const char *vpath, uint64_t *size)
 {
     hs_stat_t st;
@@ -80,6 +98,8 @@ static bool is_file(const char *vpath, uint64_t *size)
     return true;
 }
 
+// Result of serve_www(): not found (fall through to 405/404), a file was opened, or a
+// response was produced without a file (301 redirect, 406).
 typedef enum { WWW_NONE, WWW_SERVED, WWW_REPLIED } www_t;
 
 // Maps the normalised path into <base>/www. Every segment must be a plain FAT name.
@@ -95,6 +115,8 @@ static bool www_vpath(const hs_snapshot_t *s, const char *np, char *out, size_t 
     return w > 0 && (size_t)w < n - 16;     // room for "/index.html" and ".gz"
 }
 
+// Whether GET would find something for np under www/ (file, .gz sibling, or folder index);
+// used to answer 405 instead of 404 for other methods.
 static bool www_exists(const hs_snapshot_t *s, const char *np)
 {
     char vp[HS_VPATH_MAX + 32];
@@ -111,6 +133,13 @@ static bool www_exists(const hs_snapshot_t *s, const char *np)
     return is_file(vp, NULL);
 }
 
+// GET/HEAD fallback to <profile>/www. A folder serves index.html, or 301 to "<path>/" when the
+// request had no trailing slash (the original query is kept; a request target containing
+// control characters or too long for the Location buffer gets no redirect). A "/file/" with
+// a trailing slash is not found. The ".gz" sibling is preferred when the client accepts gzip;
+// Vary is sent whenever a sibling exists, so caches keep both variants (RFC 9110 section 12.5.5).
+// If only the .gz exists and gzip is refused, 406. Content-Type always follows the
+// uncompressed name.
 static www_t serve_www(const hs_snapshot_t *s, const hs_request_t *req, const char *np, bool trailing,
                        hs_response_t *r)
 {
@@ -169,6 +198,10 @@ static www_t serve_www(const hs_snapshot_t *s, const hs_request_t *req, const ch
     return WWW_SERVED;
 }
 
+// Takes ownership of the snapshot reference (released by hs_response_free()), also on errors.
+// Order: unsupported method 501, no profile 503, bad path 400, routes in order, then the www/
+// fallback for GET/HEAD, then 405 (with Allow listing the methods of matching routes, plus
+// GET/HEAD when www/ has the path) or 404. A missing body_file gives 500 but keeps delay_ms.
 void hs_decide(hs_snapshot_t *snap, const hs_request_t *req, hs_response_t *r)
 {
     memset(r, 0, sizeof(*r));
@@ -182,6 +215,8 @@ void hs_decide(hs_snapshot_t *snap, const hs_request_t *req, hs_response_t *r)
     size_t pl = hs_split_target(req->uri);
     if (hs_path_normalize(req->uri, pl, np, sizeof(np), &trailing) != HS_OK) { set_text(r, 400); return; }
 
+    // allowed: every method some route for this path answers (for 405 Allow); a GET route
+    // implies HEAD (RFC 9110 section 9.3.2).
     unsigned allowed = 0;
     const hs_route_t *match = NULL;
     // First the method itself (or "*"); a HEAD with no HEAD route then takes the first GET route.
@@ -233,6 +268,7 @@ void hs_decide(hs_snapshot_t *snap, const hs_request_t *req, hs_response_t *r)
     }
 }
 
+// Closes the body file and drops the snapshot reference. Does not free r itself.
 void hs_response_free(hs_response_t *r)
 {
     if (r->file) hs_fs_close(r->file);
@@ -241,6 +277,7 @@ void hs_response_free(hs_response_t *r)
     r->snap = NULL;
 }
 
+// Bounded append buffer for the response head; overflow is sticky.
 typedef struct {
     char *buf;
     size_t n, len;
@@ -259,6 +296,10 @@ static void put(out_t *o, const char *fmt, ...)
     else o->len += (size_t)w;
 }
 
+// HTTP/1.1 status line and fields (RFC 9112 section 4, RFC 9110). Content-Length is always
+// sent when a body is allowed, also for HEAD (the length GET would send, RFC 9110 section
+// 9.3.2), so connections can be kept alive. A route's own headers are added only when the
+// route's status is being sent (not when its body_file failed and a 500 replaced it).
 int hs_format_head(const hs_response_t *r, char *buf, size_t n)
 {
     out_t o = {buf, n, 0, false};
@@ -315,6 +356,7 @@ static int64_t send_response(hs_response_t *r, const hs_sink_t *sink)
 }
 
 // hs_response_t is ~1.4 KB: it lives on the heap (PSRAM), not on the listener/worker stacks.
+// Card missing: 503 for every request (INTEGRATION.md 7.8).
 int hs_serve(const hs_request_t *req, const hs_sink_t *sink, bool *close_conn)
 {
     hs_response_t *r = hs_calloc(1, sizeof(*r));
@@ -339,6 +381,7 @@ int hs_serve(const hs_request_t *req, const hs_sink_t *sink, bool *close_conn)
     return sent < 0 ? -1 : 0;
 }
 
+// For refusals the device layer makes before routing (400, 413, 503); no snapshot involved.
 int hs_serve_status(int status, bool close, const hs_sink_t *sink)
 {
     hs_response_t *r = hs_calloc(1, sizeof(*r));
@@ -353,6 +396,7 @@ int hs_serve_status(int status, bool close, const hs_sink_t *sink)
 
 // ---- "test a route" (web / MCP): no socket, no counters, no delay ----
 
+// Text that can go into a JSON string as is (TAB, CR, LF allowed). UTF-8 bytes >= 0x80 pass.
 static bool printable(const char *p, size_t n)
 {
     for (size_t i = 0; i < n; i++) {
@@ -362,6 +406,7 @@ static bool printable(const char *p, size_t n)
     return true;
 }
 
+// Standard base64 (RFC 4648 section 4) with padding, NUL terminated, hs_malloc'd (caller frees).
 static char *base64(const unsigned char *p, size_t n)
 {
     static const char t[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -378,6 +423,10 @@ static char *base64(const unsigned char *p, size_t n)
     return o;
 }
 
+// Builds the response exactly as hs_serve() would, then turns the formatted head back into a
+// headers object (by splitting "Name: value" lines) so the result matches the wire. The body
+// preview is capped at max_body (at most 64 KB) and at the transfer buffer size; gzip or
+// binary bodies are returned as base64. Not counted, and delay_ms is reported but not waited.
 cJSON *http_sim_test_request(const char *method, const char *uri, const char *accept_encoding, size_t max_body)
 {
     cJSON *o = cJSON_CreateObject();
