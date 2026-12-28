@@ -17,7 +17,8 @@ enum { CL_OTHER = 1, CL_CHASSIS = 3, CL_CONTAINER = 5, CL_SENSOR = 8, CL_MODULE 
 const sa_ent_row_t sa_ent_rows[SNMP_AGENT_ENT_ROWS] = {
     /*  1 */ { "Waveshare ESP32-S3-GEEK", CL_CHASSIS, 0, -1, "Waveshare", "ESP32-S3-GEEK",
                "Waveshare ESP32-S3-GEEK development board (USB-A, 1.14 inch LCD, TF slot)", false },
-    /*  2 */ { "ESP32-S3R2", CL_MODULE, 1, 1, "Espressif", "ESP32-S3R2", NULL, false },
+    /*  2 */ { "ESP32-S3R2", CL_MODULE, 1, 1, "Espressif", "ESP32-S3R2",
+               "ESP32-S3R2 SoC (2 MB quad PSRAM in package), 16 MB QIO flash", false },
     /*  3 */ { "CPU", CL_CPU, 2, 1, "Espressif", "ESP32-S3", "Xtensa LX7 dual-core 240 MHz", false },
     /*  4 */ { "Wi-Fi radio", CL_PORT, 2, 2, "Espressif", "ESP32-S3", "IEEE 802.11 b/g/n 2.4 GHz radio", false },
     /*  5 */ { "LCD 1.14in ST7789", CL_OTHER, 1, 2, "Waveshare", "1.14inch LCD (ST7789)",

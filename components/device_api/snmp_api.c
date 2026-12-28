@@ -228,7 +228,11 @@ static void sync_community(void)
 static esp_err_t sim_start(void)
 {
     snmp_sim_config_t c;
-    snmp_sim_default_config(&c);   // /sdcard/snmp, 3 MB index budget, 256 KB cache, 4 open files
+    snmp_sim_default_config(&c);   // /sdcard/snmp, 4 open files
+    // Memory budgets from the board profile (e-paper: 3 MB index, 256 KB cache, 512 KB overlays)
+    c.index_budget = BOARD_SNMP_SIM_INDEX_BUDGET;
+    c.cache_size = BOARD_SNMP_SIM_CACHE_SIZE;
+    c.overlay_budget = BOARD_SNMP_SIM_OVERLAY_BUDGET;
     c.worker_stack = 8192;         // PSRAM; the worker also runs MCP saves (file write + re-index)
     c.uptime_cs = uptime_cs;
     snmp_sim_err_t serr = snmp_sim_init(&c);

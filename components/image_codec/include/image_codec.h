@@ -37,11 +37,12 @@ extern "C" {
 // Limits (inputs beyond them get ESP_ERR_INVALID_SIZE with a message). The memory-bound ones
 // come from the board profile (boards/<profile>/board.h).
 #define IMG_MAX_FILE_BYTES   BOARD_IMG_MAX_FILE_BYTES   // JPEG input is decoded from PSRAM whole
-#define IMG_MAX_PIXELS       (50u * 1000 * 1000)   // width x height of a JPEG (decoded scaled down)
+#define IMG_MAX_PIXELS       BOARD_IMG_MAX_PIXELS       // width x height of a JPEG (decoded scaled down)
 #define IMG_MAX_PIXELS_ROWS  (16u * 1000 * 1000)   // PNG and BMP: every pixel is processed, about
                                                    // 0.85 us each (8 MP PNG: 6.9 s), so 16 MP is ~14 s
 #define IMG_MAX_DIM          20000
-#define IMG_MAX_DECODED      BOARD_IMG_MAX_DECODED      // RGB888 bytes of a JPEG after its scaling
+#define IMG_MAX_DECODED      BOARD_IMG_MAX_DECODED      // bytes of a decoded JPEG after its scaling
+                                                        // (RGB888, or RGB565 on BOARD_PSRAM_SMALL)
 #define IMG_MAX_INTERLACED   BOARD_IMG_MAX_INTERLACED   // pixels of an interlaced PNG
 
 // Palette of the panel as RGB, in epd_color_t order (black, white, yellow, red). Tunable:

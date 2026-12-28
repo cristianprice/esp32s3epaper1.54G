@@ -71,7 +71,13 @@
 #define BOARD_PSRAM_SMALL          0
 #define BOARD_IMG_MAX_FILE_BYTES   (4u * 1024 * 1024)    // JPEG input, decoded from PSRAM whole
 #define BOARD_IMG_MAX_DECODED      (2u * 1024 * 1024)    // RGB888 bytes of a JPEG after its scaling
+                                                         // (decoded to RGB565 if BOARD_PSRAM_SMALL)
+#define BOARD_IMG_MAX_PIXELS       (50u * 1000 * 1000)   // JPEG width x height (decoded scaled down)
 #define BOARD_IMG_MAX_INTERLACED   (1000u * 1000)        // pixels of an interlaced PNG
+// SNMP simulation: index of all datasets, block cache, live-edit overlays
+#define BOARD_SNMP_SIM_INDEX_BUDGET   (3u * 1024 * 1024)
+#define BOARD_SNMP_SIM_CACHE_SIZE     (256u * 1024)
+#define BOARD_SNMP_SIM_OVERLAY_BUDGET (512u * 1024)
 #define BOARD_IMG_JPEG_MIN_RATIO   2                     // decoder scaling keeps >= this x the target
 
 #include "board_api.h"

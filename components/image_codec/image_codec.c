@@ -524,8 +524,8 @@ static esp_err_t decode_jpeg(const img_reader_t *in, const img_opts_t *o, sink_t
                              char *msg, size_t ml)
 {
     if (in->size == 0 || in->size > IMG_MAX_FILE_BYTES) {
-        return fail(msg, ml, ESP_ERR_INVALID_SIZE, "JPEG file of %u B too large (max %u MB)",
-                    (unsigned)in->size, (unsigned)(IMG_MAX_FILE_BYTES >> 20));
+        return fail(msg, ml, ESP_ERR_INVALID_SIZE, "JPEG file of %u B too large (max %u KB)",
+                    (unsigned)in->size, (unsigned)(IMG_MAX_FILE_BYTES >> 10));
     }
     // The decoder needs the whole file in memory: use the caller's copy when there is one.
     uint8_t *own = NULL;
@@ -569,7 +569,15 @@ static esp_err_t decode_jpeg(const img_reader_t *in, const img_opts_t *o, sink_t
     }
     int dw = h.w, dh = h.h;
     jpeg_dec_config_t cfg = DEFAULT_JPEG_DEC_CONFIG();
+    // 2 MB PSRAM boards decode to RGB565 (a third less memory for the decoded picture) and
+    // expand each row to RGB888 for the sink; the others decode straight to RGB888.
+#if BOARD_PSRAM_SMALL
+    const int bpp = 2;
+    cfg.output_type = JPEG_PIXEL_FORMAT_RGB565_LE;
+#else
+    const int bpp = 3;
     cfg.output_type = JPEG_PIXEL_FORMAT_RGB888;
+#endif
     while (den > 1) {
         // Multiples of 8, rounded up: the decoder refuses ratios below 1/8.
         dw = ((h.w + den - 1) / den + 7) & ~7;
@@ -583,10 +591,10 @@ static esp_err_t decode_jpeg(const img_reader_t *in, const img_opts_t *o, sink_t
         dw = h.w;
         dh = h.h;
     }
-    if ((uint64_t)dw * dh * 3 > IMG_MAX_DECODED) {
+    if ((uint64_t)dw * dh * bpp > IMG_MAX_DECODED) {
         err = fail(msg, ml, ESP_ERR_INVALID_SIZE,
-                   "JPEG %dx%d too large to decode for this layout (%dx%d after 1/%d scaling, max %u MB RGB)",
-                   h.w, h.h, dw, dh, den, (unsigned)(IMG_MAX_DECODED >> 20));
+                   "JPEG %dx%d too large to decode for this layout (%dx%d after 1/%d scaling, max %u KB decoded)",
+                   h.w, h.h, dw, dh, den, (unsigned)(IMG_MAX_DECODED >> 10));
         goto done;
     }
     info->scale_den = den;
@@ -607,7 +615,7 @@ static esp_err_t decode_jpeg(const img_reader_t *in, const img_opts_t *o, sink_t
         goto done;
     }
     int outlen = 0;
-    if (jpeg_dec_get_outbuf_len(dec, &outlen) != JPEG_ERR_OK || outlen < dw * dh * 3) {
+    if (jpeg_dec_get_outbuf_len(dec, &outlen) != JPEG_ERR_OK || outlen < dw * dh * bpp) {
         err = fail(msg, ml, ESP_ERR_INVALID_ARG, "JPEG decoder output size %d does not match %dx%d", outlen, dw, dh);
         goto done;
     }
@@ -624,11 +632,32 @@ static esp_err_t decode_jpeg(const img_reader_t *in, const img_opts_t *o, sink_t
         goto done;
     }
     err = sink_init(s, o, h.w, h.h, dw, dh, msg, ml);
+#if BOARD_PSRAM_SMALL
+    uint8_t *rgb = err == ESP_OK ? ps_alloc((size_t)dw * 3) : NULL;
+    if (err == ESP_OK && rgb == NULL) {
+        err = fail(msg, ml, ESP_ERR_NO_MEM, "out of memory");
+    }
+    if (err == ESP_OK) {
+        for (int y = 0; y < dh; y++) {
+            const uint16_t *src = (const uint16_t *)(out + (size_t)y * dw * 2);
+            uint8_t *d = rgb;
+            for (int x = 0; x < dw; x++, d += 3) {
+                const unsigned c = src[x], r = c >> 11, g = (c >> 5) & 0x3F, b = c & 0x1F;
+                d[0] = (uint8_t)((r << 3) | (r >> 2));
+                d[1] = (uint8_t)((g << 2) | (g >> 4));
+                d[2] = (uint8_t)((b << 3) | (b >> 2));
+            }
+            sink_row(s, y, rgb);
+        }
+    }
+    image_codec_free(rgb);
+#else
     if (err == ESP_OK) {
         for (int y = 0; y < dh; y++) {
             sink_row(s, y, out + (size_t)y * dw * 3);
         }
     }
+#endif
 
 done:
     if (dec) {

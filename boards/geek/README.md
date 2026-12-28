@@ -28,9 +28,14 @@ image area, the status screen). Images are shown in full RGB565 colour without d
 (the `dither` option is accepted and ignored). The LCD updates at once, so there is no boot
 settle time, no minimum interval and no network hold. Only the chosen screen is saved in NVS.
 
-Memory budgets (2 MB PSRAM):
-- MCP requests: 512 KB each, 768 KB in flight.
-- JPEG input: 1 MB. The decoder scales down to the smallest size that still covers the
-  240x119 area; the decoded size after scaling is at most 640 KB RGB. Interlaced PNG up to 0.3 MP.
+Memory budgets (2 MB PSRAM; about 1.4 MB is free at idle, and the worst cases below were
+measured to keep at least 400 KB free):
+- MCP requests: 256 KB each (about 180 KB of base64 data), 384 KB in flight. `sd_read` returns
+  at most 64 KB per call; `sd_write` takes chunks of about 128 KB of base64.
+- JPEG input: 384 KB and 8 MP at most. The decoder scales down to the smallest size that still
+  covers the 240x119 area, and decodes to RGB565 (at most 256 KB after scaling). Interlaced PNG:
+  up to 0.25 MP. The web app re-encodes uploads to at most 800 px, so photos fit.
+- SNMP simulation: index budget 384 KB (the index then switches to sparse mode), block cache
+  64 KB, live-edit overlays 128 KB.
 - HTTPS simulator: 1 session.
 - Wi-Fi dynamic buffers: 64 RX and 32 TX.

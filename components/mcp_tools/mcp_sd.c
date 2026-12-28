@@ -9,9 +9,26 @@
 #include "mcp_tools.h"
 #include "sd_service.h"
 
+// Chunk advice for sd_write, from the board's MCP request limit (CONFIG_MCP_MAX_BODY_KB).
+#if BOARD_PSRAM_SMALL
+#define SD_CHUNK_TEXT   "~128 KB"
+#define SD_REQ_CAP_TEXT "256 KB"
+#else
+#define SD_CHUNK_TEXT   "~512 KB"
+#define SD_REQ_CAP_TEXT "2 MB"
+#endif
+
 static const char *TAG = "mcp_sd";
 
+// The base64 reply exists twice while it is built (structuredContent and the text copy):
+// 2 MB PSRAM boards read at most 64 KB per call (a reply of about 180 KB).
+#if BOARD_PSRAM_SMALL
+#define READ_MAX     (64 * 1024)
+#define READ_MAX_TXT "65536"
+#else
 #define READ_MAX     (256 * 1024)
+#define READ_MAX_TXT "262144"
+#endif
 #define READ_DEFAULT (64 * 1024)
 #define LIST_DEFAULT 200
 
@@ -307,18 +324,18 @@ static const mcp_tool_t SD_TOOLS[] = {
       "\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":1000,\"default\":200}}}",
       t_sd_list },
     { "sd_read",
-      "Reads part of a file: `offset` and `length` (at most 262144 bytes per call; loop with offset for "
+      "Reads part of a file: `offset` and `length` (at most " READ_MAX_TXT " bytes per call; loop with offset for "
       "more). encoding auto (text for UTF-8 files, else base64), text or base64. Returns data, size, eof.",
       "{\"type\":\"object\",\"properties\":{" PATH_PROP ","
       "\"offset\":{\"type\":\"integer\",\"minimum\":0,\"default\":0},"
-      "\"length\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":262144,\"default\":65536},"
+      "\"length\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":" READ_MAX_TXT ",\"default\":65536},"
       "\"encoding\":{\"type\":\"string\",\"enum\":[\"auto\",\"text\",\"base64\"],\"default\":\"auto\"}},"
       "\"required\":[\"path\"]}",
       t_sd_read },
     { "sd_write",
       "Writes a file. data is text or base64 (encoding). mode overwrite (default; creates the file), "
-      "create (fails if it exists) or append. Large files: send chunks of up to ~512 KB of base64, the "
-      "first with mode=overwrite and the rest with mode=append (requests are capped at 2 MB). Folders "
+      "create (fails if it exists) or append. Large files: send chunks of up to " SD_CHUNK_TEXT " of base64, the "
+      "first with mode=overwrite and the rest with mode=append (requests are capped at " SD_REQ_CAP_TEXT "). Folders "
       "must exist (sd_mkdir).",
       "{\"type\":\"object\",\"properties\":{" PATH_PROP ","
       "\"data\":{\"type\":\"string\"},"

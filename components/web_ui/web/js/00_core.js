@@ -66,7 +66,9 @@ const App = {
 
   async loadBoard() {
     try {
-      const s = await this.api("/api/status");
+      // At most 5 s: a slow or unreachable device must not keep the tabs from rendering.
+      const s = await Promise.race([this.api("/api/status"),
+        new Promise((_, reject) => setTimeout(() => reject(new Error("timeout")), 5000))]);
       if (s.board) this.board = s.board;
     } catch (e) { /* keep the defaults; the heartbeat shows the connection state */ }
     document.title = this.board.name;

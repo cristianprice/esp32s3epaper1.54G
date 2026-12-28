@@ -1042,8 +1042,20 @@ static esp_err_t commit(display_img_kind_t kind, const char *path, const img_opt
 // res->png = the screen of model m with `layer`.
 static esp_err_t preview_png(const model_t *m, const uint8_t *layer, display_result_t *res)
 {
+#if BOARD_PSRAM_SMALL
+    // 2 MB PSRAM: the preview frame exists only while a preview is encoded, not during decodes.
+    s_pframe = heap_caps_malloc(GFX_FB_BYTES, MALLOC_CAP_SPIRAM);
+    if (s_pframe == NULL) {
+        snprintf(res->msg, sizeof res->msg, "out of memory for the preview");
+        return ESP_ERR_NO_MEM;
+    }
+#endif
     compose(s_pframe, m, layer);
     const esp_err_t err = image_codec_encode_png(s_pframe, 0, GFX_H, &res->png, &res->png_len);
+#if BOARD_PSRAM_SMALL
+    heap_caps_free(s_pframe);
+    s_pframe = NULL;
+#endif
     if (err != ESP_OK) {
         snprintf(res->msg, sizeof res->msg, "PNG encode failed: %s", esp_err_to_name(err));
     }
@@ -1384,7 +1396,9 @@ esp_err_t display_svc_start(void)
     s_frame = heap_caps_malloc(GFX_FB_BYTES, MALLOC_CAP_SPIRAM);
     s_image = heap_caps_malloc(GFX_FB_BYTES, MALLOC_CAP_SPIRAM);
     s_work = heap_caps_malloc(GFX_FB_BYTES, MALLOC_CAP_SPIRAM);
+#if !BOARD_PSRAM_SMALL
     s_pframe = heap_caps_malloc(GFX_FB_BYTES, MALLOC_CAP_SPIRAM);
+#endif
     s_wake = xQueueCreate(1, sizeof(uint8_t));
     s_jobs = xQueueCreate(4, sizeof(img_job_t *));
     s_power_off_done = xSemaphoreCreateBinary();
@@ -1393,7 +1407,7 @@ esp_err_t display_svc_start(void)
     if (s_job_gate) {
         xSemaphoreGive(s_job_gate);  // free
     }
-    if (s_frame == NULL || s_image == NULL || s_work == NULL || s_pframe == NULL || s_wake == NULL ||
+    if (s_frame == NULL || s_image == NULL || s_work == NULL || (!BOARD_PSRAM_SMALL && s_pframe == NULL) || s_wake == NULL ||
         s_jobs == NULL || s_power_off_done == NULL || s_img_mtx == NULL || s_job_gate == NULL) {
         return ESP_ERR_NO_MEM;
     }
