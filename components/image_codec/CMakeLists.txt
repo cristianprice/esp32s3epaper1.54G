@@ -1,5 +1,6 @@
 # Image pipeline: JPEG (espressif/esp_new_jpeg), PNG (espressif/libpng, PSRAM allocations),
-# BMP (own code); scaling, rotation, dithering to the 4-colour palette; PNG encoder.
+# BMP (own code); scaling, rotation, dithering to the 4-colour palette (e-paper) or RGB565
+# output (LCD); PNG encoder.
 idf_component_register(SRCS "image_codec.c"
                        INCLUDE_DIRS "include"
                        LDFRAGMENTS "linker.lf"

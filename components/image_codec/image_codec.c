@@ -1,5 +1,13 @@
 // Image pipeline: decoders (JPEG, PNG, BMP) -> crop + box filter -> bilinear + rotation ->
-// dither -> 2bpp; PNG encoder for 2bpp frames. See image_codec.h.
+// dither -> 2bpp (e-paper) or straight to RGB565 (LCD, BOARD_DISPLAY_LCD); PNG encoder for
+// frame rows (2-bit palette or 8-bit RGB). See image_codec.h.
+//
+// Memory: every working buffer (file copy, decoded picture, intermediate image, rows) is PSRAM
+// (MALLOC_CAP_SPIRAM); esp_new_jpeg's own allocations are redirected to PSRAM too (see the
+// __wrap_ functions and linker.lf), because internal RAM is the scarce resource. On 2 MB PSRAM
+// boards (BOARD_PSRAM_SMALL) the JPEG is decoded to RGB565 and the intermediate image is kept
+// at most the target size; callers reserve the shared budget (board_psram_take) around a job.
+// Threading: no shared state; display_svc runs one job at a time in its image task.
 #include "image_codec.h"
 
 #include <math.h>
@@ -41,6 +49,8 @@ void image_codec_free(void *p)
     heap_caps_free(p);
 }
 
+// Formats the human-readable reason into msg (if given) and returns err, so error paths are
+// one line: return fail(msg, ml, ESP_ERR_..., "...").
 static esp_err_t fail(char *msg, size_t len, esp_err_t err, const char *fmt, ...)
     __attribute__((format(printf, 4, 5)));
 static esp_err_t fail(char *msg, size_t len, esp_err_t err, const char *fmt, ...)
@@ -54,6 +64,7 @@ static esp_err_t fail(char *msg, size_t len, esp_err_t err, const char *fmt, ...
     return err;
 }
 
+// img_reader_t.read over a memory buffer: copies up to n bytes, 0 at the end.
 static int mem_read(void *ctx, uint8_t *buf, size_t n)
 {
     img_mem_ctx_t *m = ctx;
@@ -87,6 +98,7 @@ static bool read_full(const img_reader_t *in, void *buf, size_t n)
     return true;
 }
 
+// Discards n bytes of a stream that cannot seek (through a small stack buffer).
 static bool skip_bytes(const img_reader_t *in, size_t n)
 {
     uint8_t tmp[256];
@@ -100,6 +112,7 @@ static bool skip_bytes(const img_reader_t *in, size_t n)
     return true;
 }
 
+// By magic bytes only: JPEG SOI + marker (FF D8 FF), the 8-byte PNG signature, BMP "BM".
 img_format_t image_codec_sniff(const uint8_t *h, size_t n)
 {
     if (n >= 3 && h[0] == 0xFF && h[1] == 0xD8 && h[2] == 0xFF) {
@@ -176,11 +189,12 @@ bool image_codec_valid_rotate(int deg)
 // The decoder delivers rows of an image of dw x dh pixels (the original W0 x H0, or smaller
 // when the JPEG decoder scaled it). The used rectangle is computed in original pixels (so the
 // aspect ratio is exact even when the scaled size was rounded), mapped to delivered pixels,
-// box-filtered by integer factors into the intermediate image (1..2x the target), and
-// resampled bilinearly into the target rectangle of the canvas at the end.
+// box-filtered by integer factors into the intermediate image (1..2x the target; at most the
+// target size on BOARD_PSRAM_SMALL boards), and resampled bilinearly into the target
+// rectangle of the canvas at the end.
 
 typedef struct {
-    int cw, ch;                 // canvas in source orientation (200x190, or 190x200 for 90/270)
+    int cw, ch;                 // canvas in source orientation (IMG_AREA_W x IMG_AREA_H, swapped for 90/270)
     int tx, ty, tw, th;         // target rectangle inside the canvas
     double rx, ry, rw, rh;      // used source rectangle, original pixels
 } geom_t;
@@ -196,6 +210,9 @@ typedef struct {
     int cur_oy, acc_rows;
 } sink_t;
 
+// Plans the scaling for an original W0 x H0 picture: FIT shrinks the target rectangle to the
+// picture's aspect ratio and centres it (letterbox), FILL keeps the whole canvas as target and
+// crops the source to the canvas aspect ratio (centred), STRETCH maps all onto all.
 static void geom_plan(geom_t *g, int W0, int H0, const img_opts_t *o)
 {
     const bool swap = o->rotate == 90 || o->rotate == 270;
@@ -230,6 +247,8 @@ static double geom_ratio(const geom_t *g)
     return fmin(g->rw / g->tw, g->rh / g->th);
 }
 
+// Maps the planned rectangle onto the delivered pixels (dw x dh), chooses the integer box
+// factors kx, ky and allocates the intermediate image (PSRAM, white) and one accumulator row.
 static esp_err_t sink_init(sink_t *s, const img_opts_t *o, int W0, int H0, int dw, int dh, char *msg, size_t ml)
 {
     memset(s, 0, sizeof *s);
@@ -281,6 +300,7 @@ static void sink_free(sink_t *s)
     s->acc = NULL;
 }
 
+// Writes the accumulated rows as one averaged intermediate row (rounded) and clears the sums.
 static void sink_flush(sink_t *s)
 {
     if (s->acc_rows == 0 || s->cur_oy < 0) {
@@ -335,6 +355,7 @@ static inline int clamp255(int v)
 }
 
 #if BOARD_DISPLAY_EPD
+// Index of the closest of the four panel colours (IMG_PALETTE, epd_color_t order).
 static int nearest(int r, int g, int b)
 {
     int best = 0, bestd = INT32_MAX;
@@ -352,6 +373,9 @@ static int nearest(int r, int g, int b)
 #endif
 
 // Samples the intermediate image for output pixel (X, Y) of the IMG_AREA_W x IMG_AREA_H area.
+// (X, Y) is first rotated back into the canvas in source orientation (u, v); outside the target
+// rectangle it is letterbox white, inside it is bilinear between the four nearest intermediate
+// pixels (pixel centres aligned, edges clamped).
 static void sample(const sink_t *s, int X, int Y, int *rgb)
 {
     const geom_t *g = &s->g;
@@ -389,6 +413,8 @@ static void sample(const sink_t *s, int X, int Y, int *rgb)
     }
 }
 
+// Both sink_finish() variants walk the output area in display orientation and call sample()
+// per pixel; only the output format differs.
 #if BOARD_DISPLAY_LCD
 // Resamples and rotates into RGB565 frame rows y0 ... (full colour, no dithering)
 static esp_err_t sink_finish(sink_t *s, uint8_t *fb, int y0, char *msg, size_t ml)
@@ -409,6 +435,9 @@ static esp_err_t sink_finish(sink_t *s, uint8_t *fb, int y0, char *msg, size_t m
 }
 #else
 // Resamples, rotates, dithers and packs into fb rows y0 ...
+// Floyd-Steinberg: two error rows (current and next) with one pixel of padding on each side so
+// the 7/16, 3/16, 5/16, 1/16 neighbours need no bounds checks; errors are kept x16 in int16_t
+// and divided when applied. IMG_DITHER_NONE maps each pixel to the nearest colour only.
 static esp_err_t sink_finish(sink_t *s, uint8_t *fb, int y0, char *msg, size_t ml)
 {
     sink_flush(s);
@@ -478,6 +507,11 @@ typedef struct {
 } jpeg_hdr_t;
 
 // Walks the markers up to the first frame header.
+// JPEG marker syntax (ITU-T T.81 B.1): FF xx, optional FF fill bytes; SOI, RSTn and TEM have no
+// length, every other marker is followed by a 2-byte big-endian length that includes itself.
+// A frame header is SOF0..SOF15 except DHT (C4), JPG (C8) and DAC (CC); its payload is
+// precision, height, width, component count. Only SOF0 (baseline) and SOF1 (extended
+// sequential, Huffman) are accepted. The scan stops at SOS or EOI.
 static esp_err_t jpeg_scan(const uint8_t *d, size_t n, jpeg_hdr_t *h, char *msg, size_t ml)
 {
     size_t i = 2;
@@ -528,6 +562,8 @@ static esp_err_t jpeg_scan(const uint8_t *d, size_t n, jpeg_hdr_t *h, char *msg,
     return fail(msg, ml, ESP_ERR_INVALID_ARG, "corrupt or truncated JPEG (no frame header)");
 }
 
+// Whole-file JPEG decode: size checks, header scan, pick the decoder's scaling, decode into one
+// PSRAM buffer, then feed its rows to the sink (expanding RGB565 to RGB888 on small boards).
 static esp_err_t decode_jpeg(const img_reader_t *in, const img_opts_t *o, sink_t *s, img_info_t *info,
                              char *msg, size_t ml)
 {
@@ -687,6 +723,8 @@ typedef struct {
     png_bytep *rows;
 } png_ctx_t;
 
+// libpng error callback: keeps the first message and longjmps back to decode_png()'s setjmp
+// (libpng errors must not return).
 static void png_err_fn(png_structp png, png_const_charp text)
 {
     png_ctx_t *c = png_get_error_ptr(png);
@@ -702,6 +740,7 @@ static void png_warn_fn(png_structp png, png_const_charp text)
     ESP_LOGD(TAG, "libpng: %s", text);
 }
 
+// libpng input callback over the img_reader_t; a short read is a libpng error (longjmp).
 static void png_read_fn(png_structp png, png_bytep data, size_t len)
 {
     png_ctx_t *c = png_get_io_ptr(png);
@@ -726,6 +765,9 @@ static void png_to_rgb(const uint8_t *src, uint8_t *dst, int w, int ch)
 }
 
 // The state that must survive png_longjmp lives in *c (heap) or is volatile.
+// libpng transformations normalise every PNG to 8-bit RGB or RGBA: 16-bit scaled down,
+// palette and grey expanded, tRNS turned into alpha. Non-interlaced files are read row by row;
+// interlaced ones are read whole (png_read_image), hence IMG_MAX_INTERLACED.
 static esp_err_t decode_png(const img_reader_t *in, const img_opts_t *o, sink_t *s, img_info_t *info,
                             char *msg, size_t ml)
 {
@@ -843,6 +885,7 @@ done:
 
 // ---- BMP ----
 
+// BMP fields are little-endian.
 static uint32_t le32(const uint8_t *p)
 {
     return p[0] | (p[1] << 8) | (p[2] << 16) | ((uint32_t)p[3] << 24);
@@ -853,6 +896,11 @@ static uint16_t le16(const uint8_t *p)
     return (uint16_t)(p[0] | (p[1] << 8));
 }
 
+// BMP: 14-byte file header (pixel data offset at 10), then a DIB header of 40..124 bytes
+// (BITMAPINFOHEADER and its V4/V5 extensions): width at 4, height at 8 (negative = top-down),
+// bpp at 14, compression at 16, palette size at 32. Rows are padded to 4 bytes and read in
+// file order (bottom-up unless the height is negative). 32-bit bit fields are accepted only
+// with the standard BGRX masks.
 static esp_err_t decode_bmp(const img_reader_t *in, const img_opts_t *o, sink_t *s, img_info_t *info,
                             char *msg, size_t ml)
 {
@@ -1001,6 +1049,9 @@ static int replay_read(void *ctx, uint8_t *buf, size_t n)
     return r->in->read(r->in->ctx, buf, n);
 }
 
+// Reads up to 16 bytes to sniff the format, then decodes through a replay reader so the
+// decoder still sees the stream from byte 0. The frame buffer is written only by
+// sink_finish(), after a successful decode, so on error fb is untouched.
 esp_err_t image_codec_render(const img_reader_t *in, const img_opts_t *opts, uint8_t *fb, int y0,
                              img_info_t *info, char *msg, size_t ml)
 {
@@ -1065,6 +1116,7 @@ typedef struct {
     uint8_t *row;       // LCD: one RGB888 row
 } membuf_t;
 
+// libpng output callback: appends to a PSRAM buffer that doubles as it grows (8 KB first).
 static void png_write_fn(png_structp png, png_bytep data, size_t len)
 {
     membuf_t *m = png_get_io_ptr(png);
@@ -1090,6 +1142,7 @@ static void png_flush_fn(png_structp png)
     (void)png;
 }
 
+// libpng error callback for the encoder: longjmp back to image_codec_encode_png().
 static void png_enc_err_fn(png_structp png, png_const_charp text)
 {
     ESP_LOGW(TAG, "PNG encode: %s", text);

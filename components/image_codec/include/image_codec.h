@@ -7,17 +7,21 @@
 //   JPEG  espressif/esp_new_jpeg, baseline only (progressive gets ESP_ERR_NOT_SUPPORTED with a
 //         "re-encode as baseline" message). Decoded with the decoder's own 1/2, 1/4 or 1/8
 //         scaling when the picture is much bigger than the screen, so a 12 MP photo is decoded
-//         at about 500x375 and never needs full-size RGB in memory.
+//         at about 500x375 and never needs full-size RGB in memory (GEEK: input capped at
+//         BOARD_IMG_MAX_PIXELS = 8 MP and 256 KB, decoded to RGB565).
 //   PNG   espressif/libpng (PSRAM allocations), row by row; palette, grey, 16-bit and alpha
-//         (composited over white). Interlaced PNGs need the whole picture in memory (<= 1 MP).
+//         (composited over white). Interlaced PNGs need the whole picture in memory
+//         (<= IMG_MAX_INTERLACED pixels: 1 MP on the e-paper board, 100 K on the GEEK).
 //   BMP   own code: 24/32-bit and 8-bit (or less) palette, uncompressed, bottom-up or top-down.
 //
 // Pipeline (all buffers in PSRAM): source rows -> crop to the used rectangle -> integer box
-// filter (leaves 1..2x the target size) -> bilinear to the target size -> rotation ->
-// letterbox -> Floyd-Steinberg (or nearest colour) to the palette -> 2bpp (e-paper) or RGB565 (LCD).
+// filter (leaves 1..2x the target size; at most 1x on BOARD_PSRAM_SMALL) -> bilinear to the
+// target size -> rotation -> letterbox -> Floyd-Steinberg (or nearest colour) to the palette
+// -> 2bpp (e-paper) or RGB565 (LCD).
 //
-// Not thread-safe per call state is local, but the work needs up to a few MB of PSRAM: callers
-// run one image job at a time (display_svc does, in its image task).
+// Per-call state is local (no globals besides IMG_PALETTE), but the work needs a lot of PSRAM
+// (a few MB on the e-paper board; up to BOARD_IMG_JOB_PSRAM, about 680 KB, on the GEEK):
+// callers run one image job at a time (display_svc does, in its image task).
 #pragma once
 
 #include <stdbool.h>
